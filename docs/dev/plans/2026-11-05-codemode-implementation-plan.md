@@ -8,6 +8,8 @@
 
 **Issue:** [#724](https://github.com/cubeplexai/cubeplex/issues/724)
 
+**Related:** [Interactive Artifacts — Artifact Call Bridge](2026-11-26-artifact-call-bridge.md) ([#825](https://github.com/cubeplexai/cubeplex/pull/825))
+
 **Goal:** Enable scripts running inside OpenSandbox containers to programmatically orchestrate workspace tools (MCP and approved native tools) and delegate sub-model prompts through a dedicated client package (`cubeplex_context`), without requiring a separate `codemode` tool, without nested QuickJS sandboxes, and without public port exposure in production.
 
 **Architecture:**
@@ -26,6 +28,7 @@
 - **Identity Verification:** In `mtls` mode, the client certificate CN represents the OpenSandbox `sandbox_id` and is verified against `sandbox_commands.sandbox_instance_id` (not a Kubernetes pod name).
 - **Prompt Cache Discipline & Discovery:** System prompt prefixes remain byte-stable across conversation turns by including only fixed SDK usage instructions. Dynamic tool discovery is handled via runtime reflection (`tools.list()`, `tools.describe()`) and `/workspace/.codemode/tools.pyi` synced to running sandboxes via `Sandbox.upload`.
 - **Accounting & Anti-Recursion:** In-sandbox `llm.*` queries are strictly single-turn, non-agentic completions (no tool access, depth capped at 1). Concurrency is capped at 4 using a Redis-backed distributed semaphore. Tokens are tracked as isolated `BillingEvent` and `LlmBillingEvent` records linked by `parent_run_id` without inflating the parent conversation's `turn_usage` or `context_tokens`.
+- **Shared server bridge (do not rebuild #825):** The artifact call bridge already ships the registry, `dispatch()`, and a one-shot `chat` handler in `services/artifact_bridge/`. Code Mode generalizes that package instead of adding a second one. The two HTTP entry points stay apart: the artifact route remains the port-8000 cookie route, and Code Mode dispatch remains on `ExchangeListener` port 8443 (dev-mode mount only, using the existing egress dev headers). A `DispatchPolicy` passed in by the route carries the quota key, the limit, and the usage callback, so `dispatch()` itself has no surface branches. `mcp.*` and `llm.classify` are registered with `allowed_callers={"sandbox"}` and are neither listed nor callable from artifact HTML. The one-shot completion itself is extracted once into `services/llm_oneshot.py` and shared with `conversation_title.py` and artifact `chat`; whether an `llm_call` row is written stays in the caller's usage callback. MCP tool proxying and Code Mode `memory.recall` are not registered on the artifact surface — see the spec, section 3.4.
 
 **Tech stack:** Python 3.12+, FastAPI/Starlette, mitmproxy (egress addon), Redis, PostgreSQL/SQLAlchemy, OpenSandbox SDK, Next.js / React 19 (Chat UI).
 
@@ -46,8 +49,8 @@ The delivery is structured in three strictly ordered milestones to ensure transp
    - Implement `tools.pyi` generator and sync pipeline via `Sandbox.upload` on sandbox startup / MCP catalog refresh.
    - Implement `cubeplex_context.tools.list()` and `describe()` reflection APIs.
 3. **Phase 3: Sub-Model Delegation, Token Accounting, and UI Observability**
-   - Connect `cubeplex_context.llm.generate()` and `classify()` to workspace model presets via Bridge.
-   - Enforce anti-recursion, Redis-backed concurrency limit (4), and insert `billing_events` / `billing_llm_events` rows with `parent_run_id` set to `sandbox_commands.run_id`.
+   - Connect `cubeplex_context.llm.generate()` and `classify()` to workspace model presets through `services/llm_oneshot.run_oneshot_llm`, the same helper artifact `chat` and conversation-title generation call.
+   - Enforce anti-recursion, Redis-backed concurrency limit (4), and insert `billing_events` / `billing_llm_events` rows with `parent_run_id` set to `sandbox_commands.run_id`. The insert lives in the Code Mode `DispatchPolicy` usage callback; the helper does not write billing rows, so artifact `chat` keeps recording nothing.
    - Publish nested execution progress events to the run stream keyed by `SandboxCommand.tool_call_id`.
    - Update Chat UI command cards to render nested execution trees.
 
@@ -63,7 +66,13 @@ The delivery is structured in three strictly ordered milestones to ensure transp
 - **Fix Symlink** `deploy/kubernetes/egress-bundle/addon/inject.py`: point correctly to `../../charts/cubeplex/files/egress/inject.py`.
 - **Modify** `backend/cubeplex/sandbox_env/exchange_listener.py`: register dispatch router in `build_exchange_app`.
 - **Modify** `backend/cubeplex/api/app.py`: in `create_app()`, mount dispatch router under prefix `/api/v1` when `_egress_auth_config.get("mode", "mtls") == "dev"`, alongside `internal_egress.router`.
-- **Create** `backend/cubeplex/sandbox_env/context_bridge.py`: handler implementing mTLS CN (`sandbox_instance_id`) and dev auth (`x-egress-dev-token` / `x-egress-sandbox-id`) validation, Redis nonce status check (`starting` or `running`), and default-deny tool execution.
+- **Create** `backend/cubeplex/api/routes/internal_context.py`: the Code Mode front door. It authenticates (mTLS CN or dev headers, Redis nonce, command status `starting` or `running`), builds a `CallContext` with `surface="sandbox"`, selects the sandbox `DispatchPolicy`, and calls the shared `dispatch()`. It does not reimplement validation, rate limiting, or timeouts.
+- **Generalize** `backend/cubeplex/services/artifact_bridge/` into the shared bridge (keep the package path so #825 call sites do not move in this change, or rename to `services/call_bridge/` in the same PR if every import is updated together):
+  - `CallContext` gains optional `artifact`, `surface` (`"artifact"` | `"sandbox"`), `run_id`, and `command_id`. The artifact route fills `artifact` and `surface`; the Code Mode route fills `surface`, `run_id`, and `command_id`.
+  - `FunctionSpec` gains `allowed_callers: set[str]`. `catalogue()` and `get_function()` filter on `ctx.surface`, so a sandbox-only function is invisible to the artifact route, not merely rejected at call time.
+  - `dispatch(ctx, policy, ...)` takes a `DispatchPolicy` (`quota_scope`, `quota_key`, `quota_limit`, `timeout_seconds`, `on_llm_usage`). No `if surface == ...` inside `dispatch()`.
+- **Create** `backend/cubeplex/services/llm_oneshot.py`: `run_oneshot_llm(session, org_id, encryption_backend, *, preset, system_prompt, messages, max_output_tokens, operation, trace_metadata, on_usage)`. Callers: `conversation_title._generate_title`, `artifact_bridge/functions/chat.py`, and the Code Mode `llm.generate` / `llm.classify` handlers. `on_usage=None` records nothing.
+- **Keep** `backend/cubeplex/sandbox_env/context_bridge.py` only as the thin adapter the route calls for MCP tool proxying (`tool_list`, `tool_describe`, `tool_call`): mTLS/dev identity is already checked by the route, and the adapter applies the default-deny whitelist against the agent tool registry. Do not register those tools in the shared function registry.
 - **Modify** `backend/cubeplex/middleware/sandbox.py`:
   - In `_persist_reserve`: after row commit, write Redis nonce record under `reservation.command.id`. Calculate TTL from `timeout_seconds`, or `(monitor_deadline_at - now).total_seconds()`, with a fallback to 3600 seconds.
   - In `sandbox.start(...)` call sites (`execute` and `monitor`): pass `envs={"CUBEPLEX_COMMAND_ID": reservation.command.id, "CUBEPLEX_COMMAND_NONCE": command_nonce, "CUBEPLEX_BRIDGE_URL": "http://127.0.0.1:8319"}` into `opts.envs`.
@@ -211,7 +220,8 @@ class ToolCatalog:
 
 ### Files
 
-- **Modify** `backend/cubeplex/sandbox_env/context_bridge.py`: handle `action="llm_generate"` and `action="llm_classify"`.
+- **Add** Code Mode handlers `llm.generate` and `llm.classify` on the shared registry with `allowed_callers={"sandbox"}`. Both call `run_oneshot_llm`. `llm.classify` passes the JSON schema and a 256-token output cap; neither handler accepts tool definitions.
+- **Add** the sandbox `DispatchPolicy`: quota key `command_id`, limit 64/minute, timeout bounded by the command's remaining deadline, and `on_llm_usage` calling `BillingRepository.insert_llm_event` with `parent_run_id` set from `ctx.run_id`. The artifact route keeps its own policy (quota key `artifact_id`, limit 8/minute, `on_llm_usage=None`).
 - **Modify** `backend/cubeplex/repositories/billing.py`: record sub-model tokens via `insert_llm_event`.
 - **Modify** `backend/cubeplex/streams/run_events.py` and run stream publishers: publish nested execution events tagged with `SandboxCommand.tool_call_id`.
 - **Modify** `frontend/packages/core/src/types/events.ts`: declare nested execution event shapes.
@@ -278,5 +288,7 @@ class LLMClient:
 - [ ] **Same-UID Container Risk Acknowledged:** Sibling UID 1000 processes stealing the nonce can access whitelisted MCP tools and `llm.*` while the command is running; the Default-Deny whitelist only prevents re-executing host shell/admin tools.
 - [ ] **Scope Boundary Documented:** Covers managed commands in `_persist_reserve` (`execute` and `monitor`); subagent `driver.start` and direct `sandbox.execute` fallbacks do not receive command credentials.
 - [ ] **Prompt Cache Byte Stability:** System prompt remains byte-identical across conversation turns; tool stubs maintained via `/workspace/.codemode/tools.pyi` and reflection APIs.
-- [ ] **Correct Accounting:** Token usage recorded via `BillingRepository.insert_llm_event` with `parent_run_id`, never merged into parent `turn_usage`.
+- [ ] **Correct Accounting:** Token usage recorded via `BillingRepository.insert_llm_event` with `parent_run_id`, never merged into parent `turn_usage`. The write happens in the Code Mode `DispatchPolicy` usage callback, not inside `run_oneshot_llm`, so artifact `chat` still records nothing.
+- [ ] **No Second Bridge:** Code Mode does not add a parallel registry or one-shot client. It generalizes `services/artifact_bridge/` and `services/llm_oneshot.py`, and the artifact route's behavior (cookie auth, no `llm_call` row, no MCP) is unchanged.
+- [ ] **Surface Filtering:** `mcp.*` and `llm.classify` are absent from the artifact `catalogue()` response and return not-found on the artifact call route. Code Mode `memory.recall` is not the artifact memory handler.
 - [ ] **E2E Test Placement:** All tests touching FastAPI routes, database `AsyncSession`, Alembic, or Redis are placed in `backend/tests/e2e/`.

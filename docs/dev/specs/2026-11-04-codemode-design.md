@@ -17,6 +17,7 @@
 - [Command Lifecycle](2026-09-20-command-lifecycle-design.md)
 - [Multi-Instance Run Control](2026-05-25-multi-instance-run-control-design.md)
 - [Prompt Cache Discipline](../../../backend/docs/prompt-cache-discipline.md)
+- [Interactive Artifacts — Artifact Call Bridge](../plans/2026-11-26-artifact-call-bridge.md) ([#825](https://github.com/cubeplexai/cubeplex/pull/825))
 
 ---
 
@@ -161,6 +162,26 @@ Processes sharing the container under UID 1000 (`cubeplex`) can inspect `/proc/<
     - Interactive tools: `ask_user`.
     - Process/shell execution: `execute`, `monitor`.
     - Task and workspace control: `write_todos`, `persona_update`, `scheduled_tasks`, `subagent`.
+
+### 3.4 Shared Server Bridge with the Artifact Call Bridge
+
+[#825](https://github.com/cubeplexai/cubeplex/pull/825) shipped a second caller of the same shape: artifact HTML calls named, schema-validated functions through `services/artifact_bridge/` (`registry`, `dispatch`, and a one-shot `chat` handler). Code Mode does not get its own copy of that machinery, and the two front doors do not merge.
+
+**Routes stay on their trust boundary.**
+
+- The artifact route stays on port 8000: member cookie, artifact ownership, CSRF exemption limited to the call path. It builds a `CallContext` with `surface="artifact"`.
+- The Code Mode route stays on `ExchangeListener` port 8443 (`/api/v1/internal/context/dispatch`), authenticated by mTLS client-cert CN plus the Redis `command_nonce`. It builds a `CallContext` with `surface="sandbox"`. In `dev` mode the same router mounts on the public app with the existing egress dev headers. It is never served on port 8000 in production.
+- An iframe has no client certificate and cannot reach 8443. A sandbox process has no member cookie. Neither front door accepts the other's credentials.
+
+**One dispatch kernel, two policies.** Generalize `services/artifact_bridge/` into a caller-agnostic bridge (registry, `dispatch()`, `CallContext`) rather than adding a parallel package:
+
+- `FunctionSpec.allowed_callers` filters both `catalogue()` and `get_function()`. A function registered for `{"sandbox"}` is neither listed nor callable from the artifact route, and the reverse. `mcp.*` and `llm.classify` are sandbox-only: browser-reachable artifact HTML must not be able to discover or invoke workspace MCP servers.
+- Surface-specific behavior lives in a `DispatchPolicy` supplied by the route, not in branches inside `dispatch()`. The policy carries the quota key and limit (`artifact_id` / 8 per minute on the artifact side, `command_id` / 64 on the sandbox side), the timeout, and an optional usage callback.
+- The usage callback is how billing stays different. Artifact `chat` records nothing. Code Mode `llm.generate` / `llm.classify` write an `llm_call` row with `parent_run_id` set to the command's originating run, and do not touch the parent turn's `context_tokens`.
+
+**Shared one-shot LLM helper, not shared handlers.** `conversation_title._generate_title` and `artifact_bridge/functions/chat.py` already issue the same single-turn, no-tool completion. Extract `services/llm_oneshot.py` (`run_oneshot_llm`) and call it from title generation, artifact `chat`, and Code Mode `llm.generate` / `llm.classify`. The helper takes the system prompt, output limit, trace operation name, and the usage callback. It does not decide whether a row is written.
+
+**Do not reuse handlers just because the names match.** Code Mode `memory.recall` goes through the existing `memory_search` handler with a `ScopeContext` (personal / workspace / org). The artifact-side memory function, if added, is scoped to the calling user and is triggered from the browser. Those stay two handlers on two surfaces. MCP tool proxying (`tools.list`, `tools.describe`, `tools.call`) also stays out of the shared registry: it needs `slugify_for_namespace`, `allowed_callers: ["sandbox", "direct"]`, and `ScopeContext` filtering, which belong to the agent tool registry. The Code Mode route calls that layer directly.
 
 ---
 
@@ -329,6 +350,11 @@ When a script running inside `execute` invokes `cubeplex_context.tools` or `cube
 - Provide runtime introspection (`tools.list()`, `tools.describe()`).
 
 ### Phase 3: Sub-Model Delegation, Billing & UI Visualization
-- Connect `cubeplex_context.llm` to the workspace's configured model preset with strict concurrency limiting (max 4).
-- Record separate `llm_call` rows with `parent_run_id` and track costs via `billing_llm_events`.
+- Connect `cubeplex_context.llm` to the workspace's configured model preset through the shared one-shot helper, with strict concurrency limiting (max 4).
+- Record separate `llm_call` rows with `parent_run_id` and track costs via `billing_llm_events`. Artifact calls keep recording nothing; the usage callback on the Code Mode `DispatchPolicy` is what writes the row.
 - Implement nested event serialization in `agents/stream.py` and UI nested progress tree rendering.
+
+### Shared bridge (folded into Phases 1 and 3, not a fourth phase)
+- Generalize `services/artifact_bridge/` (shipped in [#825](https://github.com/cubeplexai/cubeplex/pull/825)) into the shared registry and `dispatch()`, with `allowed_callers` and a per-route `DispatchPolicy`.
+- Extract `services/llm_oneshot.py` and point conversation-title generation, artifact `chat`, and `llm.generate` / `llm.classify` at it.
+- Leave both HTTP entry points where they are. Do not register MCP proxy tools or Code Mode `memory.recall` on the artifact surface.
