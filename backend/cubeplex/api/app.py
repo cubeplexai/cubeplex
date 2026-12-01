@@ -518,6 +518,8 @@ async def lifespan(_app: FastAPI):  # type: ignore
             _exchange_app = build_exchange_app(
                 encryption_backend=_app.state.encryption_backend,
                 authenticator=_app.state.sidecar_authenticator,
+                redis=_app.state.redis,
+                redis_key_prefix=_app.state.redis_key_prefix,
             )
             _egress_listener = ExchangeListener(
                 _exchange_app,
@@ -875,7 +877,10 @@ def create_app(
     # app, so the cert-bound sandbox identity cannot be bypassed via the public
     # port.
     if _egress_auth_config.get("mode", "mtls") == "dev":
+        from cubeplex.api.routes import internal_context
+
         app.include_router(internal_egress.router, prefix="/api/v1")
+        app.include_router(internal_context.router, prefix="/api/v1")
 
     instrumentator.expose(app, include_in_schema=False)
 

@@ -208,6 +208,12 @@ RUN python3 -m venv /opt/venv \
         playwright==1.59.0 \
     && /opt/venv/bin/playwright install --with-deps chromium
 
+# In-sandbox code-mode client. Stdlib only; the build context is this directory,
+# so the package has to live beside the Dockerfile rather than at the repo root.
+COPY cubeplex_context /tmp/cubeplex_context
+RUN /opt/venv/bin/pip install --no-cache-dir /tmp/cubeplex_context \
+    && rm -rf /tmp/cubeplex_context
+
 # Curated premium libre fonts used by the preinstalled `pptx` (deckcraft) skill
 # and available to any deck/doc the agent builds: Inter + serif/display Latin
 # (OFL), LXGW WenKai + Smiley Sans + ZCOOL family (OFL CJK). All SIL OFL,

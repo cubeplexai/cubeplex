@@ -530,7 +530,7 @@ async def list_artifact_functions(
     await _require_artifact(session, ctx, conversation_id, artifact_id)
     if not config.get("artifact_bridge.enabled", True):
         return {"functions": []}
-    return {"functions": catalogue()}
+    return {"functions": catalogue(surface="artifact")}
 
 
 @router.post("/{artifact_id}/call/{fn_name}")

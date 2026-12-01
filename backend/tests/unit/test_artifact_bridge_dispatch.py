@@ -13,7 +13,7 @@ from cubeplex.cache import RedisHandle
 from cubeplex.config import config
 from cubeplex.models import Artifact, Role
 from cubeplex.services.artifact_bridge import dispatch
-from cubeplex.services.artifact_bridge.dispatch import _invoke
+from cubeplex.services.artifact_bridge.dispatch import _invoke, artifact_policy
 from cubeplex.services.artifact_bridge.types import (
     ArtifactBridgeDisabled,
     ArtifactCallContext,
@@ -21,6 +21,7 @@ from cubeplex.services.artifact_bridge.types import (
     ArtifactCallInvalidInput,
     ArtifactCallRateLimited,
     ArtifactFunction,
+    DispatchPolicy,
 )
 
 
@@ -84,26 +85,43 @@ def _function(handler: Any, **overrides: Any) -> ArtifactFunction:
     )
 
 
+def _policy(ctx: ArtifactCallContext, **overrides: Any) -> DispatchPolicy:
+    policy = artifact_policy(ctx)
+    if not overrides:
+        return policy
+    return DispatchPolicy(
+        quota_scope=overrides.get("quota_scope", policy.quota_scope),
+        quota_key=policy.quota_key,
+        quota_limit=overrides.get("quota_limit", policy.quota_limit),
+        timeout_seconds=overrides.get("timeout_seconds", policy.timeout_seconds),
+    )
+
+
 async def _echo(ctx: ArtifactCallContext, args: _EchoInput) -> dict[str, Any]:
     return {"text": args.text}
 
 
 async def test_valid_args_invoke_handler() -> None:
-    result = await _invoke(_ctx(), _function(_echo), {"text": "hi"}, redis=_redis())
+    ctx = _ctx()
+    result = await _invoke(
+        ctx, _function(_echo), {"text": "hi"}, redis=_redis(), policy=_policy(ctx)
+    )
     assert result == {"text": "hi"}
 
 
 async def test_invalid_args_are_rejected() -> None:
+    ctx = _ctx()
     with pytest.raises(ArtifactCallInvalidInput):
-        await _invoke(_ctx(), _function(_echo), {"nope": 1}, redis=_redis())
+        await _invoke(ctx, _function(_echo), {"nope": 1}, redis=_redis(), policy=_policy(ctx))
 
 
 async def test_handler_error_becomes_call_failed() -> None:
     async def _boom(ctx: ArtifactCallContext, args: _EchoInput) -> dict[str, Any]:
         raise RuntimeError("provider exploded")
 
+    ctx = _ctx()
     with pytest.raises(ArtifactCallFailed) as excinfo:
-        await _invoke(_ctx(), _function(_boom), {"text": "hi"}, redis=_redis())
+        await _invoke(ctx, _function(_boom), {"text": "hi"}, redis=_redis(), policy=_policy(ctx))
     assert "provider exploded" not in str(excinfo.value)
 
 
@@ -112,9 +130,14 @@ async def test_timeout_becomes_call_failed() -> None:
         await asyncio.sleep(0.5)
         return {"text": args.text}
 
+    ctx = _ctx()
     with pytest.raises(ArtifactCallFailed):
         await _invoke(
-            _ctx(), _function(_slow, timeout_seconds=0.05), {"text": "hi"}, redis=_redis()
+            ctx,
+            _function(_slow, timeout_seconds=0.05),
+            {"text": "hi"},
+            redis=_redis(),
+            policy=_policy(ctx),
         )
 
 
@@ -122,10 +145,11 @@ async def test_rate_limit_blocks_past_budget() -> None:
     redis = _redis()
     ctx = _ctx()
     function = _function(_echo, rate_limit_per_minute=2)
+    policy = _policy(ctx)
     for _ in range(2):
-        await _invoke(ctx, function, {"text": "hi"}, redis=redis)
+        await _invoke(ctx, function, {"text": "hi"}, redis=redis, policy=policy)
     with pytest.raises(ArtifactCallRateLimited):
-        await _invoke(ctx, function, {"text": "hi"}, redis=redis)
+        await _invoke(ctx, function, {"text": "hi"}, redis=redis, policy=policy)
 
 
 async def test_rate_limit_window_rotates(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -134,22 +158,28 @@ async def test_rate_limit_window_rotates(monkeypatch: pytest.MonkeyPatch) -> Non
     redis = _redis()
     ctx = _ctx()
     function = _function(_echo, rate_limit_per_minute=1)
-    await _invoke(ctx, function, {"text": "hi"}, redis=redis)
+    policy = _policy(ctx)
+    await _invoke(ctx, function, {"text": "hi"}, redis=redis, policy=policy)
     with pytest.raises(ArtifactCallRateLimited):
-        await _invoke(ctx, function, {"text": "hi"}, redis=redis)
+        await _invoke(ctx, function, {"text": "hi"}, redis=redis, policy=policy)
     clock["now"] += 61  # next minute bucket
-    assert await _invoke(ctx, function, {"text": "hi"}, redis=redis) == {"text": "hi"}
+    assert await _invoke(ctx, function, {"text": "hi"}, redis=redis, policy=policy) == {
+        "text": "hi"
+    }
 
 
 async def test_rate_limit_is_per_user_and_artifact() -> None:
     redis = _redis()
     function = _function(_echo, rate_limit_per_minute=1)
     first = _ctx()
-    await _invoke(first, function, {"text": "hi"}, redis=redis)
+    other = _ctx()
+    await _invoke(first, function, {"text": "hi"}, redis=redis, policy=_policy(first))
     # A different artifact (fresh context) has its own budget.
-    assert await _invoke(_ctx(), function, {"text": "hi"}, redis=redis) == {"text": "hi"}
+    assert await _invoke(other, function, {"text": "hi"}, redis=redis, policy=_policy(other)) == {
+        "text": "hi"
+    }
     with pytest.raises(ArtifactCallRateLimited):
-        await _invoke(first, function, {"text": "hi"}, redis=redis)
+        await _invoke(first, function, {"text": "hi"}, redis=redis, policy=_policy(first))
 
 
 async def test_dispatch_refuses_when_disabled() -> None:

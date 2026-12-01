@@ -5093,6 +5093,17 @@ class RunManager:
                     egress_proxy_supported=_sb_egress_ok,
                 )
 
+                from cubeplex.cache import RedisHandle, get_redis
+
+                _sandbox_redis = None
+                try:
+                    _sandbox_redis = RedisHandle(
+                        client=get_redis(),
+                        key_prefix=self._key_prefix,
+                    )
+                except Exception:
+                    logger.warning("command nonce store unavailable; context bridge disabled")
+
                 sandbox_mw = SandboxMiddleware(
                     sandbox=sandbox,
                     conversation_id=conversation_id,
@@ -5109,6 +5120,7 @@ class RunManager:
                     owner_token=(ctx.execution.attempt_id if ctx.execution is not None else None),
                     session_factory=async_session_maker,
                     validate_task_wait=validate_task_wait,
+                    redis=_sandbox_redis,
                 )
                 extra_ref_holder["sandbox_middleware"] = sandbox_mw
                 cubeloop_middleware.append(sandbox_mw)

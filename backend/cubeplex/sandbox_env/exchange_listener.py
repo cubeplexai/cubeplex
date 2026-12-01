@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import ssl
+from typing import Any
 
 import uvicorn
 from fastapi import FastAPI
@@ -43,9 +44,11 @@ def build_exchange_app(
     *,
     encryption_backend: EncryptionBackend,
     authenticator: SidecarAuthenticator,
+    redis: Any | None = None,
+    redis_key_prefix: str | None = None,
 ) -> FastAPI:
-    """A minimal app exposing ONLY the internal egress exchange route."""
-    from cubeplex.api.routes import internal_egress
+    """A minimal app exposing the egress exchange and context-call routes."""
+    from cubeplex.api.routes import internal_context, internal_egress
 
     app = FastAPI(
         title="CubePlex egress exchange",
@@ -55,7 +58,10 @@ def build_exchange_app(
     )
     app.state.encryption_backend = encryption_backend
     app.state.sidecar_authenticator = authenticator
+    app.state.redis = redis
+    app.state.redis_key_prefix = redis_key_prefix
     app.include_router(internal_egress.router, prefix="/api/v1")
+    app.include_router(internal_context.router, prefix="/api/v1")
     return app
 
 

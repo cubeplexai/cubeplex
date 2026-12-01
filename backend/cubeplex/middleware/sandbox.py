@@ -20,6 +20,7 @@ import asyncio
 import difflib
 import inspect
 import re
+import secrets
 import shlex
 import time
 import unicodedata
@@ -53,6 +54,7 @@ from cubeloop.types import StructuredValue
 from loguru import logger
 from pydantic import BaseModel, Field, model_validator
 
+from cubeplex.cache import RedisHandle
 from cubeplex.config import MAX_COMMAND_TIMEOUT_SECONDS, get_command_default_timeout_seconds
 from cubeplex.models.background_task import TaskStopReason
 from cubeplex.models.public_id import PREFIX_SANDBOX_COMMAND, generate_public_id
@@ -451,6 +453,7 @@ def _make_execute_tool(
     deadline_tasks: dict[str, asyncio.Task[None]] | None = None,
     on_live: Callable[[], None] | None = None,
     handoff: Callable[[str], Awaitable[bool]] | None = None,
+    command_env: Callable[[str], dict[str, str] | None] | None = None,
     auto_background: bool = True,
 ) -> AgentTool[_ExecuteArgs]:
     """Build the execute cubeloop.AgentTool backed by a sandbox instance.
@@ -665,6 +668,7 @@ def _make_execute_tool(
                     handle = await sandbox.start(
                         args.command,
                         timeout=background_timeout,
+                        envs=command_env(command_id) if command_env is not None else None,
                         on_started=_on_started,
                     )
                 except Exception:
@@ -892,6 +896,7 @@ def _make_execute_tool(
                             handle = await sandbox.start(
                                 args.command,
                                 timeout=background_timeout,
+                                envs=command_env(command_id) if command_env is not None else None,
                                 on_started=_on_started_auto,
                             )
                         except Exception:
@@ -1448,6 +1453,7 @@ def _make_monitor_tool(
     deadline_tasks: dict[str, asyncio.Task[None]] | None = None,
     on_live: Callable[[], None] | None = None,
     handoff: Callable[[str], Awaitable[bool]] | None = None,
+    command_env: Callable[[str], dict[str, str] | None] | None = None,
 ) -> AgentTool[_MonitorArgs]:
     lock = live_lock if live_lock is not None else asyncio.Lock()
     timeout_tasks = deadline_tasks if deadline_tasks is not None else {}
@@ -1565,7 +1571,11 @@ def _make_monitor_tool(
                     persist_error = exc
 
             try:
-                handle = await sandbox.start(args.command, on_started=_on_started)
+                handle = await sandbox.start(
+                    args.command,
+                    envs=command_env(command_id) if command_env is not None else None,
+                    on_started=_on_started,
+                )
             except Exception:
                 if reserved and persist_start_failed is not None:
                     await persist_start_failed(command_id, "provider start failed")
@@ -2334,6 +2344,7 @@ class SandboxMiddleware(Middleware):
         owner_token: str | None = None,
         session_factory: Any | None = None,
         validate_task_wait: _TaskWaitValidator | None = None,
+        redis: RedisHandle | None = None,
     ) -> None:
         self.sandbox = sandbox
         self.conversation_id = conversation_id
@@ -2347,6 +2358,8 @@ class SandboxMiddleware(Middleware):
         self.admission_id = admission_id
         self._task_owner_token = owner_token
         self._session_factory = session_factory
+        self._redis = redis
+        self._command_nonces: dict[str, str] = {}
         self._live_commands: dict[str, tuple[ProcessHandle, bool]] = {}
         self._command_deadline_tasks: dict[str, asyncio.Task[None]] = {}
         self._task_bindings: dict[str, _TaskCommandBinding] = {}
@@ -2386,6 +2399,7 @@ class SandboxMiddleware(Middleware):
                     handoff=(
                         self._handoff_conversation_command if session_factory is not None else None
                     ),
+                    command_env=self.command_env,
                 ),
                 _make_kill_execute_tool(
                     sandbox,
@@ -2410,6 +2424,7 @@ class SandboxMiddleware(Middleware):
                     deadline_tasks=self._command_deadline_tasks,
                     on_live=self._ensure_lease_task,
                     handoff=self._handoff_conversation_command,
+                    command_env=self.command_env,
                 ),
                 _make_wait_for_tasks_tool(
                     validate_task_wait=validate_task_wait,
@@ -2637,6 +2652,14 @@ class SandboxMiddleware(Middleware):
             owner_token=self._task_owner_token,
             sandbox_instance_id=reservation.command.sandbox_instance_id or "",
         )
+        if start_allowed:
+            await self._store_command_nonce(
+                reservation.command.id,
+                sandbox_instance_id=reservation.command.sandbox_instance_id or "",
+                timeout_seconds=timeout_seconds,
+                monitor_deadline_at=monitor_deadline_at,
+                now=now,
+            )
         return _ReservedCommand(
             command_id=reservation.command.id,
             task_id=reservation.task.id,
@@ -2664,6 +2687,7 @@ class SandboxMiddleware(Middleware):
                     now=datetime.now(UTC),
                 )
                 await session.commit()
+            await self._mark_command_nonce_running(command_id, provider_ref)
             return
         async with self._command_repo_ctx() as repo:
             if repo is None:
@@ -2673,6 +2697,7 @@ class SandboxMiddleware(Middleware):
             )
             if not ok:
                 raise RuntimeError(f"mark_running cas missed for {command_id}")
+        await self._mark_command_nonce_running(command_id, provider_ref)
 
     async def _persist_cursor(self, command_id: str, log_cursor: str) -> None:
         binding = self._task_bindings.get(command_id)
@@ -2719,6 +2744,7 @@ class SandboxMiddleware(Middleware):
             exit_code=None,
             notify=False,
         )
+        await self._delete_command_nonce(command_id)
 
     async def _persist_start_failed(self, command_id: str, message: str) -> None:
         binding = self._task_bindings.get(command_id)
@@ -2748,6 +2774,19 @@ class SandboxMiddleware(Middleware):
                 retry_at=now + timedelta(seconds=1),
             )
             await session.commit()
+        await self._delete_command_nonce(command_id)
+
+    async def _clear_nonce_if_terminal(self, command_id: str) -> None:
+        """Drop the nonce once the row has left starting/running.
+
+        Task observations and monitor terminalization return before the shared
+        terminal writer, so the delete has to follow the status, not the writer.
+        A still-live row keeps its nonce.
+        """
+        status = await self._persisted_command_status(command_id)
+        if status in ("starting", "running", None):
+            return
+        await self._delete_command_nonce(command_id)
 
     async def _persist_exited(
         self,
@@ -2777,6 +2816,7 @@ class SandboxMiddleware(Middleware):
             stop_reason=TaskStopReason.deadline,
             logs_confirmed=logs_confirmed,
         ):
+            await self._clear_nonce_if_terminal(command_id)
             return
         if not logs_confirmed:
             return
@@ -2806,6 +2846,7 @@ class SandboxMiddleware(Middleware):
                 interrupt=False,
                 wake_text="monitor timeout reached",
             )
+        await self._clear_nonce_if_terminal(command_id)
 
     async def _persist_monitor_observation(
         self,
@@ -2842,6 +2883,7 @@ class SandboxMiddleware(Middleware):
                 interrupt=False,
                 wake_text=lines[-1][-4000:] if lines else f"monitor {snapshot.status}",
             )
+        await self._clear_nonce_if_terminal(command_id)
 
     async def _persist_monitor_timeout(
         self,
@@ -2858,6 +2900,7 @@ class SandboxMiddleware(Middleware):
             stop_reason=TaskStopReason.deadline,
             logs_confirmed=logs_confirmed,
         ):
+            await self._clear_nonce_if_terminal(command_id)
             return
         if not logs_confirmed:
             return
@@ -2941,6 +2984,7 @@ class SandboxMiddleware(Middleware):
             log_state="complete" if logs_confirmed else "retrying",
             logs_confirmed=logs_confirmed,
         ):
+            await self._clear_nonce_if_terminal(command_id)
             return
         await self._persist_discard(command_id)
 
@@ -2957,6 +3001,7 @@ class SandboxMiddleware(Middleware):
             log_state="complete" if logs_confirmed else "retrying",
             logs_confirmed=logs_confirmed,
         ):
+            await self._clear_nonce_if_terminal(command_id)
             return
         if not logs_confirmed:
             return
@@ -3027,6 +3072,7 @@ class SandboxMiddleware(Middleware):
             ),
             log_state="complete",
         ):
+            await self._clear_nonce_if_terminal(command_id)
             return
         from cubeplex.models.sandbox_command import SandboxCommandNoticeState
 
@@ -3046,6 +3092,90 @@ class SandboxMiddleware(Middleware):
                 finished_at=datetime.now(UTC),
                 notice_state=notice,
             )
+        await self._delete_command_nonce(command_id)
+
+    def _nonce_ttl(
+        self,
+        *,
+        timeout_seconds: int | None,
+        monitor_deadline_at: datetime | None,
+        now: datetime,
+    ) -> int:
+        if timeout_seconds is not None and timeout_seconds > 0:
+            return timeout_seconds
+        if monitor_deadline_at is not None:
+            remaining = int((monitor_deadline_at - now).total_seconds())
+            if remaining > 0:
+                return remaining
+        return 3600
+
+    def command_env(self, command_id: str) -> dict[str, str] | None:
+        """Env for a managed command. Unmanaged commands get nothing."""
+        nonce = self._command_nonces.get(command_id)
+        if nonce is None:
+            return None
+        return {
+            "CUBEPLEX_COMMAND_ID": command_id,
+            "CUBEPLEX_COMMAND_NONCE": nonce,
+            "CUBEPLEX_BRIDGE_URL": "http://127.0.0.1:8319",
+        }
+
+    async def _store_command_nonce(
+        self,
+        command_id: str,
+        *,
+        sandbox_instance_id: str,
+        timeout_seconds: int | None,
+        monitor_deadline_at: datetime | None,
+        now: datetime,
+    ) -> None:
+        if (
+            self._redis is None
+            or not sandbox_instance_id
+            or self.org_id is None
+            or self.workspace_id is None
+            or self.user_id is None
+            or self.conversation_id is None
+        ):
+            return
+        from cubeplex.services.context_bridge import CommandNonce, store_command_nonce
+
+        nonce = secrets.token_urlsafe(32)
+        await store_command_nonce(
+            self._redis,
+            CommandNonce(
+                nonce=nonce,
+                command_id=command_id,
+                sandbox_instance_id=sandbox_instance_id,
+                conversation_id=self.conversation_id,
+                org_id=self.org_id,
+                workspace_id=self.workspace_id,
+                user_id=self.user_id,
+                run_id=self.run_id or "",
+                status="starting",
+            ),
+            ttl_seconds=self._nonce_ttl(
+                timeout_seconds=timeout_seconds,
+                monitor_deadline_at=monitor_deadline_at,
+                now=now,
+            ),
+        )
+        self._command_nonces[command_id] = nonce
+
+    async def _mark_command_nonce_running(self, command_id: str, provider_ref: str) -> None:
+        if self._redis is None or command_id not in self._command_nonces:
+            return
+        from cubeplex.services.context_bridge import mark_command_nonce_running
+
+        await mark_command_nonce_running(self._redis, command_id, provider_ref)
+
+    async def _delete_command_nonce(self, command_id: str) -> None:
+        self._command_nonces.pop(command_id, None)
+        if self._redis is None:
+            return
+        from cubeplex.services.context_bridge import delete_command_nonce
+
+        await delete_command_nonce(self._redis, command_id)
 
     async def _renew_live_leases(self) -> None:
         if not self._live_commands or self._session_factory is None:

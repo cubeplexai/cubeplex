@@ -1,16 +1,16 @@
-"""Types for the artifact call bridge.
+"""Types for the shared call bridge.
 
-The bridge is the only surface agent-authored artifact HTML may call at
-runtime. Functions are registered declaratively (see ``functions/``), so a new
-capability is a handler module plus one registration — not a new route, not a
-new client contract.
+Two front doors call through here: artifact HTML on the public API, and a
+managed sandbox command through the egress exchange. Functions are registered
+declaratively (see ``functions/``). Limits, validation, and error translation
+are shared; anything that differs by caller lives on :class:`DispatchPolicy`.
 """
 
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel
 
@@ -20,13 +20,15 @@ if TYPE_CHECKING:
     from cubeplex.credentials.encryption import EncryptionBackend
     from cubeplex.models import Artifact, Role
 
+CallSurface = Literal["artifact", "sandbox"]
+
 
 class ArtifactCallError(Exception):
     """Base error for bridge calls; the route maps these onto HTTP statuses."""
 
 
 class ArtifactFunctionNotFound(ArtifactCallError):
-    """The requested function name is not registered."""
+    """The requested function name is not registered for this surface."""
 
 
 class ArtifactCallInvalidInput(ArtifactCallError):
@@ -49,9 +51,9 @@ class ArtifactBridgeDisabled(ArtifactCallFailed):
 class ArtifactCallContext:
     """Everything a bridge function may need to stay scoped and authorized.
 
-    Built by the authenticated route today. A future share-token route builds
-    the same object from a share token, so functions never learn which front
-    door the call came through.
+    Built by the route, never by the function. ``surface`` is which front door
+    the call came through; ``artifact`` is set only for the artifact route, and
+    ``run_id`` / ``command_id`` only for a managed sandbox command.
     """
 
     org_id: str
@@ -59,20 +61,46 @@ class ArtifactCallContext:
     user_id: str
     role: Role
     conversation_id: str
-    artifact: Artifact
-    session: AsyncSession
+    surface: CallSurface = "artifact"
+    artifact: Artifact | None = None
+    session: AsyncSession | None = None
     encryption_backend: EncryptionBackend | None = None
     tracer: Any | None = None
+    run_id: str | None = None
+    command_id: str | None = None
+
+    def require_artifact(self) -> Artifact:
+        """The artifact route always sets this; a sandbox caller must not reach here."""
+        if self.artifact is None:
+            raise ArtifactCallFailed("artifact context required")
+        return self.artifact
+
+
+@dataclass(frozen=True)
+class DispatchPolicy:
+    """Surface-specific limits, supplied by the route so dispatch stays branch-free.
+
+    ``quota_key`` names the counter family; ``quota_scope`` is the id it is keyed
+    on (the artifact id's user scope, or the command id). ``on_llm_usage`` is how
+    billing stays different: the artifact route passes ``None`` and records nothing.
+    """
+
+    quota_scope: str
+    quota_key: str
+    quota_limit: int
+    timeout_seconds: float
+    on_llm_usage: Callable[[dict[str, Any]], Awaitable[None]] | None = None
 
 
 @dataclass(frozen=True)
 class ArtifactFunction:
-    """One callable capability exposed to artifact HTML."""
+    """One callable capability exposed to a bridge caller."""
 
     name: str
     description: str
     input_model: type[BaseModel]
     handler: Callable[[ArtifactCallContext, Any], Awaitable[dict[str, Any]]]
+    allowed_callers: frozenset[CallSurface] = field(default_factory=lambda: frozenset({"artifact"}))
     rate_limit_per_minute: int | None = None
     timeout_seconds: float | None = None
-    # None on either field means "use the artifact_bridge config default".
+    # None on either limit field means "use the DispatchPolicy / config default".

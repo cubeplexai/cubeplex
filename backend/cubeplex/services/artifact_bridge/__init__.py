@@ -5,7 +5,11 @@ Front door today is the authenticated workspace route in
 ``functions/`` — limits, validation, and error translation are shared here.
 """
 
-from cubeplex.services.artifact_bridge.dispatch import dispatch
+from cubeplex.services.artifact_bridge.dispatch import (
+    artifact_policy,
+    dispatch,
+    sandbox_policy,
+)
 from cubeplex.services.artifact_bridge.registry import (
     catalogue,
     get_function,
@@ -20,6 +24,7 @@ from cubeplex.services.artifact_bridge.types import (
     ArtifactCallRateLimited,
     ArtifactFunction,
     ArtifactFunctionNotFound,
+    DispatchPolicy,
 )
 
 __all__ = [
@@ -31,8 +36,11 @@ __all__ = [
     "ArtifactCallRateLimited",
     "ArtifactFunction",
     "ArtifactFunctionNotFound",
+    "DispatchPolicy",
+    "artifact_policy",
     "catalogue",
     "dispatch",
     "get_function",
     "register_function",
+    "sandbox_policy",
 ]
