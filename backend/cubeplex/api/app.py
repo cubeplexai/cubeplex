@@ -520,6 +520,8 @@ async def lifespan(_app: FastAPI):  # type: ignore
                 authenticator=_app.state.sidecar_authenticator,
                 redis=_app.state.redis,
                 redis_key_prefix=_app.state.redis_key_prefix,
+                mcp_user_token_signer=_app.state.mcp_user_token_signer,
+                tracer=_app.state.tracer,
             )
             _egress_listener = ExchangeListener(
                 _exchange_app,

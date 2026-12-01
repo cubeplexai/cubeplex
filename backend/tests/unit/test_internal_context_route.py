@@ -1,0 +1,405 @@
+"""The internal context route: auth, tool assembly, and sandbox lifetime.
+
+No live Redis, database, or sandbox. The registry, nonce store, and provider
+are pinned so the tests exercise the route itself.
+"""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from pydantic import BaseModel
+
+from cubeplex.api.routes.internal_context import (
+    ContextDispatchRequest,
+    _command_sandbox,
+    _llm,
+    _mcp_tools,
+    _native_tools,
+    _tools,
+    _tools_for_command,
+    context_dispatch,
+)
+from cubeplex.services.artifact_bridge import (
+    ArtifactBridgeDisabled,
+    ArtifactCallFailed,
+    ArtifactCallInvalidInput,
+    ArtifactCallRateLimited,
+    ArtifactFunctionNotFound,
+)
+from cubeplex.services.context_bridge import CommandNonce
+
+
+class _ReadArgs(BaseModel):
+    path: str
+
+
+class _ReadTool:
+    """A sandbox read tool whose handler needs the handle to stay open."""
+
+    def __init__(self, sandbox: Any) -> None:
+        self.name = "read"
+        self.description = "read a file"
+        self.parameters = _ReadArgs
+        self.sandbox = sandbox
+        self.saw_open = False
+
+    async def handler(self, tool_call_id: str, args: _ReadArgs) -> str:
+        del tool_call_id
+        self.saw_open = self.sandbox.open
+        return args.path
+
+
+class _Sandbox:
+    def __init__(self) -> None:
+        self.id = "sbx_1"
+        self.open = True
+        self.closed = False
+
+    async def close(self) -> None:
+        self.open = False
+        self.closed = True
+
+
+class _Provider:
+    def __init__(self, sandbox: _Sandbox) -> None:
+        self.sandbox = sandbox
+        self.capabilities = SimpleNamespace(reconnect=True)
+        self.connected: list[str] = []
+
+    async def connect(self, instance_id: str) -> _Sandbox:
+        self.connected.append(instance_id)
+        return self.sandbox
+
+
+def _command() -> CommandNonce:
+    return CommandNonce(
+        nonce="nonce",
+        command_id="cmd_1",
+        sandbox_instance_id="sbx_1",
+        conversation_id="conv_1",
+        org_id="org_1",
+        workspace_id="ws_1",
+        user_id="usr_1",
+        run_id="run_1",
+        status="running",
+    )
+
+
+def _request(registry: Any = None) -> SimpleNamespace:
+    return SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(context_tool_registry=registry))
+    )
+
+
+@pytest.mark.asyncio
+async def test_pinned_registry_skips_the_sandbox_reconnect() -> None:
+    tool = SimpleNamespace(name="calculator", description="calc", parameters={"type": "object"})
+
+    async def execute(**arguments: object) -> object:
+        return {"arguments": arguments}
+
+    tool.execute = execute
+    body = ContextDispatchRequest(action="tool_list")
+    response = await _tools(_request([tool]), _command(), body)
+    assert response.result == [{"name": "calculator", "description": "calc"}]
+
+
+@pytest.mark.asyncio
+async def test_read_runs_while_the_reconnected_sandbox_is_open(monkeypatch) -> None:
+    sandbox = _Sandbox()
+    provider = _Provider(sandbox)
+    built: list[_ReadTool] = []
+
+    async def fake_command_sandbox(command: Any) -> Any:
+        del command
+
+        @asynccontextmanager
+        async def _open() -> Any:
+            yield sandbox
+
+        return _open
+
+    async def fake_tools(request: Any, command: Any, *, sandbox: Any | None = None) -> list[Any]:
+        del request, command
+        tool = _ReadTool(sandbox)
+        built.append(tool)
+        return [tool]
+
+    monkeypatch.setattr(
+        "cubeplex.api.routes.internal_context._command_sandbox", fake_command_sandbox
+    )
+    monkeypatch.setattr("cubeplex.api.routes.internal_context._tools_for_command", fake_tools)
+    body = ContextDispatchRequest(action="tool_call", tool_name="read", arguments={"path": "a.md"})
+    response = await _tools(_request(), _command(), body)
+
+    assert response.result == "a.md"
+    assert built[0].saw_open is True
+    del provider
+
+
+@pytest.mark.asyncio
+async def test_command_sandbox_reconnects_with_the_recorded_provider(monkeypatch) -> None:
+    sandbox = _Sandbox()
+    provider = _Provider(sandbox)
+    manager = SimpleNamespace(
+        registry=SimpleNamespace(get=lambda name: provider if name == "local" else None)
+    )
+
+    class _Session:
+        async def __aenter__(self) -> _Session:
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+        async def get(self, *_args: object) -> SimpleNamespace:
+            return SimpleNamespace(provider="local")
+
+    monkeypatch.setattr("cubeplex.sandbox.manager.get_sandbox_manager_or_none", lambda: manager)
+    monkeypatch.setattr("cubeplex.db.async_session_maker", lambda: _Session(), raising=False)
+
+    opener = await _command_sandbox(_command())
+    assert opener is not None
+    async with opener() as attached:
+        assert attached is sandbox
+        assert provider.connected == ["sbx_1"]
+        assert sandbox.closed is False
+    assert sandbox.closed is True
+
+
+def test_native_tools_are_the_four_read_only_names(monkeypatch) -> None:
+    class _Tool:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    monkeypatch.setattr(
+        "cubeplex.tools.registry.list_builtin_tools",
+        lambda: [_Tool("calculator"), _Tool("datetime"), _Tool("execute"), _Tool("write")],
+    )
+    monkeypatch.setattr(
+        "cubeplex.tools.builtin.memory.create_memory_tools",
+        lambda **_kwargs: [_Tool("memory_search"), _Tool("memory_save")],
+    )
+    monkeypatch.setattr(
+        "cubeplex.middleware.sandbox._make_file_read_tool",
+        lambda sandbox, conversation_id: _Tool("read"),
+    )
+
+    names = {tool.name for tool in _native_tools(_command(), sandbox=object())}
+    assert names == {"calculator", "datetime", "memory_search", "read"}
+
+
+@pytest.mark.asyncio
+async def test_dispatch_rejects_a_nonce_that_does_not_match(monkeypatch) -> None:
+    from fastapi import HTTPException
+
+    command = _command()
+
+    class _Authenticator:
+        async def verify(self, request: Any) -> SimpleNamespace:
+            del request
+            return SimpleNamespace(sandbox_id=command.sandbox_instance_id)
+
+    async def load(_redis: Any, command_id: str) -> CommandNonce:
+        assert command_id == command.command_id
+        return command
+
+    monkeypatch.setattr("cubeplex.api.routes.internal_context.load_command_nonce", load)
+    request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace()),
+        headers={
+            "x-codemode-command-id": command.command_id,
+            "x-codemode-nonce": "wrong-nonce",
+        },
+    )
+    body = ContextDispatchRequest(action="tool_list")
+    with pytest.raises(HTTPException) as caught:
+        await context_dispatch(
+            body, request, session=None, redis=None, authenticator=_Authenticator()
+        )  # type: ignore[arg-type]
+    assert caught.value.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_llm_dispatch_uses_the_sandbox_surface(monkeypatch) -> None:
+    seen: dict[str, Any] = {}
+
+    async def fake_dispatch(
+        context: Any, name: str, arguments: dict[str, Any], **kwargs: Any
+    ) -> str:
+        seen["surface"] = context.surface
+        seen["name"] = name
+        seen["quota_key"] = kwargs["policy"].quota_key
+        return "classified"
+
+    monkeypatch.setattr("cubeplex.api.routes.internal_context.dispatch", fake_dispatch)
+    encryption = object()
+    tracer = object()
+    request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(encryption_backend=encryption, tracer=tracer))
+    )
+    body = ContextDispatchRequest(action="llm_classify", arguments={"text": "hi"})
+    response = await _llm(request, session=None, redis=None, command=_command(), body=body)  # type: ignore[arg-type]
+    assert response.result == "classified"
+    assert seen == {"surface": "sandbox", "name": "llm.classify", "quota_key": "sandbox"}
+
+
+@pytest.mark.asyncio
+async def test_llm_forwards_encryption_and_tracer_and_maps_errors(monkeypatch) -> None:
+    from fastapi import HTTPException
+
+    seen: dict[str, Any] = {}
+    encryption = object()
+    tracer = object()
+
+    async def capture(context: Any, name: str, arguments: dict[str, Any], **kwargs: Any) -> str:
+        del name, arguments, kwargs
+        seen["encryption"] = context.encryption_backend
+        seen["tracer"] = context.tracer
+        return "ok"
+
+    monkeypatch.setattr("cubeplex.api.routes.internal_context.dispatch", capture)
+    request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(encryption_backend=encryption, tracer=tracer))
+    )
+    body = ContextDispatchRequest(action="llm_generate", arguments={"prompt": "hi"})
+    await _llm(request, session=None, redis=None, command=_command(), body=body)  # type: ignore[arg-type]
+    assert seen == {"encryption": encryption, "tracer": tracer}
+
+    for exc, code in (
+        (ArtifactFunctionNotFound("missing"), 404),
+        (ArtifactCallInvalidInput("bad"), 400),
+        (ArtifactCallRateLimited("slow"), 429),
+        (ArtifactBridgeDisabled(), 503),
+        (ArtifactCallFailed("boom"), 502),
+    ):
+
+        async def fail(*_args: Any, _exc: Exception = exc, **_kwargs: Any) -> Any:
+            raise _exc
+
+        monkeypatch.setattr("cubeplex.api.routes.internal_context.dispatch", fail)
+        with pytest.raises(HTTPException) as caught:
+            await _llm(request, session=None, redis=None, command=_command(), body=body)  # type: ignore[arg-type]
+        assert caught.value.status_code == code
+
+
+@pytest.mark.asyncio
+async def test_tools_for_command_combines_native_and_mcp(monkeypatch) -> None:
+    native = SimpleNamespace(name="calculator")
+    mcp = SimpleNamespace(name="linear__list_issues")
+
+    monkeypatch.setattr(
+        "cubeplex.api.routes.internal_context._native_tools",
+        lambda command, sandbox=None: [native],
+    )
+
+    async def fake_mcp(request: Any, command: Any) -> list[Any]:
+        del request, command
+        return [mcp]
+
+    monkeypatch.setattr("cubeplex.api.routes.internal_context._mcp_tools", fake_mcp)
+    combined = await _tools_for_command(_request(), _command(), sandbox=object())
+    assert combined == [native, mcp]
+
+
+@pytest.mark.asyncio
+async def test_mcp_tools_builds_workspace_loader_and_survives_errors(monkeypatch) -> None:
+    loaded_tool = SimpleNamespace(name="linear__list_issues")
+
+    class _Session:
+        async def __aenter__(self) -> _Session:
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+    async def fake_loader(**kwargs: Any) -> tuple[list[Any], list[Any]]:
+        assert kwargs["workspace_id"] == "ws_1"
+        assert kwargs["user_id"] == "usr_1"
+        return [loaded_tool], []
+
+    monkeypatch.setattr("cubeplex.db.async_session_maker", lambda: _Session(), raising=False)
+    monkeypatch.setattr(
+        "cubeplex.credentials.dependencies.build_credential_service", lambda *a, **k: object()
+    )
+    monkeypatch.setattr(
+        "cubeplex.mcp.cubeloop_runtime.load_workspace_mcp_tools_for_cubeloop", fake_loader
+    )
+    request = SimpleNamespace(
+        app=SimpleNamespace(
+            state=SimpleNamespace(
+                encryption_backend=object(),
+                mcp_user_token_signer=object(),
+                redis=object(),
+            )
+        )
+    )
+    assert await _mcp_tools(request, _command()) == [loaded_tool]  # type: ignore[arg-type]
+
+    async def broken_loader(**_kwargs: Any) -> Any:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(
+        "cubeplex.mcp.cubeloop_runtime.load_workspace_mcp_tools_for_cubeloop", broken_loader
+    )
+    assert await _mcp_tools(request, _command()) == []  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_context_dispatch_checks_live_row_and_dispatches(monkeypatch) -> None:
+    from fastapi import HTTPException
+
+    command = _command()
+
+    class _Authenticator:
+        async def verify(self, request: Any) -> SimpleNamespace:
+            del request
+            return SimpleNamespace(sandbox_id=command.sandbox_instance_id)
+
+    async def load(_redis: Any, command_id: str) -> CommandNonce:
+        assert command_id == command.command_id
+        return command
+
+    class _Session:
+        def __init__(self, status: str) -> None:
+            self._status = status
+
+        async def get(self, *_args: object) -> SimpleNamespace:
+            return SimpleNamespace(
+                org_id=command.org_id,
+                workspace_id=command.workspace_id,
+                status=self._status,
+            )
+
+    monkeypatch.setattr("cubeplex.api.routes.internal_context.load_command_nonce", load)
+    tool = SimpleNamespace(name="datetime", description="now", parameters={"type": "object"})
+    request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(context_tool_registry=[tool])),
+        headers={
+            "x-codemode-command-id": command.command_id,
+            "x-codemode-nonce": command.nonce,
+        },
+    )
+    body = ContextDispatchRequest(action="tool_list")
+    response = await context_dispatch(
+        body,
+        request,  # type: ignore[arg-type]
+        session=_Session("running"),  # type: ignore[arg-type]
+        redis=None,  # type: ignore[arg-type]
+        authenticator=_Authenticator(),  # type: ignore[arg-type]
+    )
+    assert response.result == [{"name": "datetime", "description": "now"}]
+
+    with pytest.raises(HTTPException) as dead:
+        await context_dispatch(
+            body,
+            request,  # type: ignore[arg-type]
+            session=_Session("exited"),  # type: ignore[arg-type]
+            redis=None,  # type: ignore[arg-type]
+            authenticator=_Authenticator(),  # type: ignore[arg-type]
+        )
+    assert dead.value.status_code == 403

@@ -46,6 +46,12 @@ def response_text(response: Any) -> str:
     return "".join(block.text for block in response.content if isinstance(block, TextContent))
 
 
+def _model_id(bound: Any, response: Any) -> str:
+    spec = getattr(bound, "spec", None)
+    model_id = getattr(spec, "id", None) or getattr(response, "model", None)
+    return str(model_id or "")
+
+
 def _usage_from(
     response: Any, *, operation: str, model_id: str, metadata: Mapping[str, str]
 ) -> OneshotUsage:
@@ -103,7 +109,7 @@ async def run_oneshot_llm(
     ``reasoning_off`` is for latency-sensitive callers that must not stall on a
     reasoning model.
     """
-    from cubeloop.providers.base import ReasoningControl, StreamOptions, TextContent, UserMessage
+    from cubeloop.providers.base import TextContent, UserMessage
 
     snap = await load_llm_snapshot(session, org_id, encryption_backend)
     resolved = resolve_preset(snap, preset)
@@ -112,16 +118,34 @@ async def run_oneshot_llm(
     metadata = dict(trace_metadata or {})
     messages = [UserMessage(content=[TextContent(text=user_prompt)])]
 
-    # The traced path's generate() builds its own StreamOptions, so a caller
-    # that must keep reasoning off (title generation) cannot go through it.
-    # Both paths still share snapshot, preset, and the output ceiling.
-    if tracer is not None and not reasoning_off:
+    # Title generation passes reasoning_off. cubeloop's traced generate() builds
+    # its own StreamOptions and cannot turn reasoning off, so that caller stays
+    # on the direct path. Tracing still wraps the call: the session is what
+    # records the span, and the model call is the same one either way.
+    if tracer is not None and reasoning_off:
+        async with tracer.oneshot(
+            model=bound,
+            operation=operation,
+            metadata=metadata or None,
+        ):
+            return await _generate_direct(
+                bound,
+                messages=messages,
+                system_prompt=system_prompt,
+                max_output_tokens=limit,
+                operation=operation,
+                metadata=metadata,
+                on_usage=on_usage,
+                reasoning_off=True,
+            )
+
+    if tracer is not None:
         async with tracer.oneshot(
             model=bound,
             operation=operation,
             metadata=metadata or None,
         ) as trace_session:
-            return cast(
+            text = cast(
                 str,
                 await trace_session.generate(
                     system=system_prompt,
@@ -129,6 +153,56 @@ async def run_oneshot_llm(
                     max_output_tokens=limit,
                 ),
             )
+            # generate() returns text only. cubeloop stashes the provider
+            # response on the run when the text is non-empty; that message is
+            # what carries usage for billing.
+            response = _oneshot_response(trace_session)
+            if response is not None:
+                await _emit_usage(
+                    on_usage,
+                    _usage_from(
+                        response,
+                        operation=operation,
+                        model_id=_model_id(bound, response),
+                        metadata=metadata,
+                    ),
+                )
+            return text
+
+    return await _generate_direct(
+        bound,
+        messages=messages,
+        system_prompt=system_prompt,
+        max_output_tokens=limit,
+        operation=operation,
+        metadata=metadata,
+        on_usage=on_usage,
+        reasoning_off=reasoning_off,
+    )
+
+
+def _oneshot_response(trace_session: Any) -> Any:
+    """The assistant message cubeloop stashed, or None if the trace hid it."""
+    run = getattr(trace_session, "_run", None)
+    output = getattr(run, "output_messages", None)
+    if not output:
+        return None
+    return output[-1]
+
+
+async def _generate_direct(
+    bound: Any,
+    *,
+    messages: list[Any],
+    system_prompt: str,
+    max_output_tokens: int,
+    operation: str,
+    metadata: Mapping[str, str],
+    on_usage: Callable[[OneshotUsage], Awaitable[None]] | None,
+    reasoning_off: bool,
+) -> str:
+    """One completion without a trace session. Reasoning can be forced off."""
+    from cubeloop.providers.base import ReasoningControl, StreamOptions
 
     abort = asyncio.Event()
     options = StreamOptions(
@@ -140,7 +214,7 @@ async def run_oneshot_llm(
             messages=messages,
             system_prompt=system_prompt,
             options=options,
-            max_output_tokens=limit,
+            max_output_tokens=max_output_tokens,
         )
     except BaseException:
         abort.set()
@@ -153,6 +227,11 @@ async def run_oneshot_llm(
 
     await _emit_usage(
         on_usage,
-        _usage_from(response, operation=operation, model_id=bound.spec.id, metadata=metadata),
+        _usage_from(
+            response,
+            operation=operation,
+            model_id=_model_id(bound, response),
+            metadata=metadata,
+        ),
     )
     return response_text(response)

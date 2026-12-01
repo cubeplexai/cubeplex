@@ -5093,12 +5093,12 @@ class RunManager:
                     egress_proxy_supported=_sb_egress_ok,
                 )
 
-                from cubeplex.cache import RedisHandle, get_redis
+                from cubeplex.cache import RedisHandle
 
                 _sandbox_redis = None
                 try:
                     _sandbox_redis = RedisHandle(
-                        client=get_redis(),
+                        client=self._redis,
                         key_prefix=self._key_prefix,
                     )
                 except Exception:

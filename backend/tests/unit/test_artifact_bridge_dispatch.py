@@ -21,6 +21,7 @@ from cubeplex.services.artifact_bridge.types import (
     ArtifactCallInvalidInput,
     ArtifactCallRateLimited,
     ArtifactFunction,
+    ArtifactFunctionNotFound,
     DispatchPolicy,
 )
 
@@ -190,3 +191,55 @@ async def test_dispatch_refuses_when_disabled() -> None:
             await dispatch(_ctx(), "chat", {"prompt": "hi"}, redis=_redis())
     finally:
         config.set("artifact_bridge.enabled", previous)
+
+
+def _sandbox_ctx() -> ArtifactCallContext:
+    ctx = _ctx()
+    return ArtifactCallContext(
+        org_id=ctx.org_id,
+        workspace_id=ctx.workspace_id,
+        user_id=ctx.user_id,
+        role=ctx.role,
+        conversation_id=ctx.conversation_id,
+        surface="sandbox",
+        session=ctx.session,
+    )
+
+
+async def test_artifact_switch_does_not_disable_the_sandbox_surface() -> None:
+    previous_artifact = config.get("artifact_bridge.enabled", True)
+    previous_code = config.get("codemode.enabled", True)
+    config.set("artifact_bridge.enabled", False)
+    config.set("codemode.enabled", True)
+    try:
+        # Phase 1 does not register llm.generate. Getting past the switch is
+        # the contract: a missing function, not "bridge disabled".
+        with pytest.raises(ArtifactFunctionNotFound):
+            await dispatch(
+                _sandbox_ctx(),
+                "llm.generate",
+                {"prompt": "hi"},
+                redis=_redis(),
+                policy=DispatchPolicy(
+                    quota_scope="cmd_1",
+                    quota_key="sandbox",
+                    quota_limit=64,
+                    timeout_seconds=30,
+                ),
+            )
+    finally:
+        config.set("artifact_bridge.enabled", previous_artifact)
+        config.set("codemode.enabled", previous_code)
+
+
+async def test_codemode_switch_disables_only_the_sandbox_surface() -> None:
+    previous = config.get("codemode.enabled", True)
+    config.set("codemode.enabled", False)
+    try:
+        with pytest.raises(ArtifactBridgeDisabled):
+            await dispatch(_sandbox_ctx(), "chat", {"prompt": "hi"}, redis=_redis())
+        with pytest.raises(Exception) as raised:
+            await dispatch(_ctx(), "chat", {"prompt": "hi"}, redis=_redis())
+        assert not isinstance(raised.value, ArtifactBridgeDisabled)
+    finally:
+        config.set("codemode.enabled", previous)

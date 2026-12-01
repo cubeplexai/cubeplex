@@ -118,9 +118,7 @@ def _ensure_upstream_proxy() -> None:
 def _exchange(placeholder: str, host: str) -> tuple[str, list[str] | None] | None:
     ctx, url = _ctx_and_url()
     parts = urllib.parse.urlsplit(url)
-    conn = http.client.HTTPSConnection(
-        parts.hostname, parts.port or 443, context=ctx, timeout=5.0
-    )
+    conn = http.client.HTTPSConnection(parts.hostname, parts.port or 443, context=ctx, timeout=5.0)
     try:
         body = json.dumps({"placeholder": placeholder, "host": host})
         path = parts.path + (f"?{parts.query}" if parts.query else "")
@@ -144,9 +142,22 @@ def load(loader: Any) -> None:
     """
     del loader
     if os.environ.get("EGRESS_EXCHANGE_URL"):
-        import context_forward
+        # mitmproxy loads this file by path and does not put its directory on
+        # sys.path, so a bare import cannot see the sibling module.
+        import importlib.util
+        import sys
 
-        context_forward.start_in_background()
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        spec = importlib.util.spec_from_file_location(
+            "context_forward", os.path.join(here, "context_forward.py")
+        )
+        if spec is None or spec.loader is None:
+            raise ImportError("context_forward.py is missing next to inject.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.start_in_background()
 
 
 def tls_clienthello(data: Any) -> None:
@@ -162,7 +173,7 @@ def tls_clienthello(data: Any) -> None:
     if _upstream_proxy is None:
         return
     server = data.context.server
-    dest = (getattr(server, "address", None) or (None, None))
+    dest = getattr(server, "address", None) or (None, None)
     if dest[0] == _upstream_proxy[1][0] and dest[1] == _upstream_proxy[1][1]:
         return
     server.via = _upstream_proxy

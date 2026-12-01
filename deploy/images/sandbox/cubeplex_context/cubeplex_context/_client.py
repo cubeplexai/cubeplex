@@ -31,7 +31,9 @@ def credentials() -> tuple[str, str]:
     return command_id, nonce
 
 
-def post(action: str, *, tool_name: str | None = None, arguments: dict[str, Any] | None = None) -> Any:
+def post(
+    action: str, *, tool_name: str | None = None, arguments: dict[str, Any] | None = None
+) -> Any:
     """One request. Transport and HTTP failures raise; nothing is retried."""
     command_id, nonce = credentials()
     body = json.dumps(

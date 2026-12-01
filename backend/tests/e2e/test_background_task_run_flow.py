@@ -44,9 +44,10 @@ def _sandbox(context: ReservationContext) -> MagicMock:
         _command: str,
         *,
         timeout: int | None = None,
+        envs: dict[str, str] | None = None,
         on_started: Any = None,
     ) -> ProcessHandle:
-        del timeout
+        del timeout, envs
         if on_started is not None:
             await on_started("provider-process")
         return ProcessHandle(command_id="", provider_ref="provider-process")
