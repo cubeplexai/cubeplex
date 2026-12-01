@@ -20,14 +20,30 @@ from typing import Annotated, Any, cast
 from urllib.parse import quote
 
 import orjson
-from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
-from fastapi.responses import StreamingResponse
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+    status,
+)
 from loguru import logger
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.background import BackgroundTask
 
+from cubeplex.api.range_response import (
+    RangeNotSatisfiableError,
+    build_range_streaming_response,
+    guess_media_type,
+    parse_byte_range,
+    range_not_satisfiable_response,
+)
 from cubeplex.api.schemas.sandbox_policy import (
     SandboxCapabilitiesOut,
     SandboxStatusOut,
@@ -466,12 +482,14 @@ async def get_sandbox_file_content(
 
 @router.get("/files/download")
 async def download_sandbox_file(
+    request: Request,
     ctx: Annotated[RequestContext, Depends(require_member)],
     session: Annotated[AsyncSession, Depends(get_session)],
     path: str = Query(...),
     conversation_id: str | None = Query(default=None),
-) -> StreamingResponse:
-    """Stream a file from the sandbox as a download."""
+    inline: bool = Query(default=False),
+) -> Response:
+    """Stream a file from the sandbox (supports HTTP Range for media seeking)."""
     manager = get_sandbox_manager()
     scope_type, scope_id, owner_user_id = await _resolve_sandbox_scope(
         session, ctx, conversation_id
@@ -499,7 +517,36 @@ async def download_sandbox_file(
         sandbox = attachment.sandbox
         stack.push_async_callback(close_sandbox_handle, sandbox)
         normalized = _validate_path_within(path, sandbox.workdir)
-        stream = await stack.enter_async_context(sandbox.stream_file(normalized))
+        entry = await sandbox.stat_file(normalized)
+        if entry.is_dir:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="path is a directory",
+            )
+
+        total_size = entry.size
+        filename = posixpath.basename(normalized)
+        media_type = guess_media_type(filename)
+        disposition_header = {"Content-Disposition": content_disposition(filename, inline=inline)}
+
+        try:
+            byte_range = parse_byte_range(request.headers.get("range"), total_size)
+        except RangeNotSatisfiableError as exc:
+            return range_not_satisfiable_response(exc.total_size)
+
+        if total_size == 0:
+            return Response(
+                content=b"",
+                status_code=status.HTTP_200_OK,
+                media_type=media_type,
+                headers={**disposition_header, "Accept-Ranges": "bytes", "Content-Length": "0"},
+            )
+
+        offset = byte_range[0] if byte_range is not None else 0
+        length = (byte_range[1] - byte_range[0] + 1) if byte_range is not None else None
+        stream = await stack.enter_async_context(
+            sandbox.stream_file_range(normalized, offset=offset, length=length)
+        )
 
         async def chunks() -> AsyncIterator[bytes]:
             try:
@@ -508,12 +555,12 @@ async def download_sandbox_file(
             finally:
                 await stack.aclose()
 
-        filename = posixpath.basename(normalized)
-        mime, _ = mimetypes.guess_type(filename)
-        response = StreamingResponse(
+        response = build_range_streaming_response(
             chunks(),
-            media_type=mime or "application/octet-stream",
-            headers={"Content-Disposition": content_disposition(filename)},
+            total_size=total_size,
+            byte_range=byte_range,
+            media_type=media_type,
+            headers=disposition_header,
             background=BackgroundTask(stack.aclose),
         )
         streaming = True

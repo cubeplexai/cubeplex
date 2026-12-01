@@ -1,7 +1,6 @@
 """Artifacts API routes."""
 
 import io
-import mimetypes
 import secrets
 import tarfile
 from typing import Annotated, Any
@@ -15,6 +14,7 @@ from loguru import logger
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from cubeplex.api.range_response import stream_objectstore_candidates
 from cubeplex.auth.context import RequestContext
 from cubeplex.auth.dependencies import require_member
 from cubeplex.cache import RedisHandle, redis_dep
@@ -439,10 +439,11 @@ async def preview_artifact_file(
     artifact_id: str,
     version: int,
     file_path: str,
+    request: Request,
     session: Annotated[AsyncSession, Depends(get_session)],
     ctx: Annotated[RequestContext, Depends(require_member)],
 ) -> Response:
-    """Serve a single file from an artifact for iframe preview.
+    """Serve a single file from an artifact for preview (with HTTP Range support).
 
     The version is in the URL *path* (not a query parameter) so that
     relative URLs inside the served HTML resolve to the same version.
@@ -469,20 +470,21 @@ async def preview_artifact_file(
 
     try:
         store = get_objectstore_client()
-        for key in artifact_file_key_candidates(
-            artifact_id, version, file_path, artifact.conversation_id
-        ):
-            try:
-                data, stored_content_type = await store.download_file(key)
-                break
-            except ClientError as exc:
-                if exc.response.get("Error", {}).get("Code", "") not in ("NoSuchKey", "404"):
-                    raise
-        else:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"File not found: {file_path}",
-            )
+        return await stream_objectstore_candidates(
+            store,
+            artifact_file_key_candidates(artifact_id, version, file_path, artifact.conversation_id),
+            filename=file_path,
+            range_header=request.headers.get("range"),
+            headers={
+                "Cache-Control": "public, max-age=31536000, immutable",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+    except FileNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"File not found: {file_path}",
+        ) from None
     except HTTPException:
         raise
     except ClientError as e:
@@ -503,19 +505,6 @@ async def preview_artifact_file(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to serve preview file",
         ) from None
-
-    # Override content type from file extension for accuracy
-    mime, _ = mimetypes.guess_type(file_path)
-    media_type = mime or stored_content_type or "application/octet-stream"
-
-    return Response(
-        content=data,
-        media_type=media_type,
-        headers={
-            "Cache-Control": "public, max-age=31536000, immutable",
-            "X-Content-Type-Options": "nosniff",
-        },
-    )
 
 
 class ArtifactCallBody(BaseModel):

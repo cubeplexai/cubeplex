@@ -682,6 +682,21 @@ class LazySandbox(Sandbox):
 
         return _stream()
 
+    def stream_file_range(
+        self,
+        path: str,
+        *,
+        offset: int = 0,
+        length: int | None = None,
+    ) -> AbstractAsyncContextManager[AsyncIterator[bytes]]:
+        @asynccontextmanager
+        async def _stream() -> AsyncIterator[AsyncIterator[bytes]]:
+            sandbox = await self._ensure_with_retry()
+            async with sandbox.stream_file_range(path, offset=offset, length=length) as chunks:
+                yield chunks
+
+        return _stream()
+
     async def close(self) -> None:
         if self._sandbox is not None:
             await self._sandbox.close()

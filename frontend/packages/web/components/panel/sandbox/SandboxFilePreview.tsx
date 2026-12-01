@@ -92,11 +92,13 @@ function buildDownloadUrl(
   workspaceId: string,
   path: string,
   conversationId?: string | null,
+  inline = false,
 ): string {
   const convQs = conversationId ? `&conversation_id=${encodeURIComponent(conversationId)}` : ''
+  const inlineQs = inline ? '&inline=1' : ''
   return (
     `/api/v1/ws/${workspaceId}/sandbox/files/download` +
-    `?path=${encodeURIComponent(path)}${convQs}`
+    `?path=${encodeURIComponent(path)}${convQs}${inlineQs}`
   )
 }
 
@@ -173,16 +175,17 @@ export function SandboxFilePreview({
 }: SandboxFilePreviewProps) {
   const ext = getExtension(entry.name)
   const downloadUrl = buildDownloadUrl(workspaceId, entry.path, conversationId)
+  const inlineUrl = buildDownloadUrl(workspaceId, entry.path, conversationId, true)
 
   let body: ReactNode
   if (IMAGE_EXTENSIONS.has(ext)) {
-    body = <ImageViewer url={downloadUrl} alt={entry.name} />
+    body = <ImageViewer url={inlineUrl} alt={entry.name} />
   } else if (ext === '.pdf') {
-    body = <PdfPreview fileUrl={downloadUrl} />
+    body = <PdfPreview fileUrl={inlineUrl} />
   } else if (VIDEO_EXTENSIONS.has(ext)) {
-    body = <MediaPlayer url={downloadUrl} type="video" filename={entry.name} />
+    body = <MediaPlayer url={inlineUrl} type="video" filename={entry.name} />
   } else if (AUDIO_EXTENSIONS.has(ext)) {
-    body = <MediaPlayer url={downloadUrl} type="audio" filename={entry.name} />
+    body = <MediaPlayer url={inlineUrl} type="audio" filename={entry.name} />
   } else if (OFFICE_EXTENSIONS.has(ext)) {
     body = (
       <OfficeFilePreview entry={entry} workspaceId={workspaceId} conversationId={conversationId} />

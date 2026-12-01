@@ -21,6 +21,7 @@ import { DataPreview } from './DataPreview'
 import { FallbackPreview } from './FallbackPreview'
 import { SkillArtifactPreview } from './SkillArtifactPreview'
 import { OfficePreview } from './OfficePreview'
+import { MediaPlayer } from '@/components/shared/previews'
 import { buildDownloadUrl, buildPreviewUrl } from './previewUtils'
 import { ArtifactExpandDialog } from './ArtifactExpandDialog'
 
@@ -41,6 +42,20 @@ function isOfficeFile(artifact: Artifact): boolean {
   const filename = artifact.entry_file || artifact.path.split('/').pop() || ''
   const ext = filename.slice(filename.lastIndexOf('.')).toLowerCase()
   return OFFICE_EXTENSIONS.has(ext)
+}
+
+const VIDEO_EXTENSIONS = new Set(['.mp4', '.webm', '.mov', '.avi', '.mkv', '.ogv', '.m4v'])
+
+function getArtifactFilename(artifact: Artifact, fallback = 'file'): string {
+  return artifact.entry_file || artifact.path.split('/').pop() || fallback
+}
+
+function isVideoFile(artifact: Artifact): boolean {
+  if ((artifact.artifact_type as string) === 'video') return true
+  if (artifact.mime_type?.startsWith('video/')) return true
+  const filename = getArtifactFilename(artifact, '')
+  const dot = filename.lastIndexOf('.')
+  return dot >= 0 && VIDEO_EXTENSIONS.has(filename.slice(dot).toLowerCase())
 }
 
 function useFormatRelativeTime(): (dateStr: string) => string {
@@ -196,6 +211,12 @@ export function PreviewContent({
 
   if (isOfficeFile(artifact)) {
     return <OfficePreview artifact={artifact} version={version} workspaceId={workspaceId} />
+  }
+
+  if (isVideoFile(artifact)) {
+    const filename = getArtifactFilename(artifact, 'video.mp4')
+    const fileUrl = buildPreviewUrl(artifact, filename, version, workspaceId)
+    return <MediaPlayer url={fileUrl} type="video" filename={filename} />
   }
 
   switch (artifact.artifact_type) {
