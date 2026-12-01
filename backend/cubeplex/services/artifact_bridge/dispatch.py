@@ -1,7 +1,8 @@
-"""Validate, throttle, and invoke a registered artifact function.
+"""Validate, throttle, and invoke a registered bridge function.
 
 Every call goes through here, so limits and error translation are defined once
-for all present and future functions.
+for all present and future functions. Surface-specific quota and billing live
+on the :class:`DispatchPolicy` the route passes in.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from cubeplex.services.artifact_bridge.types import (
     ArtifactCallInvalidInput,
     ArtifactCallRateLimited,
     ArtifactFunction,
+    DispatchPolicy,
 )
 
 
@@ -32,15 +34,43 @@ def _limit(key: str, default: float) -> float:
     return float(config.get(f"artifact_bridge.{key}", default))
 
 
+def artifact_policy(ctx: ArtifactCallContext) -> DispatchPolicy:
+    """The artifact route's policy: per user / artifact / function / minute, no billing."""
+    if ctx.artifact is None:
+        raise ArtifactCallFailed("artifact context required")
+    return DispatchPolicy(
+        quota_scope=f"{ctx.user_id}:{ctx.artifact.id}",
+        quota_key="artifact",
+        quota_limit=int(_limit("rate_limit_per_minute", 20)),
+        timeout_seconds=_limit("timeout_seconds", 60),
+    )
+
+
+def sandbox_policy(ctx: ArtifactCallContext, *, timeout_seconds: float) -> DispatchPolicy:
+    """The sandbox route's policy: per command / function / minute.
+
+    Billing is attached by the caller via ``DispatchPolicy.on_llm_usage`` once
+    the sub-model handlers exist. Phase 1 records nothing.
+    """
+    if ctx.command_id is None:
+        raise ArtifactCallFailed("command context required")
+    return DispatchPolicy(
+        quota_scope=ctx.command_id,
+        quota_key="sandbox",
+        quota_limit=int(config.get("codemode.rate_limit_per_minute", 64)),
+        timeout_seconds=timeout_seconds,
+    )
+
+
 async def _enforce_rate_limit(
     redis: RedisHandle,
-    ctx: ArtifactCallContext,
     function: ArtifactFunction,
+    policy: DispatchPolicy,
     limit: int,
 ) -> None:
-    """Per-user, per-artifact, per-function fixed-window counter."""
+    """Fixed-window counter scoped by the policy, not by the surface."""
     bucket = int(time.time() // 60)
-    key = f"{redis.key_prefix}:artbridge:{ctx.user_id}:{ctx.artifact.id}:{function.name}:{bucket}"
+    key = f"{redis.key_prefix}:bridge:{policy.quota_key}:{policy.quota_scope}:{function.name}:{bucket}"
     # SET NX seeds the TTL before INCR counts: a crash between the two leaves an
     # expiring zero counter instead of a permanent key.
     await redis.client.set(key, 0, ex=120, nx=True)
@@ -55,6 +85,7 @@ async def _invoke(
     raw_args: Mapping[str, Any],
     *,
     redis: RedisHandle,
+    policy: DispatchPolicy,
 ) -> dict[str, Any]:
     try:
         args = function.input_model.model_validate(dict(raw_args))
@@ -63,12 +94,12 @@ async def _invoke(
 
     limit = function.rate_limit_per_minute
     if limit is None:
-        limit = int(_limit("rate_limit_per_minute", 20))
-    await _enforce_rate_limit(redis, ctx, function, limit)
+        limit = policy.quota_limit
+    await _enforce_rate_limit(redis, function, policy, limit)
 
-    timeout = function.timeout_seconds
-    if timeout is None:
-        timeout = _limit("timeout_seconds", 60)
+    timeout = (
+        function.timeout_seconds if function.timeout_seconds is not None else policy.timeout_seconds
+    )
     started = time.monotonic()
     try:
         async with asyncio.timeout(timeout):
@@ -76,16 +107,27 @@ async def _invoke(
     except ArtifactCallError:
         raise
     except TimeoutError:
-        logger.warning("artifact bridge timeout: fn={} artifact={}", function.name, ctx.artifact.id)
+        logger.warning(
+            "bridge timeout: fn={} surface={} scope={}",
+            function.name,
+            ctx.surface,
+            policy.quota_scope,
+        )
         raise ArtifactCallFailed("timed out") from None
-    except Exception as exc:  # handler faults must not leak provider internals
-        logger.exception("artifact bridge error: fn={} artifact={}", function.name, ctx.artifact.id)
-        raise ArtifactCallFailed("call failed") from exc
+    except Exception:  # handler faults must not leak provider internals
+        logger.exception(
+            "bridge error: fn={} surface={} scope={}",
+            function.name,
+            ctx.surface,
+            policy.quota_scope,
+        )
+        raise ArtifactCallFailed("call failed") from None
 
     logger.info(
-        "artifact bridge: fn={} artifact={} user={} ms={}",
+        "bridge: fn={} surface={} scope={} user={} ms={}",
         function.name,
-        ctx.artifact.id,
+        ctx.surface,
+        policy.quota_scope,
         ctx.user_id,
         int((time.monotonic() - started) * 1000),
     )
@@ -98,8 +140,16 @@ async def dispatch(
     raw_args: Mapping[str, Any],
     *,
     redis: RedisHandle,
+    policy: DispatchPolicy | None = None,
 ) -> dict[str, Any]:
-    """Invoke the named function on behalf of artifact HTML."""
+    """Invoke the named function for the surface ``ctx`` came from."""
     if not config.get("artifact_bridge.enabled", True):
         raise ArtifactBridgeDisabled()
-    return await _invoke(ctx, get_function(name), raw_args, redis=redis)
+    effective = policy if policy is not None else artifact_policy(ctx)
+    return await _invoke(
+        ctx,
+        get_function(name, surface=ctx.surface),
+        raw_args,
+        redis=redis,
+        policy=effective,
+    )

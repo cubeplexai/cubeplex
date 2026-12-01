@@ -1,8 +1,11 @@
-"""Registry of callable artifact functions.
+"""Registry of callable bridge functions.
 
 Registration is import-time: ``functions/__init__.py`` imports each handler
 module, which calls :func:`register_function` at module scope. Lookup triggers
 that import lazily so callers may import this module directly.
+
+``allowed_callers`` is enforced here, so a function registered for one surface
+is neither listed nor callable from the other.
 """
 
 from __future__ import annotations
@@ -13,6 +16,7 @@ from typing import Any
 from cubeplex.services.artifact_bridge.types import (
     ArtifactFunction,
     ArtifactFunctionNotFound,
+    CallSurface,
 )
 
 _FUNCTIONS: dict[str, ArtifactFunction] = {}
@@ -39,17 +43,20 @@ def _ensure_loaded() -> None:
         _loaded = True
 
 
-def get_function(name: str) -> ArtifactFunction:
-    """Resolve a registered function by name."""
+def get_function(name: str, *, surface: CallSurface | None = None) -> ArtifactFunction:
+    """Resolve a registered function by name, optionally for one surface."""
     _ensure_loaded()
     try:
-        return _FUNCTIONS[name]
+        function = _FUNCTIONS[name]
     except KeyError:
         raise ArtifactFunctionNotFound(name) from None
+    if surface is not None and surface not in function.allowed_callers:
+        raise ArtifactFunctionNotFound(name)
+    return function
 
 
-def catalogue() -> list[dict[str, Any]]:
-    """Describe every registered function so clients can discover them."""
+def catalogue(*, surface: CallSurface | None = None) -> list[dict[str, Any]]:
+    """Describe the functions a surface may call so clients can discover them."""
     _ensure_loaded()
     return [
         {
@@ -58,4 +65,5 @@ def catalogue() -> list[dict[str, Any]]:
             "input_schema": function.input_model.model_json_schema(),
         }
         for function in _FUNCTIONS.values()
+        if surface is None or surface in function.allowed_callers
     ]

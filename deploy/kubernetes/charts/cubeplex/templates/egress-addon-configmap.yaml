@@ -16,4 +16,6 @@ metadata:
 data:
   inject.py: |
 {{ .Files.Get "files/egress/inject.py" | indent 4 }}
+  context_forward.py: |
+{{ .Files.Get "files/egress/context_forward.py" | indent 4 }}
 {{- end -}}

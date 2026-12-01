@@ -22,7 +22,7 @@ the untraced path uses ``cubeloop.Provider.stream`` directly.
 
 import logging
 import re
-from typing import Any, cast
+from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -37,6 +37,7 @@ from cubeplex.prompts.title import (
     UI_LANGUAGE_PLACEHOLDER,
 )
 from cubeplex.repositories import ConversationRepository
+from cubeplex.services.llm_oneshot import output_limit, run_oneshot_llm
 
 logger = logging.getLogger(__name__)
 
@@ -136,8 +137,7 @@ def _build_prompt(snippet: str, ui_language: str) -> str:
 
 
 def title_output_limit(bound: Any) -> int:
-    members = getattr(bound, "chain", None) or (bound,)
-    return int(min(LLM_MAX_TOKENS, *(member.spec.max_tokens for member in members)))
+    return output_limit(bound, LLM_MAX_TOKENS)
 
 
 async def _generate_title(
@@ -148,57 +148,29 @@ async def _generate_title(
     tracer: Any | None = None,
     trace_metadata: dict[str, str] | None = None,
 ) -> str:
-    """One-shot title generation via cubeloop.Provider direct call.
+    """One-shot title generation via the shared completion helper.
 
     No agent loop needed — title generation is a single-turn request.
+    Reasoning stays off: title-gen is latency-sensitive and a reasoning model
+    here can stall (the 30s timeout incident). The prompt is fully in the user
+    message, so the system prompt is empty.
     """
-    from cubeloop.providers.base import ReasoningControl, StreamOptions, TextContent, UserMessage
-
-    snap = await load_llm_snapshot(session, org_id, encryption_backend)
-    preset = resolve_task_preset(snap, "title")
-    # cache_policy_factory=None → cubeloop's DefaultCacheMarkerPolicy. Title
-    # generation is a one-shot call with no prior conversation context, so
-    # no cache breakpoints will be inserted regardless of the policy used.
-    bound = build_chain_model(snap, preset)
-    bound.spec.max_tokens = title_output_limit(bound)
-
-    messages = [UserMessage(content=[TextContent(text=full_prompt)])]
-
-    if tracer is not None:
-        async with tracer.oneshot(
-            model=bound,
-            operation="conversation_title",
-            metadata=trace_metadata,
-        ) as title_session:
-            raw_text = cast(
-                str,
-                await title_session.generate(
-                    system="",
-                    messages=messages,
-                    max_output_tokens=title_output_limit(bound),
-                ),
-            )
-    else:
-        stream = await bound.provider.stream(
-            model=bound.spec,
-            messages=messages,
-            system_prompt="",  # title-gen prompt is fully in the user message
-            # Force reasoning off: title-gen is latency-sensitive and a
-            # reasoning model here can stall (the 30s timeout incident).
-            options=StreamOptions(reasoning=ReasoningControl(mode="off")),
-        )
-
-        parts: list[str] = []
-        async for evt in stream:
-            if evt.type == "text_delta":
-                if evt.delta:
-                    parts.append(evt.delta)
-            elif evt.type == "error":
-                raise RuntimeError(evt.error_message or "title generation failed")
-            elif evt.type == "done":
-                break
-        raw_text = "".join(parts)
-    return raw_text
+    return await run_oneshot_llm(
+        session,
+        org_id,
+        encryption_backend,
+        load_llm_snapshot=load_llm_snapshot,
+        resolve_preset=resolve_task_preset,
+        build_chain_model=build_chain_model,
+        preset="title",
+        system_prompt="",
+        user_prompt=full_prompt,
+        max_output_tokens=LLM_MAX_TOKENS,
+        operation="conversation_title",
+        trace_metadata=trace_metadata,
+        tracer=tracer,
+        reasoning_off=True,
+    )
 
 
 async def generate_and_apply_title(

@@ -41,6 +41,25 @@ def test_unknown_function_raises_not_found() -> None:
         get_function("does-not-exist")
 
 
+def test_sandbox_only_function_is_hidden_from_artifacts() -> None:
+    function = ArtifactFunction(
+        name="registry-test-sandbox-only",
+        description="sandbox only",
+        input_model=_NoopInput,
+        handler=_noop,
+        allowed_callers=frozenset({"sandbox"}),
+    )
+    register_function(function)
+    try:
+        assert function.name not in {entry["name"] for entry in catalogue(surface="artifact")}
+        assert function.name in {entry["name"] for entry in catalogue(surface="sandbox")}
+        with pytest.raises(ArtifactFunctionNotFound):
+            get_function(function.name, surface="artifact")
+        assert get_function(function.name, surface="sandbox").name == function.name
+    finally:
+        registry_module._FUNCTIONS.pop(function.name, None)
+
+
 def test_duplicate_registration_is_rejected() -> None:
     function = ArtifactFunction(
         name="registry-test-dup",

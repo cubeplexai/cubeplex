@@ -50,5 +50,6 @@ def test_build_exchange_app_mounts_only_exchange_route() -> None:
 
     paths = {route.path for route in app.routes}  # type: ignore[attr-defined]
     assert "/api/v1/internal/egress/exchange" in paths
+    assert "/api/v1/internal/context/dispatch" in paths
     # The public app's routes must NOT be present — this is a minimal app.
     assert not any(p.startswith("/api/v1/ws/") for p in paths)

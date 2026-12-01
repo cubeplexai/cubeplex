@@ -136,6 +136,19 @@ def _exchange(placeholder: str, host: str) -> tuple[str, list[str] | None] | Non
     return data["secret"], data.get("header_names")
 
 
+def load(loader: Any) -> None:
+    """Start the localhost forwarder once, when mitmproxy loads this addon.
+
+    Sandbox scripts call 127.0.0.1:8319. Only this process holds the mTLS client
+    cert, so the forwarder lives here rather than in the sandbox image.
+    """
+    del loader
+    if os.environ.get("EGRESS_EXCHANGE_URL"):
+        import context_forward
+
+        context_forward.start_in_background()
+
+
 def tls_clienthello(data: Any) -> None:
     """Set the upstream proxy BEFORE the server TLS connection is established.
 
