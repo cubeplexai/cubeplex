@@ -8,11 +8,20 @@ agent tool registry, and the whitelist is applied here.
 
 from __future__ import annotations
 
+import inspect
 import re
 from typing import Any
 
+from pydantic import BaseModel
+
 _NATIVE = frozenset({"read", "calculator", "datetime", "memory_search"})
-_MCP_NAME = re.compile(r"^[A-Za-z0-9]+__[A-Za-z0-9_]+$")
+# MCP names are ``{slug}__{tool}``. slugify_for_namespace collapses
+# non-alphanumeric runs to a single underscore, and disambiguated slugs add
+# another. Tool names frequently contain hyphens (``Web_Tools__search-docs``).
+# A doubled underscore is only legal once, as the slug/tool separator. A slug
+# may contain single underscores (``Web_Tools``); a second doubled underscore
+# (``bad__slug__tool``) is rejected.
+_MCP_NAME = re.compile(r"^(?!.*__.*__)[A-Za-z0-9]+(?:_[A-Za-z0-9]+)*__[A-Za-z0-9_-]+$")
 
 
 class ToolNotAllowed(Exception):
@@ -45,7 +54,7 @@ def tool_describe(registry: Any, name: str) -> dict[str, Any]:
     return {
         "name": name,
         "description": str(getattr(tool, "description", "") or ""),
-        "parameters": getattr(tool, "parameters", None),
+        "parameters": _parameter_schema(getattr(tool, "parameters", None)),
     }
 
 
@@ -62,12 +71,23 @@ async def tool_call(registry: Any, name: str, arguments: dict[str, Any]) -> Any:
     # Agent tools take (tool_call_id, validated args). A test double or a
     # plain callable takes the arguments directly. The shape decides which.
     parameters = getattr(tool, "parameters", None)
-    if isinstance(parameters, type):
+    if isinstance(parameters, type) and issubclass(parameters, BaseModel):
         try:
             parsed = parameters.model_validate(arguments)
         except Exception as exc:
             raise ToolNotAllowed(name) from exc
-        result = handler("codemode", parsed)
+        # Real AgentTool handlers take (tool_call_id, model). A test double
+        # whose parameters happen to be a model still takes the arguments
+        # directly; the signature decides which.
+        positional = [
+            p
+            for p in inspect.signature(handler).parameters.values()
+            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+        ]
+        if len(positional) >= 2:
+            result = handler("codemode", parsed)
+        else:
+            result = handler(**arguments)
     else:
         result = handler(**arguments)
     if hasattr(result, "__await__"):
@@ -89,6 +109,17 @@ def _find(registry: Any, name: str) -> Any | None:
         if getattr(tool, "name", None) == name:
             return tool
     return None
+
+
+def _parameter_schema(parameters: Any) -> Any:
+    """JSON schema for a real AgentTool, or the mapping a test double already has.
+
+    ``AgentTool.parameters`` is a ``type[BaseModel]``. Returning the class
+    itself makes FastAPI fail while serializing ``ContextDispatchResponse``.
+    """
+    if isinstance(parameters, type) and issubclass(parameters, BaseModel):
+        return parameters.model_json_schema()
+    return parameters
 
 
 def _plain(result: Any) -> Any:

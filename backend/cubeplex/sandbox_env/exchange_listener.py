@@ -46,6 +46,8 @@ def build_exchange_app(
     authenticator: SidecarAuthenticator,
     redis: Any | None = None,
     redis_key_prefix: str | None = None,
+    mcp_user_token_signer: Any | None = None,
+    tracer: Any | None = None,
 ) -> FastAPI:
     """A minimal app exposing the egress exchange and context-call routes."""
     from cubeplex.api.routes import internal_context, internal_egress
@@ -60,6 +62,8 @@ def build_exchange_app(
     app.state.sidecar_authenticator = authenticator
     app.state.redis = redis
     app.state.redis_key_prefix = redis_key_prefix
+    app.state.mcp_user_token_signer = mcp_user_token_signer
+    app.state.tracer = tracer
     app.include_router(internal_egress.router, prefix="/api/v1")
     app.include_router(internal_context.router, prefix="/api/v1")
     return app

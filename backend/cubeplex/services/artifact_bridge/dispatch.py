@@ -143,7 +143,11 @@ async def dispatch(
     policy: DispatchPolicy | None = None,
 ) -> dict[str, Any]:
     """Invoke the named function for the surface ``ctx`` came from."""
-    if not config.get("artifact_bridge.enabled", True):
+    # The artifact switch must not take the sandbox surface down with it, and
+    # the other way around. Each front door has its own config key.
+    if ctx.surface == "artifact" and not config.get("artifact_bridge.enabled", True):
+        raise ArtifactBridgeDisabled()
+    if ctx.surface == "sandbox" and not config.get("codemode.enabled", True):
         raise ArtifactBridgeDisabled()
     effective = policy if policy is not None else artifact_policy(ctx)
     return await _invoke(

@@ -6,6 +6,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from pydantic import BaseModel
 
 from cubeplex.sandbox_env.context_bridge import ToolNotAllowed, tool_call, tool_describe, tool_list
 from cubeplex.services.context_bridge import CommandNonce, nonce_key
@@ -58,6 +59,51 @@ async def test_whitelisted_tool_runs_and_forbidden_tool_does_not() -> None:
     for name in ("write", "execute", "ask_user", "not_a_tool", "mcp.read"):
         with pytest.raises(ToolNotAllowed):
             await tool_call(registry, name, {})
+
+
+class _SearchArgs(BaseModel):
+    query: str
+
+
+class _AgentTool:
+    """Same shape as cubeloop's AgentTool: a model class, not a schema dict."""
+
+    def __init__(self) -> None:
+        self.name = "Web_Tools__search-docs"
+        self.description = "search"
+        self.parameters = _SearchArgs
+        self.seen: tuple[object, ...] | None = None
+
+    async def handler(self, tool_call_id: str, args: _SearchArgs) -> str:
+        self.seen = (tool_call_id, args.query)
+        return "docs"
+
+
+def test_mcp_names_keep_a_single_underscore_in_the_slug_and_hyphens() -> None:
+    registry = SimpleNamespace(
+        flat_tools=[
+            _Tool("Web_Tools__search-docs"),
+            _Tool("bad__slug__tool"),
+            _Tool("linear__list_issues"),
+        ]
+    )
+    names = [item["name"] for item in tool_list(registry)]
+    assert names == ["Web_Tools__search-docs", "linear__list_issues"]
+
+
+def test_tool_describe_serializes_a_pydantic_parameter_class() -> None:
+    tool = _AgentTool()
+    described = tool_describe(SimpleNamespace(flat_tools=[tool]), tool.name)
+    assert described["parameters"]["properties"]["query"]["type"] == "string"
+    assert described["parameters"]["title"] == "_SearchArgs"
+
+
+@pytest.mark.asyncio
+async def test_agent_tool_is_called_with_validated_args() -> None:
+    tool = _AgentTool()
+    result = await tool_call(SimpleNamespace(flat_tools=[tool]), tool.name, {"query": "pool"})
+    assert result == "docs"
+    assert tool.seen == ("codemode", "pool")
 
 
 class _Redis:
