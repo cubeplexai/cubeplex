@@ -13,6 +13,8 @@ from fastapi import Response, status
 from fastapi.responses import StreamingResponse
 from starlette.background import BackgroundTask
 
+from cubeplex.utils.streams import slice_byte_stream as slice_byte_stream
+
 if TYPE_CHECKING:
     from cubeplex.objectstore.client import ObjectStoreClient
 
@@ -113,37 +115,6 @@ def range_not_satisfiable_response(total_size: int) -> Response:
             "Accept-Ranges": "bytes",
         },
     )
-
-
-async def slice_byte_stream(
-    stream: AsyncIterator[bytes],
-    *,
-    offset: int = 0,
-    length: int | None = None,
-) -> AsyncIterator[bytes]:
-    """Slice *stream* to ``[offset, offset + length)`` in O(1) memory."""
-    if length is not None and length <= 0:
-        return
-
-    skipped = 0
-    remaining = length
-    async for chunk in stream:
-        if not chunk:
-            continue
-        if skipped < offset:
-            need = offset - skipped
-            if len(chunk) <= need:
-                skipped += len(chunk)
-                continue
-            chunk = chunk[need:]
-            skipped = offset
-
-        if remaining is not None:
-            if len(chunk) >= remaining:
-                yield chunk[:remaining]
-                return
-            remaining -= len(chunk)
-        yield chunk
 
 
 def build_range_streaming_response(

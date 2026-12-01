@@ -26,18 +26,29 @@ function makeArtifact(overrides: Partial<Artifact> = {}): Artifact {
 }
 
 describe('PreviewContent — video artifacts', () => {
-  it('renders an inline video player for video artifacts', () => {
-    const { container } = render(
+  it('renders an inline video player for video artifacts and remounts on version change', () => {
+    const { container, rerender } = render(
       <PreviewContent artifact={makeArtifact()} version={null} workspaceId="ws-1" />,
     )
-    const video = container.querySelector('video')
-    const source = container.querySelector('video > source')
-    expect(video).not.toBeNull()
-    expect(video).toHaveAttribute('controls')
-    expect(video).toHaveAttribute('playsinline')
-    expect(source).toHaveAttribute(
+    const videoV1 = container.querySelector('video')
+    const sourceV1 = container.querySelector('video > source')
+    expect(videoV1).not.toBeNull()
+    expect(videoV1).toHaveAttribute('controls')
+    expect(videoV1).toHaveAttribute('playsinline')
+    expect(sourceV1).toHaveAttribute(
       'src',
       '/api/v1/ws/ws-1/conversations/conv-1/artifacts/art-video-1/preview/v1/demo.mp4',
+    )
+
+    rerender(
+      <PreviewContent artifact={makeArtifact({ version: 2 })} version={2} workspaceId="ws-1" />,
+    )
+    const videoV2 = container.querySelector('video')
+    const sourceV2 = container.querySelector('video > source')
+    expect(videoV2).not.toBe(videoV1)
+    expect(sourceV2).toHaveAttribute(
+      'src',
+      '/api/v1/ws/ws-1/conversations/conv-1/artifacts/art-video-1/preview/v2/demo.mp4',
     )
   })
 })
