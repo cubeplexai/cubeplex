@@ -16,7 +16,7 @@ export function MediaPlayer({ url, type, filename }: MediaPlayerProps) {
           <FileAudio className="size-10 text-muted-foreground" />
         </div>
         <p className="text-sm font-medium text-foreground">{filename}</p>
-        <audio controls preload="metadata" className="w-full max-w-md">
+        <audio key={url} controls preload="metadata" className="w-full max-w-md">
           <source src={url} />
         </audio>
       </div>
@@ -25,7 +25,13 @@ export function MediaPlayer({ url, type, filename }: MediaPlayerProps) {
 
   return (
     <div className="flex h-full items-center justify-center bg-black/95 p-2">
-      <video controls playsInline preload="metadata" className="max-w-full max-h-full rounded">
+      <video
+        key={url}
+        controls
+        playsInline
+        preload="metadata"
+        className="max-w-full max-h-full rounded"
+      >
         <source src={url} />
       </video>
     </div>

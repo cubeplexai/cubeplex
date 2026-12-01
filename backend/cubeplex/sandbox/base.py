@@ -339,7 +339,7 @@ class Sandbox(ABC):
         """Yield byte chunks from *path* starting at *offset* up to *length* bytes."""
         from contextlib import asynccontextmanager
 
-        from cubeplex.api.range_response import slice_byte_stream
+        from cubeplex.utils.streams import slice_byte_stream
 
         @asynccontextmanager
         async def _stream() -> AsyncIterator[AsyncIterator[bytes]]:
