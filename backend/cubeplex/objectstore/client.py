@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import posixpath
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
 import aioboto3
@@ -103,6 +105,39 @@ class ObjectStoreClient:
 
         logger.debug("Downloaded {} ({} bytes)", key, len(data))
         return data, content_type
+
+    async def head_object(self, key: str) -> tuple[int, str]:
+        """Return ``(content_length, content_type)`` without fetching the body."""
+        async with self._client_ctx() as s3:
+            resp = await s3.head_object(Bucket=self._bucket, Key=key)
+            content_length = int(resp.get("ContentLength", 0))
+            content_type: str = resp.get("ContentType", "application/octet-stream")
+        return content_length, content_type
+
+    @asynccontextmanager
+    async def stream_object(
+        self,
+        key: str,
+        *,
+        byte_range: tuple[int, int] | None = None,
+        chunk_size: int = 65536,
+    ) -> AsyncIterator[tuple[AsyncIterator[bytes], int, str]]:
+        """Stream an object (or inclusive ``byte_range``) without buffering it in memory."""
+        extra: dict[str, str] = {}
+        if byte_range is not None:
+            extra["Range"] = f"bytes={byte_range[0]}-{byte_range[1]}"
+
+        async with self._client_ctx() as s3:
+            resp = await s3.get_object(Bucket=self._bucket, Key=key, **extra)
+            body = resp["Body"]
+            content_length = int(resp.get("ContentLength", 0))
+            content_type: str = resp.get("ContentType", "application/octet-stream")
+            try:
+                yield body.iter_chunks(chunk_size=chunk_size), content_length, content_type
+            finally:
+                close = getattr(body, "close", None)
+                if callable(close):
+                    close()
 
     async def list_objects(self, prefix: str) -> list[str]:
         """List all object keys under *prefix*."""

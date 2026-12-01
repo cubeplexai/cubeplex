@@ -9,16 +9,16 @@ artifact_id, version)`` and expire after 7 days (see
 from __future__ import annotations
 
 import html
-import mimetypes
 from typing import Annotated
 from urllib.parse import quote
 
 from botocore.exceptions import ClientError
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import HTMLResponse, Response
 from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from cubeplex.api.range_response import guess_media_type, stream_objectstore_candidates
 from cubeplex.cache import RedisHandle, redis_dep
 from cubeplex.db import get_session
 from cubeplex.objectstore import get_objectstore_client
@@ -147,6 +147,11 @@ def _render_body(
     safe_url = html.escape(file_url, quote=True)
     if artifact_type == "image":
         return f'<img src="{safe_url}" alt="">'
+    if artifact_type == "video" or guess_media_type(entry_file).startswith("video/"):
+        return (
+            f'<video controls preload="metadata" playsinline '
+            f'style="max-width:100%;max-height:100%"><source src="{safe_url}"></video>'
+        )
     if artifact_type == "website":
         # Scripts allowed (websites are interactive) but NOT same-origin —
         # MDN explicitly notes that `allow-scripts allow-same-origin`
@@ -165,10 +170,11 @@ def _render_body(
 async def share_file(
     nonce: str,
     file_path: str,
+    request: Request,
     session: Annotated[AsyncSession, Depends(get_session)],
     rh: Annotated[RedisHandle, Depends(redis_dep)],
 ) -> Response:
-    """Serve a single file from the artifact behind ``nonce``.
+    """Serve a single file from the artifact behind ``nonce`` (with Range support).
 
     Auth is the nonce alone — the bound (org, workspace, artifact,
     version) is what the request was signed for. Path-traversal is rejected
@@ -197,17 +203,36 @@ async def share_file(
         target = artifact.entry_file or artifact.path.rsplit("/", 1)[-1]
     try:
         store = get_objectstore_client()
-        for key in artifact_file_key_candidates(
-            artifact_id, version, target, artifact.conversation_id
-        ):
-            try:
-                data, stored_content_type = await store.download_file(key)
-                break
-            except ClientError as exc:
-                if exc.response.get("Error", {}).get("Code", "") not in ("NoSuchKey", "404"):
-                    raise
-        else:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="file not found")
+        # Sandbox served content. A shared artifact may be HTML the user
+        # uploaded (or an LLM emitted); without this header, navigating
+        # directly to the file URL runs that HTML same-origin with the API
+        # and lets the page's JS read non-HttpOnly cookies (CSRF token) +
+        # issue authenticated XHRs back to /api. ``sandbox`` strips all
+        # default capabilities; ``allow-scripts`` (no ``allow-same-origin``)
+        # keeps interactive previews working while severing the same-origin
+        # link. ``frame-ancestors 'self'`` allows the share preview page on
+        # the same origin to iframe this file (the page's `_render_body()`
+        # embeds non-image artifacts via iframe pointing here); ``'none'``
+        # would block that and leave website/code/document previews blank.
+        # X-Frame-Options SAMEORIGIN mirrors the modern CSP for legacy UAs.
+        return await stream_objectstore_candidates(
+            store,
+            artifact_file_key_candidates(artifact_id, version, target, artifact.conversation_id),
+            filename=target,
+            range_header=request.headers.get("range"),
+            headers={
+                "Cache-Control": "public, max-age=3600",
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": (
+                    "sandbox allow-scripts; frame-ancestors 'self'; default-src 'self'"
+                ),
+                "X-Frame-Options": "SAMEORIGIN",
+            },
+        )
+    except FileNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="file not found"
+        ) from None
     except HTTPException:
         raise
     except ClientError as exc:
@@ -225,30 +250,3 @@ async def share_file(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="failed to serve file"
         ) from None
-
-    mime, _ = mimetypes.guess_type(target)
-    media_type = mime or stored_content_type or "application/octet-stream"
-    # Sandbox served content. A shared artifact may be HTML the user
-    # uploaded (or an LLM emitted); without this header, navigating
-    # directly to the file URL runs that HTML same-origin with the API
-    # and lets the page's JS read non-HttpOnly cookies (CSRF token) +
-    # issue authenticated XHRs back to /api. ``sandbox`` strips all
-    # default capabilities; ``allow-scripts`` (no ``allow-same-origin``)
-    # keeps interactive previews working while severing the same-origin
-    # link. ``frame-ancestors 'self'`` allows the share preview page on
-    # the same origin to iframe this file (the page's `_render_body()`
-    # embeds non-image artifacts via iframe pointing here); ``'none'``
-    # would block that and leave website/code/document previews blank.
-    # X-Frame-Options SAMEORIGIN mirrors the modern CSP for legacy UAs.
-    return Response(
-        content=data,
-        media_type=media_type,
-        headers={
-            "Cache-Control": "public, max-age=3600",
-            "X-Content-Type-Options": "nosniff",
-            "Content-Security-Policy": (
-                "sandbox allow-scripts; frame-ancestors 'self'; default-src 'self'"
-            ),
-            "X-Frame-Options": "SAMEORIGIN",
-        },
-    )

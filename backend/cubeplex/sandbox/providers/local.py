@@ -346,6 +346,17 @@ class LocalSandbox(Sandbox):
 
     @asynccontextmanager
     async def stream_file(self, path: str) -> AsyncIterator[AsyncIterator[bytes]]:
+        async with self.stream_file_range(path) as chunks:
+            yield chunks
+
+    @asynccontextmanager
+    async def stream_file_range(
+        self,
+        path: str,
+        *,
+        offset: int = 0,
+        length: int | None = None,
+    ) -> AsyncIterator[AsyncIterator[bytes]]:
         target = self._resolve_path(path)
         if not target.exists():
             raise FileNotFoundError(path)
@@ -354,10 +365,18 @@ class LocalSandbox(Sandbox):
 
         async def _iter_chunks() -> AsyncIterator[bytes]:
             with target.open("rb") as handle:
+                if offset > 0:
+                    await asyncio.to_thread(handle.seek, offset)
+                remaining = length
                 while True:
-                    chunk = await asyncio.to_thread(handle.read, 65536)
+                    if remaining is not None and remaining <= 0:
+                        break
+                    to_read = 65536 if remaining is None else min(65536, remaining)
+                    chunk = await asyncio.to_thread(handle.read, to_read)
                     if not chunk:
                         break
+                    if remaining is not None:
+                        remaining -= len(chunk)
                     yield chunk
 
         yield _iter_chunks()

@@ -329,6 +329,25 @@ class Sandbox(ABC):
         del path
         raise NotImplementedError("stream_file is not supported by this sandbox backend")
 
+    def stream_file_range(
+        self,
+        path: str,
+        *,
+        offset: int = 0,
+        length: int | None = None,
+    ) -> AbstractAsyncContextManager[AsyncIterator[bytes]]:
+        """Yield byte chunks from *path* starting at *offset* up to *length* bytes."""
+        from contextlib import asynccontextmanager
+
+        from cubeplex.api.range_response import slice_byte_stream
+
+        @asynccontextmanager
+        async def _stream() -> AsyncIterator[AsyncIterator[bytes]]:
+            async with self.stream_file(path) as raw_stream:
+                yield slice_byte_stream(raw_stream, offset=offset, length=length)
+
+        return _stream()
+
     async def sync_archive(
         self,
         tarball: bytes | None,
