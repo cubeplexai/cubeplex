@@ -31,6 +31,7 @@ from fastapi import (
     UploadFile,
     status,
 )
+from fastapi.responses import StreamingResponse
 from loguru import logger
 from pydantic import BaseModel
 from sqlalchemy import select
@@ -482,12 +483,12 @@ async def get_sandbox_file_content(
 
 @router.get("/files/download")
 async def download_sandbox_file(
-    request: Request,
     ctx: Annotated[RequestContext, Depends(require_member)],
     session: Annotated[AsyncSession, Depends(get_session)],
     path: str = Query(...),
     conversation_id: str | None = Query(default=None),
     inline: bool = Query(default=False),
+    request: Request = cast(Request, None),
 ) -> Response:
     """Stream a file from the sandbox (supports HTTP Range for media seeking)."""
     manager = get_sandbox_manager()
@@ -517,7 +518,34 @@ async def download_sandbox_file(
         sandbox = attachment.sandbox
         stack.push_async_callback(close_sandbox_handle, sandbox)
         normalized = _validate_path_within(path, sandbox.workdir)
-        entry = await sandbox.stat_file(normalized)
+        filename = posixpath.basename(normalized)
+        media_type = guess_media_type(filename)
+        disposition_header = {"Content-Disposition": content_disposition(filename, inline=inline)}
+
+        try:
+            entry = await sandbox.stat_file(normalized)
+        except NotImplementedError:
+            entry = None
+
+        if entry is None:
+            stream = await stack.enter_async_context(sandbox.stream_file(normalized))
+
+            async def _plain_chunks() -> AsyncIterator[bytes]:
+                try:
+                    async for chunk in stream:
+                        yield chunk
+                finally:
+                    await stack.aclose()
+
+            response = StreamingResponse(
+                _plain_chunks(),
+                media_type=media_type,
+                headers=disposition_header,
+                background=BackgroundTask(stack.aclose),
+            )
+            streaming = True
+            return response
+
         if entry.is_dir:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -525,12 +553,9 @@ async def download_sandbox_file(
             )
 
         total_size = entry.size
-        filename = posixpath.basename(normalized)
-        media_type = guess_media_type(filename)
-        disposition_header = {"Content-Disposition": content_disposition(filename, inline=inline)}
-
+        range_header = request.headers.get("range") if request is not None else None
         try:
-            byte_range = parse_byte_range(request.headers.get("range"), total_size)
+            byte_range = parse_byte_range(range_header, total_size)
         except RangeNotSatisfiableError as exc:
             return range_not_satisfiable_response(exc.total_size)
 
