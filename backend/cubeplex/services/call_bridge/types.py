@@ -23,32 +23,32 @@ if TYPE_CHECKING:
 CallSurface = Literal["artifact", "sandbox"]
 
 
-class ArtifactCallError(Exception):
+class CallError(Exception):
     """Base error for bridge calls; the route maps these onto HTTP statuses."""
 
 
-class ArtifactFunctionNotFound(ArtifactCallError):
+class FunctionNotFound(CallError):
     """The requested function name is not registered for this surface."""
 
 
-class ArtifactCallInvalidInput(ArtifactCallError):
+class CallInvalidInput(CallError):
     """Arguments did not validate against the function's input model."""
 
 
-class ArtifactCallRateLimited(ArtifactCallError):
+class CallRateLimited(CallError):
     """The caller exceeded the per-minute budget for this function."""
 
 
-class ArtifactCallFailed(ArtifactCallError):
+class CallFailed(CallError):
     """The function ran but produced no result (provider error, timeout)."""
 
 
-class ArtifactBridgeDisabled(ArtifactCallFailed):
+class BridgeDisabled(CallFailed):
     """The bridge is switched off in configuration."""
 
 
 @dataclass(frozen=True)
-class ArtifactCallContext:
+class CallContext:
     """Everything a bridge function may need to stay scoped and authorized.
 
     Built by the route, never by the function. ``surface`` is which front door
@@ -72,7 +72,7 @@ class ArtifactCallContext:
     def require_artifact(self) -> Artifact:
         """The artifact route always sets this; a sandbox caller must not reach here."""
         if self.artifact is None:
-            raise ArtifactCallFailed("artifact context required")
+            raise CallFailed("artifact context required")
         return self.artifact
 
 
@@ -93,13 +93,13 @@ class DispatchPolicy:
 
 
 @dataclass(frozen=True)
-class ArtifactFunction:
+class BridgeFunction:
     """One callable capability exposed to a bridge caller."""
 
     name: str
     description: str
     input_model: type[BaseModel]
-    handler: Callable[[ArtifactCallContext, Any], Awaitable[dict[str, Any]]]
+    handler: Callable[[CallContext, Any], Awaitable[dict[str, Any]]]
     allowed_callers: frozenset[CallSurface] = field(default_factory=lambda: frozenset({"artifact"}))
     rate_limit_per_minute: int | None = None
     timeout_seconds: float | None = None

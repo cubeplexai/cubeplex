@@ -23,7 +23,7 @@ from sqlalchemy.pool import NullPool
 
 from cubeplex.config import config
 from cubeplex.db.engine import _build_database_url
-from cubeplex.services.artifact_bridge.functions import chat as chat_function
+from cubeplex.services.call_bridge.functions import chat as chat_function
 from tests.e2e.conftest import DEFAULT_ORG_ID, DEFAULT_WS_ID
 
 pytestmark = pytest.mark.asyncio

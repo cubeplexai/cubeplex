@@ -109,7 +109,7 @@ async def test_artifact_prompt_only_names_registered_functions() -> None:
     fetch code that 404s. Renaming a function without updating the prompt fails
     here.
     """
-    from cubeplex.services.artifact_bridge import get_function
+    from cubeplex.services.call_bridge import get_function
 
     mw = _make_middleware()
     out = await mw.transform_system_prompt("Base.", ctx=object(), signal=None)

@@ -19,11 +19,11 @@ from cubeplex.config import config
 from cubeplex.llm.builder import build_chain_model
 from cubeplex.llm.resolver import resolve_model_preset
 from cubeplex.llm.snapshot import load_llm_snapshot
-from cubeplex.services.artifact_bridge.registry import register_function
-from cubeplex.services.artifact_bridge.types import (
-    ArtifactCallContext,
-    ArtifactCallFailed,
-    ArtifactFunction,
+from cubeplex.services.call_bridge.registry import register_function
+from cubeplex.services.call_bridge.types import (
+    BridgeFunction,
+    CallContext,
+    CallFailed,
 )
 from cubeplex.services.llm_oneshot import run_oneshot_llm
 
@@ -51,7 +51,7 @@ class ChatInput(BaseModel):
         return value
 
 
-def _system_prompt(ctx: ArtifactCallContext) -> str:
+def _system_prompt(ctx: CallContext) -> str:
     artifact = ctx.require_artifact()
     return ARTIFACT_CHAT_SYSTEM.format(
         name=artifact.name,
@@ -60,9 +60,9 @@ def _system_prompt(ctx: ArtifactCallContext) -> str:
     )
 
 
-async def _chat(ctx: ArtifactCallContext, args: ChatInput) -> dict[str, Any]:
+async def _chat(ctx: CallContext, args: ChatInput) -> dict[str, Any]:
     if ctx.encryption_backend is None or ctx.session is None:
-        raise ArtifactCallFailed("credential vault unavailable")
+        raise CallFailed("credential vault unavailable")
 
     artifact = ctx.require_artifact()
     try:
@@ -85,15 +85,15 @@ async def _chat(ctx: ArtifactCallContext, args: ChatInput) -> dict[str, Any]:
             },
             tracer=ctx.tracer,
         )
-    except ArtifactCallFailed:
+    except CallFailed:
         raise
     except Exception as exc:
-        raise ArtifactCallFailed("model call failed") from exc
+        raise CallFailed("model call failed") from exc
     return {"text": text}
 
 
 register_function(
-    ArtifactFunction(
+    BridgeFunction(
         name="chat",
         description=(
             "Ask the organization's configured chat model a single question and "

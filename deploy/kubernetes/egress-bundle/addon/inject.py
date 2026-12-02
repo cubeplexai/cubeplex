@@ -1,1 +1,1 @@
-../../charts/cubebox/files/egress/inject.py
+../../charts/cubeplex/files/egress/inject.py

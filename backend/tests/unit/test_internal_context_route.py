@@ -23,12 +23,12 @@ from cubeplex.api.routes.internal_context import (
     _tools_for_command,
     context_dispatch,
 )
-from cubeplex.services.artifact_bridge import (
-    ArtifactBridgeDisabled,
-    ArtifactCallFailed,
-    ArtifactCallInvalidInput,
-    ArtifactCallRateLimited,
-    ArtifactFunctionNotFound,
+from cubeplex.services.call_bridge import (
+    BridgeDisabled,
+    CallFailed,
+    CallInvalidInput,
+    CallRateLimited,
+    FunctionNotFound,
 )
 from cubeplex.services.context_bridge import CommandNonce
 
@@ -271,11 +271,11 @@ async def test_llm_forwards_encryption_and_tracer_and_maps_errors(monkeypatch) -
     assert seen == {"encryption": encryption, "tracer": tracer}
 
     for exc, code in (
-        (ArtifactFunctionNotFound("missing"), 404),
-        (ArtifactCallInvalidInput("bad"), 400),
-        (ArtifactCallRateLimited("slow"), 429),
-        (ArtifactBridgeDisabled(), 503),
-        (ArtifactCallFailed("boom"), 502),
+        (FunctionNotFound("missing"), 404),
+        (CallInvalidInput("bad"), 400),
+        (CallRateLimited("slow"), 429),
+        (BridgeDisabled(), 503),
+        (CallFailed("boom"), 502),
     ):
 
         async def fail(*_args: Any, _exc: Exception = exc, **_kwargs: Any) -> Any:

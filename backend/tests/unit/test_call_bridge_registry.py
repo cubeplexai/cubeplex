@@ -1,15 +1,15 @@
-"""Unit contracts for the artifact bridge registry."""
+"""Unit contracts for the shared call bridge registry."""
 
 from __future__ import annotations
 
 import pytest
 from pydantic import BaseModel
 
-from cubeplex.services.artifact_bridge import catalogue, get_function, register_function
-from cubeplex.services.artifact_bridge import registry as registry_module
-from cubeplex.services.artifact_bridge.types import (
-    ArtifactFunction,
-    ArtifactFunctionNotFound,
+from cubeplex.services.call_bridge import catalogue, get_function, register_function
+from cubeplex.services.call_bridge import registry as registry_module
+from cubeplex.services.call_bridge.types import (
+    BridgeFunction,
+    FunctionNotFound,
 )
 
 
@@ -37,12 +37,12 @@ def test_catalogue_describes_chat_for_clients() -> None:
 
 
 def test_unknown_function_raises_not_found() -> None:
-    with pytest.raises(ArtifactFunctionNotFound):
+    with pytest.raises(FunctionNotFound):
         get_function("does-not-exist")
 
 
 def test_sandbox_only_function_is_hidden_from_artifacts() -> None:
-    function = ArtifactFunction(
+    function = BridgeFunction(
         name="registry-test-sandbox-only",
         description="sandbox only",
         input_model=_NoopInput,
@@ -53,7 +53,7 @@ def test_sandbox_only_function_is_hidden_from_artifacts() -> None:
     try:
         assert function.name not in {entry["name"] for entry in catalogue(surface="artifact")}
         assert function.name in {entry["name"] for entry in catalogue(surface="sandbox")}
-        with pytest.raises(ArtifactFunctionNotFound):
+        with pytest.raises(FunctionNotFound):
             get_function(function.name, surface="artifact")
         assert get_function(function.name, surface="sandbox").name == function.name
     finally:
@@ -61,7 +61,7 @@ def test_sandbox_only_function_is_hidden_from_artifacts() -> None:
 
 
 def test_duplicate_registration_is_rejected() -> None:
-    function = ArtifactFunction(
+    function = BridgeFunction(
         name="registry-test-dup",
         description="d",
         input_model=_NoopInput,

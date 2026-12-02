@@ -363,7 +363,7 @@ default:
 
   # Artifact call bridge: the functions agent-authored artifact HTML may invoke
   # at runtime (currently `chat`). Limits are enforced centrally in
-  # cubeplex/services/artifact_bridge/dispatch.py.
+  # cubeplex/services/call_bridge/dispatch.py.
   artifact_bridge:
     enabled: true
     # Longest prompt an artifact may send, in characters.
@@ -373,6 +373,16 @@ default:
     timeout_seconds: 60
     # Per user, per artifact, per function, per minute.
     rate_limit_per_minute: 20
+
+  # In-sandbox Code Mode context bridge (cubeplex_context -> ExchangeListener).
+  codemode:
+    enabled: true
+    # Per command, per function, per minute.
+    rate_limit_per_minute: 64
+    # Distributed sub-model call concurrency limit per command.
+    max_concurrency: 4
+    # Default output ceiling for llm.classify (clamped to artifact_bridge.max_output_tokens).
+    classify_max_output_tokens: 256
 
   # Graceful Restart and Lifecycle Configuration
   lifecycle:

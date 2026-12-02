@@ -17,15 +17,15 @@ from pydantic import ValidationError
 
 from cubeplex.cache import RedisHandle
 from cubeplex.config import config
-from cubeplex.services.artifact_bridge.registry import get_function
-from cubeplex.services.artifact_bridge.types import (
-    ArtifactBridgeDisabled,
-    ArtifactCallContext,
-    ArtifactCallError,
-    ArtifactCallFailed,
-    ArtifactCallInvalidInput,
-    ArtifactCallRateLimited,
-    ArtifactFunction,
+from cubeplex.services.call_bridge.registry import get_function
+from cubeplex.services.call_bridge.types import (
+    BridgeDisabled,
+    BridgeFunction,
+    CallContext,
+    CallError,
+    CallFailed,
+    CallInvalidInput,
+    CallRateLimited,
     DispatchPolicy,
 )
 
@@ -34,10 +34,10 @@ def _limit(key: str, default: float) -> float:
     return float(config.get(f"artifact_bridge.{key}", default))
 
 
-def artifact_policy(ctx: ArtifactCallContext) -> DispatchPolicy:
+def artifact_policy(ctx: CallContext) -> DispatchPolicy:
     """The artifact route's policy: per user / artifact / function / minute, no billing."""
     if ctx.artifact is None:
-        raise ArtifactCallFailed("artifact context required")
+        raise CallFailed("artifact context required")
     return DispatchPolicy(
         quota_scope=f"{ctx.user_id}:{ctx.artifact.id}",
         quota_key="artifact",
@@ -46,14 +46,14 @@ def artifact_policy(ctx: ArtifactCallContext) -> DispatchPolicy:
     )
 
 
-def sandbox_policy(ctx: ArtifactCallContext, *, timeout_seconds: float) -> DispatchPolicy:
+def sandbox_policy(ctx: CallContext, *, timeout_seconds: float) -> DispatchPolicy:
     """The sandbox route's policy: per command / function / minute.
 
     Billing is attached by the caller via ``DispatchPolicy.on_llm_usage`` once
     the sub-model handlers exist. Phase 1 records nothing.
     """
     if ctx.command_id is None:
-        raise ArtifactCallFailed("command context required")
+        raise CallFailed("command context required")
     return DispatchPolicy(
         quota_scope=ctx.command_id,
         quota_key="sandbox",
@@ -64,7 +64,7 @@ def sandbox_policy(ctx: ArtifactCallContext, *, timeout_seconds: float) -> Dispa
 
 async def _enforce_rate_limit(
     redis: RedisHandle,
-    function: ArtifactFunction,
+    function: BridgeFunction,
     policy: DispatchPolicy,
     limit: int,
 ) -> None:
@@ -76,12 +76,12 @@ async def _enforce_rate_limit(
     await redis.client.set(key, 0, ex=120, nx=True)
     count = await redis.client.incr(key)
     if count > limit:
-        raise ArtifactCallRateLimited(function.name)
+        raise CallRateLimited(function.name)
 
 
 async def _invoke(
-    ctx: ArtifactCallContext,
-    function: ArtifactFunction,
+    ctx: CallContext,
+    function: BridgeFunction,
     raw_args: Mapping[str, Any],
     *,
     redis: RedisHandle,
@@ -90,7 +90,7 @@ async def _invoke(
     try:
         args = function.input_model.model_validate(dict(raw_args))
     except ValidationError as exc:
-        raise ArtifactCallInvalidInput(str(exc)) from exc
+        raise CallInvalidInput(str(exc)) from exc
 
     limit = function.rate_limit_per_minute
     if limit is None:
@@ -104,7 +104,7 @@ async def _invoke(
     try:
         async with asyncio.timeout(timeout):
             result = await function.handler(ctx, args)
-    except ArtifactCallError:
+    except CallError:
         raise
     except TimeoutError:
         logger.warning(
@@ -113,7 +113,7 @@ async def _invoke(
             ctx.surface,
             policy.quota_scope,
         )
-        raise ArtifactCallFailed("timed out") from None
+        raise CallFailed("timed out") from None
     except Exception:  # handler faults must not leak provider internals
         logger.exception(
             "bridge error: fn={} surface={} scope={}",
@@ -121,7 +121,7 @@ async def _invoke(
             ctx.surface,
             policy.quota_scope,
         )
-        raise ArtifactCallFailed("call failed") from None
+        raise CallFailed("call failed") from None
 
     logger.info(
         "bridge: fn={} surface={} scope={} user={} ms={}",
@@ -135,7 +135,7 @@ async def _invoke(
 
 
 async def dispatch(
-    ctx: ArtifactCallContext,
+    ctx: CallContext,
     name: str,
     raw_args: Mapping[str, Any],
     *,
@@ -146,9 +146,9 @@ async def dispatch(
     # The artifact switch must not take the sandbox surface down with it, and
     # the other way around. Each front door has its own config key.
     if ctx.surface == "artifact" and not config.get("artifact_bridge.enabled", True):
-        raise ArtifactBridgeDisabled()
+        raise BridgeDisabled()
     if ctx.surface == "sandbox" and not config.get("codemode.enabled", True):
-        raise ArtifactBridgeDisabled()
+        raise BridgeDisabled()
     effective = policy if policy is not None else artifact_policy(ctx)
     return await _invoke(
         ctx,
