@@ -16,6 +16,10 @@ from cubeplex.sandbox_env.context_bridge import tool_allowed
 
 _STUB_PATH = "/workspace/.codemode/tools.pyi"
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# Methods on cubeplex_context.tools. A tool with one of these names is only
+# reachable through tools["name"](...), so the stub must not declare it as
+# an attribute.
+_SDK_METHODS = frozenset({"list", "describe", "call"})
 
 
 def stub_path() -> str:
@@ -34,6 +38,14 @@ def render_tools_pyi(tools: list[dict[str, Any]]) -> str:
         "",
         "from typing import Any",
         "",
+        "class _Tools:",
+        '    """The object exported as ``cubeplex_context.tools``.',
+        "",
+        "    Call ``tools.<name>(...)``. A name that is not a Python identifier",
+        '    is called with ``tools["name"](...)``. ``list``, ``describe``, and',
+        "    ``call`` are SDK methods and hide a tool of the same name.",
+        '    """',
+        "",
     ]
     emitted = 0
     for tool in tools:
@@ -42,22 +54,23 @@ def render_tools_pyi(tools: list[dict[str, Any]]) -> str:
             continue
         description = str(tool.get("description", "") or "").strip() or "No description."
         parameters = tool.get("parameters")
-        if _callable_name(name):
-            blocks.append(f"def {name}({_signature(parameters)}) -> Any:")
-            blocks.append(f'    """{_docstring(description, parameters)}"""')
-            blocks.append("    ...")
+        if _callable_name(name) and name not in _SDK_METHODS:
+            blocks.append(f"    def {name}(self, {_signature(parameters)}) -> Any:")
+            blocks.append(f'        """{_docstring(description, parameters)}"""')
+            blocks.append("        ...")
         else:
-            # MCP tool names may contain hyphens. Those are not identifiers,
-            # so the stub records the call the script actually makes.
-            blocks.append(f'# tools["{name}"]({_signature(parameters)}) -> Any')
-            blocks.append(f"# {_escape_doc(description)}")
+            # Hyphenated MCP names, and names the SDK methods shadow, are not
+            # attributes. Record the call the script actually makes.
+            blocks.append(f'    # tools["{name}"]({_signature(parameters)}) -> Any')
+            blocks.append(f"    # {_escape_doc(description)}")
         blocks.append("")
         emitted += 1
     if emitted == 0:
-        blocks.append("def _no_tools_available() -> None:")
-        blocks.append('    """The sandbox whitelist is empty for this command."""')
-        blocks.append("    ...")
+        blocks.append("    def _no_tools_available(self) -> None:")
+        blocks.append('        """The sandbox whitelist is empty for this command."""')
+        blocks.append("        ...")
         blocks.append("")
+    blocks.append("tools: _Tools")
     source = "\n".join(blocks)
     ast.parse(source)
     return source
@@ -136,7 +149,7 @@ def _docstring(description: str, parameters: Any) -> str:
         lines.append("")
         for name, value in documented:
             lines.append(f"{name}: {_escape_doc(str(value['description']))}")
-    return "\n    ".join(lines)
+    return "\n        ".join(lines)
 
 
 def _escape_doc(text: str) -> str:

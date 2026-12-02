@@ -1,7 +1,8 @@
-from cubeplex.prompts.sandbox import SANDBOX_PROMPT_TEMPLATE
+from cubeplex.prompts.sandbox import SANDBOX_PROMPT_TEMPLATE, build_sandbox_prompt
 from cubeplex.prompts.skills import SKILLS_PROMPT_TEMPLATE
 from cubeplex.prompts.subagents import SUBAGENT_PROMPT
 from cubeplex.prompts.system import BASE_SYSTEM_PROMPT
+from cubeplex.sandbox.base import SandboxCapabilities
 
 
 def test_all_prompts_are_non_empty_strings():
@@ -85,7 +86,19 @@ def test_sandbox_prompt_keeps_tool_names_out_of_the_codemode_section():
     first = SANDBOX_PROMPT_TEMPLATE.format(workdir="/work")
     second = SANDBOX_PROMPT_TEMPLATE.format(workdir="/work")
     assert first == second
-    assert "from cubeplex_context import tools, llm" in first
+    assert "from cubeplex_context import tools" in first
+    assert "import tools, llm" not in first
+    assert "llm.generate" not in first
+    assert "llm.classify" not in first
     assert "/workspace/.codemode/tools.pyi" in first
+    assert "tools.<name>" in first
     assert "linear__" not in first
     assert "notion__" not in first
+
+
+def test_sandbox_prompt_omits_codemode_when_the_flag_is_off():
+    caps = SandboxCapabilities(background=True, persistent_volume=True)
+    disabled = build_sandbox_prompt("/work", caps, codemode=False)
+    assert "cubeplex_context" not in disabled
+    assert "tools.pyi" not in disabled
+    assert disabled == build_sandbox_prompt("/work", caps, codemode=False)

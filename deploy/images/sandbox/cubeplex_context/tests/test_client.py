@@ -7,9 +7,8 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-from cubeplex_context import _client
+from cubeplex_context import _client, tools
 from cubeplex_context.llm import classify, generate
-from cubeplex_context import tools
 from cubeplex_context.tools import call, describe, list_tools
 
 

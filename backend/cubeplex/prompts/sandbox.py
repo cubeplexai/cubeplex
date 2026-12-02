@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from cubeplex.config import config
 from cubeplex.sandbox.base import SandboxCapabilities
 
 _HEADER = """## Shell Execution
@@ -147,25 +148,37 @@ return `[timeout]`. If you still time out, split the work or raise `timeout_seco
 # tools.list() / tools.describe(). See backend/docs/prompt-cache-discipline.md.
 _CODEMODE_SECTION = """## In-Sandbox Tools (`cubeplex_context`)
 
-Managed commands can call the workspace tools this sandbox is allowed to use, \
-and one-shot models, from Python:
+Managed commands can call the workspace tools this sandbox is allowed to use \
+from Python:
 
 ```python
-from cubeplex_context import tools, llm
+from cubeplex_context import tools
 
 found = tools.list()
 schema = tools.describe("name")
+result = tools.read(path="/workspace/README.md")
 result = tools["server__tool"](arg="value")
 ```
 
 Read `/workspace/.codemode/tools.pyi` for the typed signatures. \
+Call them as ``tools.<name>(...)`` or ``tools["name"](...)``. \
 `tools.list()` and `tools.describe(name)` reflect the live whitelist. \
-A name that is not listed is rejected. `llm.generate` and `llm.classify` \
-are single-turn and cannot call tools."""
+A name that is not listed is rejected. `tools.list`, `tools.describe`, \
+and `tools.call` are the SDK itself and hide a tool of the same name."""
 
 
-def build_sandbox_prompt(workdir: str, capabilities: SandboxCapabilities) -> str:
-    """Build deterministic, cache-stable sandbox instructions matching ``capabilities``."""
+def build_sandbox_prompt(
+    workdir: str,
+    capabilities: SandboxCapabilities,
+    *,
+    codemode: bool | None = None,
+) -> str:
+    """Build deterministic, cache-stable sandbox instructions matching ``capabilities``.
+
+    ``codemode`` defaults to the deployment flag. The section is one of two
+    fixed strings, so a deployment that does not toggle the flag mid-conversation
+    keeps a stable prefix. Tool names stay out of both strings.
+    """
     volume_section = (
         _PERSISTENT_VOLUME_SECTION if capabilities.persistent_volume else _EPHEMERAL_VOLUME_SECTION
     )
@@ -174,19 +187,21 @@ def build_sandbox_prompt(workdir: str, capabilities: SandboxCapabilities) -> str
         if capabilities.background
         else _SHELL_COMMANDS_FOREGROUND_SECTION
     )
-    return "\n\n".join(
-        [
-            _HEADER,
-            volume_section,
-            _FILE_TOOLS_SECTION,
-            shell_section,
-            _ERROR_HANDLING_SECTION,
-            _CODEMODE_SECTION,
-        ]
-    ).format(workdir=workdir)
+    enabled = config.get("codemode.enabled", True) if codemode is None else codemode
+    sections = [
+        _HEADER,
+        volume_section,
+        _FILE_TOOLS_SECTION,
+        shell_section,
+        _ERROR_HANDLING_SECTION,
+    ]
+    if enabled:
+        sections.append(_CODEMODE_SECTION)
+    return "\n\n".join(sections).format(workdir=workdir)
 
 
 SANDBOX_PROMPT_TEMPLATE = build_sandbox_prompt(
     "{workdir}",
     SandboxCapabilities(background=True, persistent_volume=True),
+    codemode=True,
 )

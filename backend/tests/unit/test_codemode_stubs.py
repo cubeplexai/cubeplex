@@ -53,9 +53,12 @@ def test_stub_renders_whitelisted_signatures_and_skips_the_rest() -> None:
     )
 
     tree = ast.parse(source)
-    names = [node.name for node in tree.body if isinstance(node, ast.FunctionDef)]
+    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef))
+    names = [node.name for node in cls.body if isinstance(node, ast.FunctionDef)]
     assert names == ["read"]
+    assert "tools: _Tools" in source
     assert '# tools["linear__list-issues"](' in source
+    assert "def read(" not in source.split("class _Tools", 1)[0]
     assert "execute" not in source
     assert "quoted" in source
     assert '"""quoted"""' not in source
@@ -70,11 +73,6 @@ def test_empty_catalog_still_parses() -> None:
 
 
 def test_registry_entries_use_the_describe_schema() -> None:
-    class _Args:
-        @staticmethod
-        def model_json_schema() -> dict[str, object]:
-            return {"type": "object", "properties": {"path": {"type": "string"}}}
-
     # parameters is a mapping here, not a model class, matching a test double.
     registry = SimpleNamespace(
         flat_tools=[
@@ -82,7 +80,6 @@ def test_registry_entries_use_the_describe_schema() -> None:
             SimpleNamespace(name="execute", description="Blocked.", parameters={}),
         ]
     )
-    del _Args
     described = tools_from_registry(registry)
     assert [item["name"] for item in described] == ["read"]
     assert described[0]["parameters"] == {"type": "object"}
@@ -106,8 +103,29 @@ async def test_sync_uploads_the_stub_once_per_call() -> None:
             uploaded.extend(files)
 
     await sync_tools_stub(
-        _Sandbox(), [{"name": "datetime", "description": "Now.", "parameters": {}}]
-    )  # type: ignore[arg-type]
+        _Sandbox(),  # type: ignore[arg-type]
+        [{"name": "datetime", "description": "Now.", "parameters": {}}],
+    )
     path, payload = uploaded[0]
     assert path == "/workspace/.codemode/tools.pyi"
-    assert "def datetime" in payload.decode()
+    assert "def datetime(self," in payload.decode()
+
+
+def test_sdk_method_names_are_not_declared_as_attributes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A name that collides with an SDK method is a subscript call, not an attribute."""
+    monkeypatch.setattr(
+        "cubeplex.services.codemode_stubs.tool_allowed", lambda name: name in {"datetime", "call"}
+    )
+    source = render_tools_pyi(
+        [
+            {"name": "datetime", "description": "Allowed native tool.", "parameters": {}},
+            {"name": "call", "description": "Shadowed by tools.call.", "parameters": {}},
+        ]
+    )
+    tree = ast.parse(source)
+    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef))
+    names = [node.name for node in cls.body if isinstance(node, ast.FunctionDef)]
+    assert names == ["datetime"]
+    assert 'tools["call"]' in source
