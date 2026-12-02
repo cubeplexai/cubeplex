@@ -217,7 +217,7 @@ async def test_background_handoff_keeps_nonce_live_until_terminal(
     command = await db_session.get(SandboxCommand, command_id)
     assert task is not None and command is not None
     assert task.backgrounded_at is not None
-    assert command.status == "starting"
+    assert command.status == "running"
     assert datetime.now(UTC) > task.created_at
 
 

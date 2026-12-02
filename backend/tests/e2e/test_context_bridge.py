@@ -28,10 +28,13 @@ from cubeplex.models import (
     Conversation,
     ConversationExecutionAdmission,
     Organization,
+    OrgPreinstalledTombstone,
+    OrgSkillInstall,
     SandboxCommand,
     User,
     UserSandbox,
     Workspace,
+    WorkspaceSkillBinding,
 )
 from cubeplex.models.background_task import BackgroundTaskState
 from cubeplex.models.sandbox_command import SandboxCommandStatus
@@ -245,6 +248,13 @@ async def context_seed() -> AsyncIterator[_ContextSeed]:
             )
         )
         await cleanup.execute(delete(UserSandbox).where(col(UserSandbox.org_id) == org_id))
+        await cleanup.execute(
+            delete(WorkspaceSkillBinding).where(col(WorkspaceSkillBinding.org_id) == org_id)
+        )
+        await cleanup.execute(delete(OrgSkillInstall).where(col(OrgSkillInstall.org_id) == org_id))
+        await cleanup.execute(
+            delete(OrgPreinstalledTombstone).where(col(OrgPreinstalledTombstone.org_id) == org_id)
+        )
         await cleanup.execute(delete(Conversation).where(col(Conversation.id) == conv_id))
         await cleanup.execute(delete(User).where(col(User.id) == user_id))
         await cleanup.execute(delete(Workspace).where(col(Workspace.id) == ws_id))
