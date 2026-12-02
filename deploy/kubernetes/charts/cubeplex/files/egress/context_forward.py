@@ -58,10 +58,13 @@ class _Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("content-length", "0") or "0")
         except ValueError:
             length = 0
+        if length < 0:
+            self._send(400, b'{"success":false,"error":"invalid content-length"}')
+            return
         if length > _MAX_BODY_BYTES:
             self._send(413, b'{"success":false,"error":"request body too large"}')
             return
-        body = self.rfile.read(length) if length else b""
+        body = self.rfile.read(length) if length > 0 else b""
         target = dispatch_url(os.environ["EGRESS_EXCHANGE_URL"])
         try:
             conn = _connection(target)
