@@ -398,7 +398,17 @@ class LazySandbox(Sandbox):
         async with self._sync_lock:
             if self._codemode_sync is None or self._codemode_synced:
                 return
-            await self._codemode_sync(sandbox)
+            try:
+                await self._codemode_sync(sandbox)
+            except Exception:
+                # The stub is advisory. A render or upload failure must not
+                # fail the user's command; leave the flag clear so the next
+                # call retries. sync_tools_stub documents this contract.
+                logger.warning(
+                    "codemode stub upload failed; command continues without it",
+                    exc_info=True,
+                )
+                return
             self._codemode_synced = True
 
     async def _sync_on_ready(self, sandbox: Sandbox) -> None:
