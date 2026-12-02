@@ -78,3 +78,14 @@ def test_sandbox_prompt_does_not_recommend_ampersand_background():
 def test_sandbox_prompt_includes_workdir():
     rendered = SANDBOX_PROMPT_TEMPLATE.format(workdir="/my/workdir")
     assert "/my/workdir" in rendered
+
+
+def test_sandbox_prompt_keeps_tool_names_out_of_the_codemode_section():
+    """Tool names change per workspace. The prompt may only teach the SDK."""
+    first = SANDBOX_PROMPT_TEMPLATE.format(workdir="/work")
+    second = SANDBOX_PROMPT_TEMPLATE.format(workdir="/work")
+    assert first == second
+    assert "from cubeplex_context import tools, llm" in first
+    assert "/workspace/.codemode/tools.pyi" in first
+    assert "linear__" not in first
+    assert "notion__" not in first

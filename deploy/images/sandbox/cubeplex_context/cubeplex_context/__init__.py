@@ -6,6 +6,6 @@ started any other way has neither, and every call fails closed.
 """
 
 from cubeplex_context.llm import classify, generate
-from cubeplex_context.tools import call, describe, list_tools
+from cubeplex_context.tools import call, describe, list_tools, tools
 
-__all__ = ["call", "classify", "describe", "generate", "list_tools"]
+__all__ = ["call", "classify", "describe", "generate", "list_tools", "tools"]

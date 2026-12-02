@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 from cubeplex_context import _client
 from cubeplex_context.llm import classify, generate
+from cubeplex_context import tools
 from cubeplex_context.tools import call, describe, list_tools
 
 
@@ -99,6 +100,21 @@ def test_tool_and_llm_actions(bridge: ThreadingHTTPServer) -> None:
     assert classify("hello", ["greeting", "other"]) == "answer"
     assert _Handler.seen["payload"]["action"] == "llm_classify"
     assert _Handler.seen["payload"]["arguments"]["labels"] == ["greeting", "other"]
+
+
+def test_dynamic_calls_post_the_tool_name(bridge: ThreadingHTTPServer) -> None:
+    del bridge
+    _Handler.body = b'{"success":true,"result":[1]}'
+    assert tools.linear__list_issues(team="CORE", limit=50) == [1]
+    assert _Handler.seen["payload"]["action"] == "tool_call"
+    assert _Handler.seen["payload"]["tool_name"] == "linear__list_issues"
+    assert _Handler.seen["payload"]["arguments"] == {"team": "CORE", "limit": 50}
+
+    assert tools["notion__query-database"](database_id="db_123") == [1]
+    assert _Handler.seen["payload"]["tool_name"] == "notion__query-database"
+
+    with pytest.raises(AttributeError):
+        tools._client  # noqa: B018 - the access itself must fail
 
 
 def test_unsuccessful_body_raises(bridge: ThreadingHTTPServer) -> None:

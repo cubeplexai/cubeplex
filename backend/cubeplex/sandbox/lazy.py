@@ -260,6 +260,8 @@ class LazySandbox(Sandbox):
         self._synced_skills_generation: int | None = None
         self._attachment_hydrator: Callable[[Sandbox], Awaitable[None]] | None = None
         self._hydrated_attachments = False
+        self._codemode_sync: Callable[[Sandbox], Awaitable[None]] | None = None
+        self._codemode_synced = False
         self._sync_lock = asyncio.Lock()  # independent of _lock; serialises _sync_skills
 
     def set_attachment_hydrator(
@@ -269,6 +271,14 @@ class LazySandbox(Sandbox):
         """Register a callback to hydrate attachments when the sandbox starts."""
         self._attachment_hydrator = hydrator
         self._hydrated_attachments = False
+
+    def set_codemode_sync(
+        self,
+        sync: Callable[[Sandbox], Awaitable[None]],
+    ) -> None:
+        """Register a callback that uploads the tool stub once the sandbox exists."""
+        self._codemode_sync = sync
+        self._codemode_synced = False
 
     # ------------------------------------------------------------------
     # Properties
@@ -381,9 +391,20 @@ class LazySandbox(Sandbox):
             await self._attachment_hydrator(sandbox)
             self._hydrated_attachments = True
 
+    async def _ensure_codemode_synced(self, sandbox: Sandbox) -> None:
+        """Upload the tool stub at most once per sandbox. Failure retries next call."""
+        if self._codemode_sync is None or self._codemode_synced:
+            return
+        async with self._sync_lock:
+            if self._codemode_sync is None or self._codemode_synced:
+                return
+            await self._codemode_sync(sandbox)
+            self._codemode_synced = True
+
     async def _sync_on_ready(self, sandbox: Sandbox) -> None:
         await self._ensure_skills_synced(sandbox)
         await self._ensure_attachments_hydrated(sandbox)
+        await self._ensure_codemode_synced(sandbox)
 
     async def _sync_skills_locked(self, sandbox: Sandbox, generation: int) -> None:
         """Run one sync while the caller holds ``_sync_lock``."""
@@ -566,6 +587,7 @@ class LazySandbox(Sandbox):
                 self._sandbox = None
                 self._invalidate_skills_sync()
                 self._hydrated_attachments = False
+                self._codemode_synced = False
                 self._user_sandbox_id = None
             logger.warning("Lazy sandbox: execute failed, recreating sandbox")
             sandbox = await self._ensure()
@@ -593,6 +615,7 @@ class LazySandbox(Sandbox):
                     self._sandbox = None
                     self._invalidate_skills_sync()
                     self._hydrated_attachments = False
+                    self._codemode_synced = False
                     self._user_sandbox_id = None
             raise
 
@@ -643,6 +666,7 @@ class LazySandbox(Sandbox):
                 self._sandbox = None
                 self._invalidate_skills_sync()
                 self._hydrated_attachments = False
+                self._codemode_synced = False
                 self._user_sandbox_id = None
             logger.warning("Lazy sandbox: upload failed, recreating sandbox")
             sandbox = await self._ensure()

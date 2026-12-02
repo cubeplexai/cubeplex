@@ -142,6 +142,27 @@ _ERROR_HANDLING_SECTION = """**Error handling:**
 return `[timeout]`. If you still time out, split the work or raise `timeout_seconds` and retry.
 - Commands run in an isolated sandbox — safe to experiment"""
 
+# Byte-stable on purpose. Tool names and schemas change between workspaces
+# and must never be interpolated here; they live in the uploaded stub and in
+# tools.list() / tools.describe(). See backend/docs/prompt-cache-discipline.md.
+_CODEMODE_SECTION = """## In-Sandbox Tools (`cubeplex_context`)
+
+Managed commands can call the workspace tools this sandbox is allowed to use, \
+and one-shot models, from Python:
+
+```python
+from cubeplex_context import tools, llm
+
+found = tools.list()
+schema = tools.describe("name")
+result = tools["server__tool"](arg="value")
+```
+
+Read `/workspace/.codemode/tools.pyi` for the typed signatures. \
+`tools.list()` and `tools.describe(name)` reflect the live whitelist. \
+A name that is not listed is rejected. `llm.generate` and `llm.classify` \
+are single-turn and cannot call tools."""
+
 
 def build_sandbox_prompt(workdir: str, capabilities: SandboxCapabilities) -> str:
     """Build deterministic, cache-stable sandbox instructions matching ``capabilities``."""
@@ -160,6 +181,7 @@ def build_sandbox_prompt(workdir: str, capabilities: SandboxCapabilities) -> str
             _FILE_TOOLS_SECTION,
             shell_section,
             _ERROR_HANDLING_SECTION,
+            _CODEMODE_SECTION,
         ]
     ).format(workdir=workdir)
 
