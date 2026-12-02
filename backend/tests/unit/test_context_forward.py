@@ -77,6 +77,34 @@ def test_oversized_body_is_rejected_before_it_is_read() -> None:
     assert handler.sent[0] == 413
 
 
+def test_negative_content_length_is_rejected_before_it_is_read() -> None:
+    forward = _load()
+    read = {"called": False}
+
+    class _Handler(forward._Handler):
+        def __init__(self) -> None:
+            self.headers = {"content-length": "-1"}
+            self.rfile = self
+            self.sent: tuple[int, bytes] | None = None
+
+        def read(self, length: int) -> bytes:
+            del length
+            read["called"] = True
+            return b""
+
+        def _send(
+            self, status_code: int, payload: bytes, content_type: str = "application/json"
+        ) -> None:
+            del content_type
+            self.sent = (status_code, payload)
+
+    handler = _Handler()
+    handler.do_POST()
+    assert read["called"] is False
+    assert handler.sent is not None
+    assert handler.sent[0] == 400
+
+
 def test_unparseable_content_length_is_treated_as_empty() -> None:
     forward = _load()
 
