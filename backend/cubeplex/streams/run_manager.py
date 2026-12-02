@@ -4798,6 +4798,32 @@ class RunManager:
                 _exc,
             )
 
+        # Code Mode stub. The system prompt stays byte-stable; names and
+        # schemas go to /workspace/.codemode/tools.pyi once the sandbox exists.
+        # Deferred MCP groups only contribute names — their schemas arrive
+        # through tools.describe after the group loads.
+        from types import SimpleNamespace as _StubNamespace
+
+        from cubeplex.config import config as _codemode_cfg
+
+        _set_codemode_sync = getattr(sandbox, "set_codemode_sync", None)
+        if _codemode_cfg.get("codemode.enabled", True) and callable(_set_codemode_sync):
+            from cubeplex.services.codemode_sync import (
+                deferred_tool_entries,
+                make_stub_sync,
+                tools_from_registry,
+            )
+
+            _stub_registry = _StubNamespace(
+                flat_tools=list(_builtin_tools) + list(_sandbox_tools) + list(_action_flat_tools)
+            )
+            _stub_deferred = deferred_tool_entries(_deferred_groups)
+
+            def _stub_catalog() -> list[dict[str, Any]]:
+                return tools_from_registry(_stub_registry) + list(_stub_deferred)
+
+            _set_codemode_sync(make_stub_sync(_stub_catalog))
+
         # --- Build the cubeloop middleware (M3.f) ---
         # The caller owns ``extra_ref_holder`` and populates ``["extra"]`` from
         # Session state_context after this factory returns; this closure reads
