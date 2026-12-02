@@ -39,7 +39,11 @@ from cubeplex.models import (
 from cubeplex.models.background_task import BackgroundTaskState
 from cubeplex.models.sandbox_command import SandboxCommandStatus
 from cubeplex.sandbox_env.exchange_auth import DevSharedSecretAuthenticator
-from cubeplex.services.context_bridge import CommandNonce, store_command_nonce
+from cubeplex.services.context_bridge import (
+    CommandNonce,
+    delete_command_nonce,
+    store_command_nonce,
+)
 
 _DEV_TOKEN = "test-egress-token"
 
@@ -81,6 +85,7 @@ async def context_seed() -> AsyncIterator[_ContextSeed]:
     test_session_maker = async_sessionmaker(
         test_engine, class_=AsyncSession, expire_on_commit=False
     )
+    previous_session_maker = _cubeplex_db.async_session_maker
     _cubeplex_db.async_session_maker = test_session_maker
 
     tag = secrets.token_hex(4)
@@ -90,179 +95,189 @@ async def context_seed() -> AsyncIterator[_ContextSeed]:
     conv_id = f"conv-ctx-{tag}"
     sandbox_instance_id = f"sbx-ctx-{tag}"
     run_id = str(uuid4())
+    command_id: str | None = None
 
-    async with test_session_maker() as session:
-        session.add(Organization(id=org_id, name=f"Ctx Org {tag}", slug=f"ctx-org-{tag}"))
-        await session.flush()
-        session.add(Workspace(id=ws_id, org_id=org_id, name=f"Ctx WS {tag}"))
-        await session.flush()
-        session.add(
-            User(
-                id=user_id,
-                email=f"ctx-{tag}@example.com",
-                hashed_password="x",
-                is_active=True,
-                is_superuser=False,
-                is_verified=True,
+    try:
+        async with test_session_maker() as session:
+            session.add(Organization(id=org_id, name=f"Ctx Org {tag}", slug=f"ctx-org-{tag}"))
+            await session.flush()
+            session.add(Workspace(id=ws_id, org_id=org_id, name=f"Ctx WS {tag}"))
+            await session.flush()
+            session.add(
+                User(
+                    id=user_id,
+                    email=f"ctx-{tag}@example.com",
+                    hashed_password="x",
+                    is_active=True,
+                    is_superuser=False,
+                    is_verified=True,
+                )
             )
-        )
-        await session.flush()
-        session.add(
-            Conversation(
-                id=conv_id,
+            await session.flush()
+            session.add(
+                Conversation(
+                    id=conv_id,
+                    org_id=org_id,
+                    workspace_id=ws_id,
+                    creator_user_id=user_id,
+                    title="context bridge e2e",
+                    is_group_chat=False,
+                )
+            )
+            await session.flush()
+            usb = UserSandbox(
                 org_id=org_id,
                 workspace_id=ws_id,
-                creator_user_id=user_id,
-                title="context bridge e2e",
-                is_group_chat=False,
+                user_id=user_id,
+                scope_type="conversation",
+                scope_id=conv_id,
+                sandbox_id=sandbox_instance_id,
+                status="running",
+                provider="local",
+                image="test",
             )
-        )
-        await session.flush()
-        usb = UserSandbox(
-            org_id=org_id,
-            workspace_id=ws_id,
-            user_id=user_id,
-            scope_type="conversation",
-            scope_id=conv_id,
-            sandbox_id=sandbox_instance_id,
-            status="running",
-            provider="local",
-            image="test",
-        )
-        session.add(usb)
-        await session.flush()
-        admission = ConversationExecutionAdmission(
-            org_id=org_id,
-            workspace_id=ws_id,
-            conversation_id=conv_id,
-            actor_user_id=user_id,
-            execution_generation=0,
-            source_kind="user_message",
-            source_id=f"web:{uuid4()}",
-            run_id=run_id,
-        )
-        session.add(admission)
-        await session.flush()
-        task = BackgroundTask(
-            org_id=org_id,
-            workspace_id=ws_id,
-            conversation_id=conv_id,
-            admission_id=admission.id,
-            kind="command",
-            description="run script",
-            originating_run_id=run_id,
-            tool_call_id=f"call-{tag}",
-            started_by_user_id=user_id,
-            execution_generation=0,
-            state=BackgroundTaskState.running.value,
-        )
-        session.add(task)
-        await session.flush()
-        cmd = SandboxCommand(
-            org_id=org_id,
-            workspace_id=ws_id,
-            user_sandbox_id=usb.id,
-            task_id=task.id,
-            sandbox_instance_id=sandbox_instance_id,
-            conversation_id=conv_id,
-            run_id=run_id,
-            tool_call_id=f"call-{tag}",
-            started_by_user_id=user_id,
-            command="python script.py",
-            provider="local",
-            status=SandboxCommandStatus.running.value,
-        )
-        session.add(cmd)
-        await session.commit()
-        command_id = cmd.id
-
-    async def override_get_session() -> AsyncIterator[AsyncSession]:
-        async with test_session_maker() as session:
-            yield session
-
-    app = create_app()
-    app.state.deployment_mode = "multi_tenant"
-    app.dependency_overrides[get_session] = override_get_session
-    assert isinstance(app.state.sidecar_authenticator, DevSharedSecretAuthenticator)
-
-    nonce = secrets.token_urlsafe(24)
-    async with _lifespan_context(app):
-        app.state.context_tool_registry = SimpleNamespace(
-            flat_tools=[
-                _FakeTool("read"),
-                _FakeTool("calculator"),
-                _FakeTool("datetime"),
-                _FakeTool("memory_search"),
-                _FakeTool("linear__list_issues"),
-                _FakeTool("Web_Tools__search-docs"),
-                _FakeTool("write"),
-                _FakeTool("execute"),
-                _FakeTool("ask_user"),
-                _FakeTool("scheduled_tasks"),
-            ]
-        )
-        redis_handle = RedisHandle(
-            client=app.state.redis,
-            key_prefix=app.state.redis_key_prefix,
-        )
-        await store_command_nonce(
-            redis_handle,
-            CommandNonce(
-                nonce=nonce,
-                command_id=command_id,
+            session.add(usb)
+            await session.flush()
+            admission = ConversationExecutionAdmission(
+                org_id=org_id,
+                workspace_id=ws_id,
+                conversation_id=conv_id,
+                actor_user_id=user_id,
+                execution_generation=0,
+                source_kind="user_message",
+                source_id=f"web:{uuid4()}",
+                run_id=run_id,
+            )
+            session.add(admission)
+            await session.flush()
+            task = BackgroundTask(
+                org_id=org_id,
+                workspace_id=ws_id,
+                conversation_id=conv_id,
+                admission_id=admission.id,
+                kind="command",
+                description="run script",
+                originating_run_id=run_id,
+                tool_call_id=f"call-{tag}",
+                started_by_user_id=user_id,
+                execution_generation=0,
+                state=BackgroundTaskState.running.value,
+            )
+            session.add(task)
+            await session.flush()
+            cmd = SandboxCommand(
+                org_id=org_id,
+                workspace_id=ws_id,
+                user_sandbox_id=usb.id,
+                task_id=task.id,
                 sandbox_instance_id=sandbox_instance_id,
                 conversation_id=conv_id,
-                org_id=org_id,
-                workspace_id=ws_id,
-                user_id=user_id,
                 run_id=run_id,
-                status="running",
-            ),
-            ttl_seconds=120,
-        )
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            yield _ContextSeed(
-                client=client,
-                session_maker=test_session_maker,
-                redis_handle=redis_handle,
-                org_id=org_id,
-                workspace_id=ws_id,
-                user_id=user_id,
-                conversation_id=conv_id,
-                sandbox_id=sandbox_instance_id,
-                command_id=command_id,
-                nonce=nonce,
+                tool_call_id=f"call-{tag}",
+                started_by_user_id=user_id,
+                command="python script.py",
+                provider="local",
+                status=SandboxCommandStatus.running.value,
             )
+            session.add(cmd)
+            await session.commit()
+            command_id = cmd.id
 
-    async with test_session_maker() as cleanup:
-        await cleanup.execute(
-            delete(SandboxCommand).where(col(SandboxCommand.conversation_id) == conv_id)
-        )
-        await cleanup.execute(
-            delete(BackgroundTask).where(col(BackgroundTask.conversation_id) == conv_id)
-        )
-        await cleanup.execute(
-            delete(ConversationExecutionAdmission).where(
-                col(ConversationExecutionAdmission.conversation_id) == conv_id
+        async def override_get_session() -> AsyncIterator[AsyncSession]:
+            async with test_session_maker() as session:
+                yield session
+
+        app = create_app()
+        app.state.deployment_mode = "multi_tenant"
+        app.dependency_overrides[get_session] = override_get_session
+        assert isinstance(app.state.sidecar_authenticator, DevSharedSecretAuthenticator)
+
+        nonce = secrets.token_urlsafe(24)
+        async with _lifespan_context(app):
+            app.state.context_tool_registry = SimpleNamespace(
+                flat_tools=[
+                    _FakeTool("read"),
+                    _FakeTool("calculator"),
+                    _FakeTool("datetime"),
+                    _FakeTool("memory_search"),
+                    _FakeTool("linear__list_issues"),
+                    _FakeTool("Web_Tools__search-docs"),
+                    _FakeTool("write"),
+                    _FakeTool("execute"),
+                    _FakeTool("ask_user"),
+                    _FakeTool("scheduled_tasks"),
+                ]
             )
-        )
-        await cleanup.execute(delete(UserSandbox).where(col(UserSandbox.org_id) == org_id))
-        await cleanup.execute(
-            delete(WorkspaceSkillBinding).where(col(WorkspaceSkillBinding.org_id) == org_id)
-        )
-        await cleanup.execute(delete(OrgSkillInstall).where(col(OrgSkillInstall.org_id) == org_id))
-        await cleanup.execute(
-            delete(OrgPreinstalledTombstone).where(col(OrgPreinstalledTombstone.org_id) == org_id)
-        )
-        await cleanup.execute(delete(Conversation).where(col(Conversation.id) == conv_id))
-        await cleanup.execute(delete(User).where(col(User.id) == user_id))
-        await cleanup.execute(delete(Workspace).where(col(Workspace.id) == ws_id))
-        await cleanup.execute(delete(Organization).where(col(Organization.id) == org_id))
-        await cleanup.commit()
+            redis_handle = RedisHandle(
+                client=app.state.redis,
+                key_prefix=app.state.redis_key_prefix,
+            )
+            await store_command_nonce(
+                redis_handle,
+                CommandNonce(
+                    nonce=nonce,
+                    command_id=command_id,
+                    sandbox_instance_id=sandbox_instance_id,
+                    conversation_id=conv_id,
+                    org_id=org_id,
+                    workspace_id=ws_id,
+                    user_id=user_id,
+                    run_id=run_id,
+                    status="running",
+                ),
+                ttl_seconds=120,
+            )
+            try:
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                    yield _ContextSeed(
+                        client=client,
+                        session_maker=test_session_maker,
+                        redis_handle=redis_handle,
+                        org_id=org_id,
+                        workspace_id=ws_id,
+                        user_id=user_id,
+                        conversation_id=conv_id,
+                        sandbox_id=sandbox_instance_id,
+                        command_id=command_id,
+                        nonce=nonce,
+                    )
+            finally:
+                await delete_command_nonce(redis_handle, command_id)
+    finally:
+        async with test_session_maker() as cleanup:
+            await cleanup.execute(
+                delete(SandboxCommand).where(col(SandboxCommand.conversation_id) == conv_id)
+            )
+            await cleanup.execute(
+                delete(BackgroundTask).where(col(BackgroundTask.conversation_id) == conv_id)
+            )
+            await cleanup.execute(
+                delete(ConversationExecutionAdmission).where(
+                    col(ConversationExecutionAdmission.conversation_id) == conv_id
+                )
+            )
+            await cleanup.execute(delete(UserSandbox).where(col(UserSandbox.org_id) == org_id))
+            await cleanup.execute(
+                delete(WorkspaceSkillBinding).where(col(WorkspaceSkillBinding.org_id) == org_id)
+            )
+            await cleanup.execute(
+                delete(OrgSkillInstall).where(col(OrgSkillInstall.org_id) == org_id)
+            )
+            await cleanup.execute(
+                delete(OrgPreinstalledTombstone).where(
+                    col(OrgPreinstalledTombstone.org_id) == org_id
+                )
+            )
+            await cleanup.execute(delete(Conversation).where(col(Conversation.id) == conv_id))
+            await cleanup.execute(delete(User).where(col(User.id) == user_id))
+            await cleanup.execute(delete(Workspace).where(col(Workspace.id) == ws_id))
+            await cleanup.execute(delete(Organization).where(col(Organization.id) == org_id))
+            await cleanup.commit()
 
-    await engine.dispose()
-    await test_engine.dispose()
+        _cubeplex_db.async_session_maker = previous_session_maker
+        await engine.dispose()
+        await test_engine.dispose()
 
 
 def _headers(seed: _ContextSeed, **overrides: str) -> dict[str, str]:

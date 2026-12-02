@@ -13,7 +13,7 @@ from cubeplex.cache import RedisHandle
 from cubeplex.config import config
 from cubeplex.models import Artifact, Role
 from cubeplex.services.call_bridge import dispatch
-from cubeplex.services.call_bridge.dispatch import _invoke, artifact_policy
+from cubeplex.services.call_bridge.dispatch import _invoke, artifact_policy, sandbox_policy
 from cubeplex.services.call_bridge.types import (
     BridgeDisabled,
     BridgeFunction,
@@ -243,3 +243,13 @@ async def test_codemode_switch_disables_only_the_sandbox_surface() -> None:
         assert not isinstance(raised.value, BridgeDisabled)
     finally:
         config.set("codemode.enabled", previous)
+
+
+def test_policy_and_context_guards_require_surface_ids() -> None:
+    sandbox_ctx = _sandbox_ctx()
+    with pytest.raises(CallFailed, match="artifact context required"):
+        sandbox_ctx.require_artifact()
+    with pytest.raises(CallFailed, match="artifact context required"):
+        artifact_policy(sandbox_ctx)
+    with pytest.raises(CallFailed, match="command context required"):
+        sandbox_policy(sandbox_ctx, timeout_seconds=10)
