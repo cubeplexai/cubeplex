@@ -12,17 +12,17 @@ from pydantic import BaseModel
 from cubeplex.cache import RedisHandle
 from cubeplex.config import config
 from cubeplex.models import Artifact, Role
-from cubeplex.services.artifact_bridge import dispatch
-from cubeplex.services.artifact_bridge.dispatch import _invoke, artifact_policy
-from cubeplex.services.artifact_bridge.types import (
-    ArtifactBridgeDisabled,
-    ArtifactCallContext,
-    ArtifactCallFailed,
-    ArtifactCallInvalidInput,
-    ArtifactCallRateLimited,
-    ArtifactFunction,
-    ArtifactFunctionNotFound,
+from cubeplex.services.call_bridge import dispatch
+from cubeplex.services.call_bridge.dispatch import _invoke, artifact_policy
+from cubeplex.services.call_bridge.types import (
+    BridgeDisabled,
+    BridgeFunction,
+    CallContext,
+    CallFailed,
+    CallInvalidInput,
+    CallRateLimited,
     DispatchPolicy,
+    FunctionNotFound,
 )
 
 
@@ -56,7 +56,7 @@ def _redis() -> RedisHandle:
     return RedisHandle(client=_FakeRedisClient(), key_prefix="unit")  # type: ignore[arg-type]
 
 
-def _ctx() -> ArtifactCallContext:
+def _ctx() -> CallContext:
     artifact = Artifact(
         org_id="org-00000000000000",
         workspace_id="ws-00000000000000",
@@ -65,7 +65,7 @@ def _ctx() -> ArtifactCallContext:
         artifact_type="website",
         path="chart.html",
     )
-    return ArtifactCallContext(
+    return CallContext(
         org_id="org-00000000000000",
         workspace_id="ws-00000000000000",
         user_id="usr-00000000000000",
@@ -76,8 +76,8 @@ def _ctx() -> ArtifactCallContext:
     )
 
 
-def _function(handler: Any, **overrides: Any) -> ArtifactFunction:
-    return ArtifactFunction(
+def _function(handler: Any, **overrides: Any) -> BridgeFunction:
+    return BridgeFunction(
         name=overrides.pop("name", "echo"),
         description="echo",
         input_model=_EchoInput,
@@ -86,7 +86,7 @@ def _function(handler: Any, **overrides: Any) -> ArtifactFunction:
     )
 
 
-def _policy(ctx: ArtifactCallContext, **overrides: Any) -> DispatchPolicy:
+def _policy(ctx: CallContext, **overrides: Any) -> DispatchPolicy:
     policy = artifact_policy(ctx)
     if not overrides:
         return policy
@@ -98,7 +98,7 @@ def _policy(ctx: ArtifactCallContext, **overrides: Any) -> DispatchPolicy:
     )
 
 
-async def _echo(ctx: ArtifactCallContext, args: _EchoInput) -> dict[str, Any]:
+async def _echo(ctx: CallContext, args: _EchoInput) -> dict[str, Any]:
     return {"text": args.text}
 
 
@@ -112,27 +112,27 @@ async def test_valid_args_invoke_handler() -> None:
 
 async def test_invalid_args_are_rejected() -> None:
     ctx = _ctx()
-    with pytest.raises(ArtifactCallInvalidInput):
+    with pytest.raises(CallInvalidInput):
         await _invoke(ctx, _function(_echo), {"nope": 1}, redis=_redis(), policy=_policy(ctx))
 
 
 async def test_handler_error_becomes_call_failed() -> None:
-    async def _boom(ctx: ArtifactCallContext, args: _EchoInput) -> dict[str, Any]:
+    async def _boom(ctx: CallContext, args: _EchoInput) -> dict[str, Any]:
         raise RuntimeError("provider exploded")
 
     ctx = _ctx()
-    with pytest.raises(ArtifactCallFailed) as excinfo:
+    with pytest.raises(CallFailed) as excinfo:
         await _invoke(ctx, _function(_boom), {"text": "hi"}, redis=_redis(), policy=_policy(ctx))
     assert "provider exploded" not in str(excinfo.value)
 
 
 async def test_timeout_becomes_call_failed() -> None:
-    async def _slow(ctx: ArtifactCallContext, args: _EchoInput) -> dict[str, Any]:
+    async def _slow(ctx: CallContext, args: _EchoInput) -> dict[str, Any]:
         await asyncio.sleep(0.5)
         return {"text": args.text}
 
     ctx = _ctx()
-    with pytest.raises(ArtifactCallFailed):
+    with pytest.raises(CallFailed):
         await _invoke(
             ctx,
             _function(_slow, timeout_seconds=0.05),
@@ -149,7 +149,7 @@ async def test_rate_limit_blocks_past_budget() -> None:
     policy = _policy(ctx)
     for _ in range(2):
         await _invoke(ctx, function, {"text": "hi"}, redis=redis, policy=policy)
-    with pytest.raises(ArtifactCallRateLimited):
+    with pytest.raises(CallRateLimited):
         await _invoke(ctx, function, {"text": "hi"}, redis=redis, policy=policy)
 
 
@@ -161,7 +161,7 @@ async def test_rate_limit_window_rotates(monkeypatch: pytest.MonkeyPatch) -> Non
     function = _function(_echo, rate_limit_per_minute=1)
     policy = _policy(ctx)
     await _invoke(ctx, function, {"text": "hi"}, redis=redis, policy=policy)
-    with pytest.raises(ArtifactCallRateLimited):
+    with pytest.raises(CallRateLimited):
         await _invoke(ctx, function, {"text": "hi"}, redis=redis, policy=policy)
     clock["now"] += 61  # next minute bucket
     assert await _invoke(ctx, function, {"text": "hi"}, redis=redis, policy=policy) == {
@@ -179,7 +179,7 @@ async def test_rate_limit_is_per_user_and_artifact() -> None:
     assert await _invoke(other, function, {"text": "hi"}, redis=redis, policy=_policy(other)) == {
         "text": "hi"
     }
-    with pytest.raises(ArtifactCallRateLimited):
+    with pytest.raises(CallRateLimited):
         await _invoke(first, function, {"text": "hi"}, redis=redis, policy=_policy(first))
 
 
@@ -187,15 +187,15 @@ async def test_dispatch_refuses_when_disabled() -> None:
     previous = config.get("artifact_bridge.enabled", True)
     config.set("artifact_bridge.enabled", False)
     try:
-        with pytest.raises(ArtifactBridgeDisabled):
+        with pytest.raises(BridgeDisabled):
             await dispatch(_ctx(), "chat", {"prompt": "hi"}, redis=_redis())
     finally:
         config.set("artifact_bridge.enabled", previous)
 
 
-def _sandbox_ctx() -> ArtifactCallContext:
+def _sandbox_ctx() -> CallContext:
     ctx = _ctx()
-    return ArtifactCallContext(
+    return CallContext(
         org_id=ctx.org_id,
         workspace_id=ctx.workspace_id,
         user_id=ctx.user_id,
@@ -214,7 +214,7 @@ async def test_artifact_switch_does_not_disable_the_sandbox_surface() -> None:
     try:
         # Phase 1 does not register llm.generate. Getting past the switch is
         # the contract: a missing function, not "bridge disabled".
-        with pytest.raises(ArtifactFunctionNotFound):
+        with pytest.raises(FunctionNotFound):
             await dispatch(
                 _sandbox_ctx(),
                 "llm.generate",
@@ -236,10 +236,10 @@ async def test_codemode_switch_disables_only_the_sandbox_surface() -> None:
     previous = config.get("codemode.enabled", True)
     config.set("codemode.enabled", False)
     try:
-        with pytest.raises(ArtifactBridgeDisabled):
+        with pytest.raises(BridgeDisabled):
             await dispatch(_sandbox_ctx(), "chat", {"prompt": "hi"}, redis=_redis())
         with pytest.raises(Exception) as raised:
             await dispatch(_ctx(), "chat", {"prompt": "hi"}, redis=_redis())
-        assert not isinstance(raised.value, ArtifactBridgeDisabled)
+        assert not isinstance(raised.value, BridgeDisabled)
     finally:
         config.set("codemode.enabled", previous)

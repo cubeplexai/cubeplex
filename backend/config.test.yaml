@@ -154,3 +154,10 @@ test:
     max_output_tokens: 1024
     timeout_seconds: 30
     rate_limit_per_minute: 1000
+
+  # In-sandbox Code Mode context bridge.
+  codemode:
+    enabled: true
+    rate_limit_per_minute: 1000
+    max_concurrency: 4
+    classify_max_output_tokens: 256

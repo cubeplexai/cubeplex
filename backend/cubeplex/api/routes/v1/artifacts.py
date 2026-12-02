@@ -525,7 +525,7 @@ async def list_artifact_functions(
     This is the discovery surface: a new bridge capability shows up here with no
     prompt change and no client change.
     """
-    from cubeplex.services.artifact_bridge import catalogue
+    from cubeplex.services.call_bridge import catalogue
 
     await _require_artifact(session, ctx, conversation_id, artifact_id)
     if not config.get("artifact_bridge.enabled", True):
@@ -550,19 +550,19 @@ async def call_artifact_function(
     (see api/middleware/csrf.py): artifact JS cannot read the configurable CSRF
     cookie name, and there is no state change for double-submit to protect.
     """
-    from cubeplex.services.artifact_bridge import (
-        ArtifactBridgeDisabled,
-        ArtifactCallContext,
-        ArtifactCallFailed,
-        ArtifactCallInvalidInput,
-        ArtifactCallRateLimited,
-        ArtifactFunctionNotFound,
+    from cubeplex.services.call_bridge import (
+        BridgeDisabled,
+        CallContext,
+        CallFailed,
+        CallInvalidInput,
+        CallRateLimited,
+        FunctionNotFound,
         dispatch,
     )
 
     artifact = await _require_artifact(session, ctx, conversation_id, artifact_id)
 
-    call_ctx = ArtifactCallContext(
+    call_ctx = CallContext(
         org_id=ctx.org_id,
         workspace_id=ctx.workspace_id,
         user_id=ctx.user.id,
@@ -575,24 +575,24 @@ async def call_artifact_function(
     )
     try:
         result = await dispatch(call_ctx, fn_name, body.args, redis=rh)
-    except ArtifactFunctionNotFound:
+    except FunctionNotFound:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Unknown artifact function {fn_name!r}",
         ) from None
-    except ArtifactCallInvalidInput as exc:
+    except CallInvalidInput as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
-    except ArtifactCallRateLimited:
+    except CallRateLimited:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Too many artifact calls; try again in a minute",
             headers={"Retry-After": "60"},
         ) from None
-    except ArtifactBridgeDisabled:
+    except BridgeDisabled:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Artifact bridge is disabled",
         ) from None
-    except ArtifactCallFailed as exc:
+    except CallFailed as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from None
     return {"result": result}

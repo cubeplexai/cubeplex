@@ -23,16 +23,16 @@ from cubeplex.models.membership import Role
 from cubeplex.models.sandbox_command import SandboxCommand, SandboxCommandStatus
 from cubeplex.sandbox_env.context_bridge import ToolNotAllowed, tool_call, tool_describe, tool_list
 from cubeplex.sandbox_env.exchange_auth import SidecarAuthenticator
-from cubeplex.services.artifact_bridge import (
-    ArtifactBridgeDisabled,
-    ArtifactCallFailed,
-    ArtifactCallInvalidInput,
-    ArtifactCallRateLimited,
-    ArtifactFunctionNotFound,
+from cubeplex.services.call_bridge import (
+    BridgeDisabled,
+    CallContext,
+    CallFailed,
+    CallInvalidInput,
+    CallRateLimited,
+    FunctionNotFound,
     dispatch,
     sandbox_policy,
 )
-from cubeplex.services.artifact_bridge.types import ArtifactCallContext
 from cubeplex.services.context_bridge import load_command_nonce
 
 router = APIRouter(prefix="/internal/context", tags=["internal-context"])
@@ -337,7 +337,7 @@ async def _llm(
     command: Any,
     body: ContextDispatchRequest,
 ) -> ContextDispatchResponse:
-    context = ArtifactCallContext(
+    context = CallContext(
         org_id=command.org_id,
         workspace_id=command.workspace_id,
         user_id=command.user_id,
@@ -358,22 +358,22 @@ async def _llm(
             redis=redis,
             policy=sandbox_policy(context, timeout_seconds=30),
         )
-    except ArtifactFunctionNotFound:
+    except FunctionNotFound:
         raise HTTPException(
             status.HTTP_404_NOT_FOUND, "context function is not available"
         ) from None
-    except ArtifactCallInvalidInput as exc:
+    except CallInvalidInput as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from None
-    except ArtifactCallRateLimited:
+    except CallRateLimited:
         raise HTTPException(
             status.HTTP_429_TOO_MANY_REQUESTS,
             "Too many context calls; try again in a minute",
             headers={"Retry-After": "60"},
         ) from None
-    except ArtifactBridgeDisabled:
+    except BridgeDisabled:
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE, "Context bridge is disabled"
         ) from None
-    except ArtifactCallFailed as exc:
+    except CallFailed as exc:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from None
     return ContextDispatchResponse(success=True, result=result)

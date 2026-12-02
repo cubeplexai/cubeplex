@@ -13,21 +13,21 @@ from __future__ import annotations
 import threading
 from typing import Any
 
-from cubeplex.services.artifact_bridge.types import (
-    ArtifactFunction,
-    ArtifactFunctionNotFound,
+from cubeplex.services.call_bridge.types import (
+    BridgeFunction,
     CallSurface,
+    FunctionNotFound,
 )
 
-_FUNCTIONS: dict[str, ArtifactFunction] = {}
+_FUNCTIONS: dict[str, BridgeFunction] = {}
 _load_lock = threading.Lock()
 _loaded = False
 
 
-def register_function(function: ArtifactFunction) -> None:
+def register_function(function: BridgeFunction) -> None:
     """Add one callable capability. Duplicate names are a programming error."""
     if function.name in _FUNCTIONS:
-        raise ValueError(f"artifact function {function.name!r} is already registered")
+        raise ValueError(f"bridge function {function.name!r} is already registered")
     _FUNCTIONS[function.name] = function
 
 
@@ -38,20 +38,20 @@ def _ensure_loaded() -> None:
     with _load_lock:
         if _loaded:
             return
-        from cubeplex.services.artifact_bridge import functions  # noqa: F401
+        from cubeplex.services.call_bridge import functions  # noqa: F401
 
         _loaded = True
 
 
-def get_function(name: str, *, surface: CallSurface | None = None) -> ArtifactFunction:
+def get_function(name: str, *, surface: CallSurface | None = None) -> BridgeFunction:
     """Resolve a registered function by name, optionally for one surface."""
     _ensure_loaded()
     try:
         function = _FUNCTIONS[name]
     except KeyError:
-        raise ArtifactFunctionNotFound(name) from None
+        raise FunctionNotFound(name) from None
     if surface is not None and surface not in function.allowed_callers:
-        raise ArtifactFunctionNotFound(name)
+        raise FunctionNotFound(name)
     return function
 
 
