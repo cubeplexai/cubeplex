@@ -30,10 +30,10 @@ from tests.e2e.billing_fixtures import (
 
 pytestmark = pytest.mark.e2e
 
-_ORG = "org-submodel-delegation"
-_WS = "ws-submodel-delegation"
-_USER = "usr-submodel-delegation"
-_CONV = "conv-submodel-delegation"
+_ORG = "org-submodel"
+_WS = "ws-submodel"
+_USER = "usr-submodel"
+_CONV = "conv-submodel"
 
 
 def _ctx(session: Any) -> CallContext:

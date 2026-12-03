@@ -826,6 +826,43 @@ async def test_execute_tool_delegates_to_sandbox() -> None:
 
 
 @pytest.mark.asyncio
+async def test_finished_command_attaches_recorded_nested_steps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A refresh reads steps off the terminal result, so the finish path attaches them."""
+    from cubeplex.cache import RedisHandle
+    from cubeplex.middleware import sandbox as sandbox_module
+
+    steps = [{"kind": "llm", "name": "llm.generate", "phase": "end", "step_id": "s1"}]
+
+    async def fake_load(redis: RedisHandle, command_id: str) -> list[dict[str, Any]]:
+        assert redis.key_prefix.endswith(":test")
+        assert command_id == "cmd-nested"
+        return steps
+
+    monkeypatch.setattr(sandbox_module, "get_redis", lambda: object(), raising=False)
+    monkeypatch.setattr("cubeplex.cache.get_redis", lambda: object())
+    monkeypatch.setattr("cubeplex.services.context_bridge.load_nested_steps", fake_load)
+    monkeypatch.setenv("ENV_FOR_DYNACONF", "test")
+
+    attached = await sandbox_module._with_nested_steps({"status": "exited"}, "cmd-nested")
+    assert attached == {"status": "exited", "nested_steps": steps}
+    unchanged = await sandbox_module._with_nested_steps({"status": "exited"}, "")
+    assert unchanged == {"status": "exited"}
+
+    monkeypatch.setattr(
+        "cubeplex.services.context_bridge.load_nested_steps",
+        AsyncMock(side_effect=RuntimeError("redis down")),
+    )
+    failed = await sandbox_module._with_nested_steps({"status": "killed"}, "cmd-nested")
+    assert failed == {"status": "killed"}
+
+    monkeypatch.setattr("cubeplex.cache.get_redis", MagicMock(side_effect=RuntimeError("no redis")))
+    missing = await sandbox_module._load_nested_steps("cmd-nested")
+    assert missing == []
+
+
+@pytest.mark.asyncio
 async def test_execute_tool_appends_exit_code_on_failure() -> None:
     sandbox = _make_sandbox()
     exec_result = MagicMock()

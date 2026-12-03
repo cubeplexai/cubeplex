@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -299,10 +300,136 @@ def test_unknown_model_bills_zero_without_dropping_the_row() -> None:
         provider_id="openai",
         input_tokens=10,
         output_tokens=10,
+        cache_write_tokens=4,
         metadata={},
     )
+    price = llm_module._price_lookup(_snapshot(), "openai", "gpt")
+    assert price is not None
+    assert llm_module._cost_micro(usage, price) == int(10 * 3.0 + 10 * 6.0 + 4 * 1.5)
+    assert llm_module._price_lookup(_snapshot(), "missing", "gpt") is None
     assert llm_module._price_lookup(_snapshot(), "openai", "missing") is None
     assert llm_module._cost_micro(usage, None) == 0
+    assert llm_module._micro(1.5) == 1_500_000
+
+
+@pytest.mark.asyncio
+async def test_billing_is_skipped_without_a_session_and_survives_a_write_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    usage = OneshotUsage(
+        operation="codemode_generate",
+        model_id="gpt",
+        provider_id="openai",
+        input_tokens=1,
+        output_tokens=1,
+        metadata={},
+    )
+    await llm_module._record_usage(replace(_ctx(), session=None), usage, _snapshot())
+
+    class _Session:
+        async def __aenter__(self) -> _Session:
+            return self
+
+        async def __aexit__(self, *_exc: object) -> None:
+            return None
+
+    class _Repo:
+        def __init__(self, session: Any, *, org_id: str) -> None:
+            del session, org_id
+
+        async def insert_llm_event(self, billing: Any, detail: Any) -> None:
+            del billing, detail
+            raise RuntimeError("billing down")
+
+    monkeypatch.setattr(llm_module, "async_session_maker", lambda: _Session())
+    monkeypatch.setattr(llm_module, "BillingRepository", _Repo)
+    await llm_module._record_usage(_ctx(), usage, _snapshot())
+
+
+@pytest.mark.asyncio
+async def test_missing_command_or_redis_refuses_the_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bare = replace(_ctx(), command_id=None)
+    with pytest.raises(CallFailed, match="command context required"):
+        async with llm_module._concurrency_slot(bare):
+            pass
+
+    class _Down:
+        async def incr(self, key: str) -> int:
+            del key
+            raise RuntimeError("redis down")
+
+        async def decr(self, key: str) -> int:
+            del key
+            raise RuntimeError("redis down")
+
+    monkeypatch.setattr(llm_module, "get_redis", lambda: _Down())
+    with pytest.raises(CallFailed, match="concurrency unavailable"):
+        async with llm_module._concurrency_slot(_ctx()):
+            pass
+    await llm_module._release_slot(_Down(), "codemode:concurrency:cmd-1")
+
+
+@pytest.mark.asyncio
+async def test_generate_uses_the_default_prompt_and_reports_a_model_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: dict[str, Any] = {}
+    monkeypatch.setattr(llm_module, "get_redis", lambda: _Redis())
+
+    async def fake_oneshot(*_args: Any, **kwargs: Any) -> str:
+        seen["system"] = kwargs["system_prompt"]
+        seen["max_output_tokens"] = kwargs["max_output_tokens"]
+        raise RuntimeError("boom")
+
+    async def fake_snapshot(*_args: Any, **_kwargs: Any) -> LLMSnapshot:
+        return _snapshot()
+
+    monkeypatch.setattr(llm_module, "run_oneshot_llm", fake_oneshot)
+    monkeypatch.setattr(llm_module, "load_llm_snapshot", fake_snapshot)
+    with pytest.raises(CallFailed, match="model call failed"):
+        await llm_module._generate(
+            _ctx(),
+            llm_module.GenerateInput(prompt="summarize", system="  be brief  "),
+        )
+    assert seen["system"] == "  be brief  "
+    assert seen["max_output_tokens"] == llm_module.MAX_OUTPUT_TOKENS
+
+    async def default_oneshot(*_args: Any, **kwargs: Any) -> str:
+        seen["default_system"] = kwargs["system_prompt"]
+        return "ok"
+
+    monkeypatch.setattr(llm_module, "run_oneshot_llm", default_oneshot)
+    result = await llm_module._generate(_ctx(), llm_module.GenerateInput(prompt="summarize"))
+    assert result == {"text": "ok"}
+    assert seen["default_system"] == llm_module._GENERATE_SYSTEM
+
+
+@pytest.mark.asyncio
+async def test_complete_refuses_without_a_vault() -> None:
+    with pytest.raises(CallFailed, match="credential vault unavailable"):
+        await llm_module._complete(
+            replace(_ctx(), encryption_backend=None),
+            operation="codemode_generate",
+            system_prompt="system",
+            user_prompt="prompt",
+            max_output_tokens=8,
+        )
+
+
+def test_generate_rejects_a_blank_prompt() -> None:
+    with pytest.raises(ValueError):
+        llm_module.GenerateInput(prompt="   ")
+    with pytest.raises(ValueError):
+        llm_module.GenerateInput(prompt="hi", system="   ")
+    with pytest.raises(ValueError):
+        llm_module.ClassifyInput(text="hi", labels=["  ", ""])
+
+
+def test_label_rejects_a_non_string_choice() -> None:
+    with pytest.raises(CallFailed):
+        llm_module._label_from('{"label": 1}', ["low"])
 
 
 @pytest.mark.asyncio
