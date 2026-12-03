@@ -22,6 +22,7 @@ import os
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -70,42 +71,60 @@ def main(argv: list[str] | None = None) -> int:
     for i, iid in enumerate(ids):
         shard_ids[i % args.shards].append(iid)
 
+    def _terminate_running(procs: list[tuple[int, subprocess.Popen]]) -> None:
+        for _, proc in procs:
+            if proc.poll() is None:
+                proc.terminate()
+        for _, proc in procs:
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+
     procs: list[tuple[int, subprocess.Popen]] = []
     swebench_run = str(PKG_ROOT / ".venv" / "bin" / "swebench-run")
-    for s in range(args.shards):
-        env_file = args.env_dir / f"shard-{s}.env"
-        if not env_file.exists():
-            print(f"[full] ERROR missing {env_file}", file=sys.stderr)
-            return 2
-        shard_env = {**os.environ, **_load_env_file(env_file)}
-        shard_env["CUBEPLEX_BENCH_EGRESS_PROXY"] = args.egress_proxy
-        run_name = f"{args.run_name}/shard-{s}"
-        log_path = Path(args.out_root) / args.run_name / f"shard-{s}.log"
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        cmd = [
-            swebench_run,
-            "--model-key", args.model_key,
-            "--run-name", run_name,
-            "--out-root", args.out_root,
-            "--egress-proxy", args.egress_proxy,
-            "--skip-done",
-            "--stop-on-rate-limit",
-            "--instances", *shard_ids[s],
-        ]
-        logf = open(log_path, "a")  # noqa: SIM115 — handle lives for the subprocess lifetime
-        p = subprocess.Popen(cmd, env=shard_env, stdout=logf, stderr=subprocess.STDOUT)
-        procs.append((s, p))
-        print(f"[full] shard {s}: pid={p.pid} n={len(shard_ids[s])} log={log_path}", flush=True)
-        time.sleep(2)  # stagger starts so sandbox creates don't all hit at once
+    with ExitStack() as stack:
+        try:
+            for s in range(args.shards):
+                env_file = args.env_dir / f"shard-{s}.env"
+                if not env_file.exists():
+                    print(f"[full] ERROR missing {env_file}", file=sys.stderr)
+                    _terminate_running(procs)
+                    return 2
+                shard_env = {**os.environ, **_load_env_file(env_file)}
+                shard_env["CUBEPLEX_BENCH_EGRESS_PROXY"] = args.egress_proxy
+                run_name = f"{args.run_name}/shard-{s}"
+                log_path = Path(args.out_root) / args.run_name / f"shard-{s}.log"
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                cmd = [
+                    swebench_run,
+                    "--model-key", args.model_key,
+                    "--run-name", run_name,
+                    "--out-root", args.out_root,
+                    "--egress-proxy", args.egress_proxy,
+                    "--skip-done",
+                    "--stop-on-rate-limit",
+                    "--instances", *shard_ids[s],
+                ]
+                logf = stack.enter_context(open(log_path, "a"))
+                p = subprocess.Popen(cmd, env=shard_env, stdout=logf, stderr=subprocess.STDOUT)
+                procs.append((s, p))
+                print(f"[full] shard {s}: pid={p.pid} n={len(shard_ids[s])} log={log_path}", flush=True)
+                time.sleep(2)  # stagger starts so sandbox creates don't all hit at once
 
-    # Wait for all shards. Report exit codes (3 = stopped on rate-limit).
-    rate_limited = []
-    for s, p in procs:
-        rc = p.wait()
-        tag = "RATE-LIMIT-STOP" if rc == 3 else ("OK" if rc == 0 else f"EXIT-{rc}")
-        print(f"[full] shard {s} finished: {tag}", flush=True)
-        if rc == 3:
-            rate_limited.append(s)
+            # Wait for all shards. Report exit codes (3 = stopped on rate-limit).
+            rate_limited = []
+            for s, p in procs:
+                rc = p.wait()
+                tag = "RATE-LIMIT-STOP" if rc == 3 else ("OK" if rc == 0 else f"EXIT-{rc}")
+                print(f"[full] shard {s} finished: {tag}", flush=True)
+                if rc == 3:
+                    rate_limited.append(s)
+        except BaseException:
+            _terminate_running(procs)
+            raise
 
     if rate_limited:
         print(f"[full] shards stopped on rate-limit: {rate_limited}. "
