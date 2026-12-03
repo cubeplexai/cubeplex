@@ -1,8 +1,8 @@
 'use client'
 
 import { useEffect, useRef, useState, memo } from 'react'
-import type { MCPToolIcon, PendingConfirm, ToolCallRef } from '@cubeplex/core'
-import { humanizeToolName, splitToolName } from '@cubeplex/core'
+import type { MCPToolIcon, NestedStep, PendingConfirm, ToolCallRef } from '@cubeplex/core'
+import { humanizeToolName, nestedStepsFromDetails, splitToolName } from '@cubeplex/core'
 import { Check, Loader2, Plug } from 'lucide-react'
 import { getToolIcon, getParamSummary } from '@/lib/toolIcons'
 import { useMcpToolRegistryStore, useToolDetailStore } from '@cubeplex/core'
@@ -61,26 +61,11 @@ interface ToolCallItemProps {
   onSandboxConfirm?: (decision: 'approve' | 'deny' | 'cancel') => Promise<void>
 }
 
-interface NestedStep {
-  kind: string
-  name: string
-  phase: string
-  step_id: string
-  summary: string
-}
-
 function nestedStepsOf(
   toolResult: { nestedSteps?: NestedStep[]; details?: unknown } | null | undefined,
 ): NestedStep[] {
   if (toolResult?.nestedSteps && toolResult.nestedSteps.length > 0) return toolResult.nestedSteps
-  const details = toolResult?.details
-  if (!details || typeof details !== 'object' || !('nested_steps' in details)) return []
-  const raw = (details as { nested_steps?: unknown }).nested_steps
-  if (!Array.isArray(raw)) return []
-  return raw.filter(
-    (step): step is NestedStep =>
-      Boolean(step) && typeof step === 'object' && typeof (step as NestedStep).name === 'string',
-  )
+  return nestedStepsFromDetails(toolResult?.details) ?? []
 }
 
 function formatDuration(ms: number): string {

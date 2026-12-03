@@ -213,9 +213,9 @@ async def test_artifact_switch_does_not_disable_the_sandbox_surface() -> None:
     config.set("codemode.enabled", True)
     try:
         # The artifact switch must not take the sandbox surface down. The
-        # handler may fail later (no credential vault here); that is not
+        # handler can fail later (no credential vault here); that is not
         # "bridge disabled", and the function must resolve.
-        with pytest.raises(Exception) as raised:
+        with pytest.raises(CallFailed, match="credential vault unavailable") as raised:
             await dispatch(
                 _sandbox_ctx(),
                 "llm.generate",
@@ -240,7 +240,7 @@ async def test_codemode_switch_disables_only_the_sandbox_surface() -> None:
     try:
         with pytest.raises(BridgeDisabled):
             await dispatch(_sandbox_ctx(), "chat", {"prompt": "hi"}, redis=_redis())
-        with pytest.raises(Exception) as raised:
+        with pytest.raises(CallFailed, match="credential vault unavailable") as raised:
             await dispatch(_ctx(), "chat", {"prompt": "hi"}, redis=_redis())
         assert not isinstance(raised.value, BridgeDisabled)
     finally:

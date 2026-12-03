@@ -1,4 +1,5 @@
 export * from './types'
+export { mergeNestedSteps, nestedStepsFromDetails } from './types'
 export * from './api'
 export * from './stores'
 export { bareToolName, humanizeToolName, splitToolName } from './lib/toolName'

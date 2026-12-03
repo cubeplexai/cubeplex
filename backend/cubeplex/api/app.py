@@ -243,18 +243,16 @@ async def lifespan(_app: FastAPI):  # type: ignore
 
         # Share the client with non-route code (parsers/dedup, filebox) via
         # the module-level accessor. Same client object, no second connection.
-        from cubeplex.cache import set_redis as _set_shared_redis
-
-        _set_shared_redis(redis_client)
-
         import os
 
+        from cubeplex.cache import set_redis as _set_shared_redis
         from cubeplex.config import config
         from cubeplex.streams.run_manager import RunManager
 
         base_prefix = config.get("redis.key_prefix", "cubeplex")
         env_name = os.getenv("ENV_FOR_DYNACONF", "development")
         _app.state.redis_key_prefix = f"{base_prefix}:{env_name}"
+        _set_shared_redis(redis_client, key_prefix=_app.state.redis_key_prefix)
         run_manager = RunManager(
             app=_app,
             redis=redis_client,

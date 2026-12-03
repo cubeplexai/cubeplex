@@ -21,7 +21,7 @@ from typing import Any
 from loguru import logger
 from pydantic import BaseModel, Field, field_validator
 
-from cubeplex.cache import get_redis
+from cubeplex.cache import get_redis, get_redis_key_prefix
 from cubeplex.config import config
 from cubeplex.db.engine import async_session_maker
 from cubeplex.llm.builder import build_chain_model
@@ -41,6 +41,10 @@ from cubeplex.services.call_bridge.types import (
 )
 from cubeplex.services.llm_oneshot import OneshotProviderError, OneshotUsage, run_oneshot_llm
 
+# Shared with the artifact bridge on purpose: one prompt budget for every
+# one-shot call the sandbox makes, whether the caller is an artifact or a
+# code-mode script. Changing artifact_bridge.max_prompt_chars or
+# artifact_bridge.max_output_tokens changes code mode too.
 MAX_PROMPT_CHARS = int(config.get("artifact_bridge.max_prompt_chars", 8000))
 MAX_OUTPUT_TOKENS = int(config.get("artifact_bridge.max_output_tokens", 1024))
 CLASSIFY_OUTPUT_TOKENS = min(
@@ -194,7 +198,14 @@ async def _concurrency_slot(ctx: CallContext) -> AsyncIterator[None]:
     if ctx.command_id is None:
         raise CallFailed("command context required")
     redis = get_redis()
-    key = f"codemode:concurrency:{ctx.command_id}"
+    # Same prefix nonce and step keys use, so two environments on one Redis
+    # do not share a command's slot counter.
+    prefix = get_redis_key_prefix() or ""
+    key = (
+        f"{prefix}:codemode:concurrency:{ctx.command_id}"
+        if prefix
+        else f"codemode:concurrency:{ctx.command_id}"
+    )
     try:
         held = int(await redis.incr(key))
         await redis.expire(key, _SLOT_TTL_SECONDS)

@@ -1146,30 +1146,33 @@ async def _with_nested_steps(details: dict[str, Any], command_id: str) -> dict[s
     return {**details, "nested_steps": steps}
 
 
+def _registered_redis_handle(client: Any | None = None) -> Any | None:
+    """Redis handle using the prefix app lifespan registered. None before that."""
+    from cubeplex.cache import RedisHandle, get_redis, get_redis_key_prefix
+
+    prefix = get_redis_key_prefix()
+    if not prefix:
+        return None
+    redis = client if client is not None else get_redis()
+    if redis is None:
+        return None
+    return RedisHandle(client=redis, key_prefix=prefix)
+
+
 async def _load_nested_steps(command_id: str) -> list[dict[str, Any]]:
     """Steps a sandbox script recorded against this command. Empty when none exist."""
     if not command_id:
         return []
     try:
-        import os
-
-        from cubeplex.cache import RedisHandle, get_redis
-        from cubeplex.config import config
         from cubeplex.services.context_bridge import load_nested_steps
 
-        redis = get_redis()
+        handle = _registered_redis_handle()
     except Exception:
         return []
-    if redis is None:
+    if handle is None:
         return []
     try:
-        # Same prefix the app stamps onto run keys: "{redis.key_prefix}:{env}".
-        base_prefix = str(config.get("redis.key_prefix", "cubeplex"))
-        env_name = os.getenv("ENV_FOR_DYNACONF", "development")
-        return await load_nested_steps(
-            RedisHandle(client=redis, key_prefix=f"{base_prefix}:{env_name}"),
-            command_id,
-        )
+        return await load_nested_steps(handle, command_id)
     except Exception:
         logger.warning("nested steps for {} were not attached", command_id)
         return []
@@ -3215,9 +3218,12 @@ class SandboxMiddleware(Middleware):
         self._command_nonces.pop(command_id, None)
         if self._redis is None:
             return
-        from cubeplex.services.context_bridge import delete_command_nonce
+        from cubeplex.services.context_bridge import delete_command_nonce, delete_nested_steps
 
         await delete_command_nonce(self._redis, command_id)
+        handle = _registered_redis_handle(self._redis)
+        if handle is not None:
+            await delete_nested_steps(handle, command_id)
 
     async def _renew_live_leases(self) -> None:
         if not self._live_commands or self._session_factory is None:

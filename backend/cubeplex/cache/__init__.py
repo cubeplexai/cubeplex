@@ -21,12 +21,20 @@ import redis.asyncio as redis_asyncio
 from fastapi import Request
 
 _client: redis_asyncio.Redis | None = None
+_key_prefix: str | None = None
 
 
-def set_redis(client: redis_asyncio.Redis) -> None:
-    """Register the shared async Redis client (called by app lifespan)."""
-    global _client
+def set_redis(client: redis_asyncio.Redis, *, key_prefix: str | None = None) -> None:
+    """Register the shared async Redis client (called by app lifespan).
+
+    ``key_prefix`` is the same value stamped onto ``app.state.redis_key_prefix``.
+    Callers outside a request (the sandbox command path, the code-mode slot
+    counter) read it back so they do not rebuild the prefix from config.
+    """
+    global _client, _key_prefix
     _client = client
+    if key_prefix is not None:
+        _key_prefix = key_prefix
 
 
 def get_redis() -> redis_asyncio.Redis:
@@ -42,10 +50,16 @@ def get_redis() -> redis_asyncio.Redis:
     return _client
 
 
+def get_redis_key_prefix() -> str | None:
+    """Prefix registered with the client, or None before lifespan sets it."""
+    return _key_prefix
+
+
 def reset_for_tests() -> None:
     """Tests call this between cases to clear the registered client."""
-    global _client
+    global _client, _key_prefix
     _client = None
+    _key_prefix = None
 
 
 @dataclass(slots=True)
@@ -67,6 +81,7 @@ def redis_dep(request: Request) -> RedisHandle:
 __all__ = [
     "RedisHandle",
     "get_redis",
+    "get_redis_key_prefix",
     "redis_dep",
     "reset_for_tests",
     "set_redis",
