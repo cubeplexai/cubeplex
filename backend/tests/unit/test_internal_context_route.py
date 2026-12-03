@@ -16,9 +16,11 @@ from pydantic import BaseModel
 from cubeplex.api.routes.internal_context import (
     ContextDispatchRequest,
     _command_sandbox,
+    _dispatch_tool,
     _llm,
     _mcp_tools,
     _native_tools,
+    _note_step,
     _tools,
     _tools_for_command,
     context_dispatch,
@@ -295,6 +297,83 @@ async def test_llm_records_start_and_end(monkeypatch) -> None:
     assert [note["phase"] for note in notes] == ["start", "end"]
     assert notes[0]["kind"] == "llm"
     assert notes[1]["summary"] == "hello"
+
+
+@pytest.mark.asyncio
+async def test_llm_classify_unwraps_the_label_and_a_denied_tool_is_noted(
+    monkeypatch,
+) -> None:
+    notes: list[dict[str, Any]] = []
+
+    async def note(_redis: Any, command: Any, **kwargs: Any) -> str:
+        del command
+        notes.append(kwargs)
+        return kwargs.get("step_id") or "llm-1"
+
+    async def fake_dispatch(*_args: Any, **_kwargs: Any) -> dict[str, str]:
+        return {"label": "urgent"}
+
+    monkeypatch.setattr("cubeplex.api.routes.internal_context._note_step", note)
+    monkeypatch.setattr("cubeplex.api.routes.internal_context.dispatch", fake_dispatch)
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()))
+    body = ContextDispatchRequest(
+        action="llm_classify", arguments={"text": "now", "labels": ["urgent"]}
+    )
+    response = await _llm(request, session=None, redis=object(), command=_command(), body=body)  # type: ignore[arg-type]
+    assert response.result == "urgent"
+    assert notes[-1]["summary"] == "urgent"
+
+    from fastapi import HTTPException
+
+    tool = SimpleNamespace(name="write", description="write", parameters={"type": "object"})
+
+    async def execute(**_arguments: object) -> str:
+        return "nope"
+
+    tool.execute = execute
+    denied = ContextDispatchRequest(action="tool_call", tool_name="write", arguments={})
+    with pytest.raises(HTTPException) as caught:
+        await _dispatch_tool([tool], denied, _command(), redis=object())  # type: ignore[arg-type]
+    assert caught.value.status_code == 403
+    assert notes[-1]["phase"] == "error"
+    assert notes[-1]["summary"] == "tool is not allowed"
+
+
+@pytest.mark.asyncio
+async def test_note_step_records_and_survives_a_recorder_failure(monkeypatch) -> None:
+    seen: dict[str, Any] = {}
+
+    async def fake_record(redis: Any, **kwargs: Any) -> None:
+        del redis
+        seen.update(kwargs)
+
+    monkeypatch.setattr("cubeplex.api.routes.internal_context.record_nested_step", fake_record)
+    command = _command()
+    chosen = await _note_step(
+        object(),  # type: ignore[arg-type]
+        command,
+        kind="tool",
+        name="read",
+        phase="end",
+        step_id="step-9",
+        summary=None,
+    )
+    assert chosen == "step-9"
+    assert seen["summary"] == ""
+    assert seen["parent_tool_call_id"] == command.tool_call_id
+
+    async def boom(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("redis down")
+
+    monkeypatch.setattr("cubeplex.api.routes.internal_context.record_nested_step", boom)
+    generated = await _note_step(
+        object(),  # type: ignore[arg-type]
+        command,
+        kind="llm",
+        name="llm.generate",
+        phase="start",
+    )
+    assert generated
 
 
 @pytest.mark.asyncio
