@@ -229,6 +229,32 @@ def test_message_end_with_none_usage_is_dropped() -> None:
 # tool call card instead of an artifact card during live runs.
 
 
+def test_nested_tool_call_projects_the_parent_step() -> None:
+    class _Nested:
+        type = "nested_tool_call"
+        data = {
+            "parent_tool_call_id": "tc-parent",
+            "kind": "tool",
+            "name": "read",
+            "phase": "end",
+            "step_id": "s1",
+            "summary": "notes.md",
+        }
+
+    out = convert_agent_event_to_sse(_Nested())  # type: ignore[arg-type]
+    assert out == [
+        {
+            "type": "nested_tool_call",
+            "parent_tool_call_id": "tc-parent",
+            "kind": "tool",
+            "name": "read",
+            "phase": "end",
+            "step_id": "s1",
+            "summary": "notes.md",
+        }
+    ]
+
+
 def test_tool_execution_update_projects_running_tool_result() -> None:
     payload = AgentToolResult(
         content=[TextContent(text="partial out")],

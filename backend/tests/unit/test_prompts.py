@@ -90,6 +90,7 @@ def test_sandbox_prompt_keeps_tool_names_out_of_the_codemode_section():
     assert "import tools, llm" not in first
     assert "llm.generate" not in first
     assert "llm.classify" not in first
+    assert "from cubeplex_context import classify, generate" in first
     assert "/workspace/.codemode/tools.pyi" in first
     assert "tools.<name>" in first
     assert "linear__" not in first

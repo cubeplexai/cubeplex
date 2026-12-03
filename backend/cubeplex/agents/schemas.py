@@ -91,6 +91,20 @@ class ToolResultEvent(AgentEvent):
     data: dict[str, Any] = Field(description="Event data with tool name and result content")
 
 
+class NestedToolCallEvent(AgentEvent):
+    """One step a sandbox script took inside a parent execute or monitor call.
+
+    The chat card joins these on ``parent_tool_call_id``. The same steps are
+    also stored on the command result, so a refresh still has them after the
+    run stream is gone.
+    """
+
+    type: Literal["nested_tool_call"] = "nested_tool_call"
+    data: dict[str, Any] = Field(
+        description="parent_tool_call_id, kind, name, phase, step_id, and a short summary"
+    )
+
+
 class ArtifactEvent(AgentEvent):
     """Artifact lifecycle event.
 

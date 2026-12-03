@@ -33,7 +33,7 @@ from cubeplex.services.call_bridge import (
     dispatch,
     sandbox_policy,
 )
-from cubeplex.services.context_bridge import load_command_nonce
+from cubeplex.services.context_bridge import load_command_nonce, record_nested_step
 
 router = APIRouter(prefix="/internal/context", tags=["internal-context"])
 
@@ -291,7 +291,7 @@ async def context_dispatch(
         raise HTTPException(status.HTTP_403_FORBIDDEN, "command is not live")
 
     if body.action in {"tool_list", "tool_describe", "tool_call"}:
-        return await _tools(request, command, body)
+        return await _tools(request, command, body, redis)
     return await _llm(request, session, redis, command, body)
 
 
@@ -299,6 +299,7 @@ async def _tools(
     request: Request,
     command: Any,
     body: ContextDispatchRequest,
+    redis: RedisHandle,
 ) -> ContextDispatchResponse:
     # Code mode runs as the caller, never above them. A membership lookup
     # failure must not widen the role, so an unknown member stays a member.
@@ -307,13 +308,19 @@ async def _tools(
     if sandbox_cm is None:
         if registry is None:
             registry = await _tools_for_command(request, command)
-        return await _dispatch_tool(registry, body)
+        return await _dispatch_tool(registry, body, command, redis)
     async with sandbox_cm() as sandbox:
         registry = await _tools_for_command(request, command, sandbox=sandbox)
-        return await _dispatch_tool(registry, body)
+        return await _dispatch_tool(registry, body, command, redis)
 
 
-async def _dispatch_tool(registry: Any, body: ContextDispatchRequest) -> ContextDispatchResponse:
+async def _dispatch_tool(
+    registry: Any,
+    body: ContextDispatchRequest,
+    command: Any,
+    redis: RedisHandle,
+) -> ContextDispatchResponse:
+    step_id = ""
     try:
         if body.action == "tool_list":
             result: Any = tool_list(registry)
@@ -324,8 +331,30 @@ async def _dispatch_tool(registry: Any, body: ContextDispatchRequest) -> Context
         else:
             if not body.tool_name:
                 raise HTTPException(status.HTTP_400_BAD_REQUEST, "tool_name required")
+            step_id = await _note_step(
+                redis, command, kind="tool", name=body.tool_name, phase="start"
+            )
             result = await tool_call(registry, body.tool_name, body.arguments)
+            await _note_step(
+                redis,
+                command,
+                kind="tool",
+                name=body.tool_name,
+                phase="end",
+                step_id=step_id,
+                summary=result,
+            )
     except ToolNotAllowed:
+        if step_id and body.tool_name:
+            await _note_step(
+                redis,
+                command,
+                kind="tool",
+                name=body.tool_name,
+                phase="error",
+                step_id=step_id,
+                summary="tool is not allowed",
+            )
         raise HTTPException(status.HTTP_403_FORBIDDEN, "tool is not allowed") from None
     return ContextDispatchResponse(success=True, result=result)
 
@@ -351,29 +380,113 @@ async def _llm(
         command_id=command.command_id,
     )
     try:
+        name = _LLM_ACTIONS[body.action]
+        step_id = await _note_step(redis, command, kind="llm", name=name, phase="start")
         result = await dispatch(
             context,
-            _LLM_ACTIONS[body.action],
+            name,
             body.arguments,
             redis=redis,
             policy=sandbox_policy(context, timeout_seconds=30),
         )
+        # The SDK returns the payload directly. Unwrap only these two.
+        payload: Any = result
+        if name == "llm.generate" and isinstance(result, dict):
+            payload = result.get("text")
+        elif name == "llm.classify" and isinstance(result, dict):
+            payload = result.get("label")
+        result = payload
+        await _note_step(
+            redis, command, kind="llm", name=name, phase="end", step_id=step_id, summary=payload
+        )
     except FunctionNotFound:
+        await _note_step(
+            redis,
+            command,
+            kind="llm",
+            name=_LLM_ACTIONS.get(body.action, body.action),
+            phase="error",
+            summary="context function is not available",
+        )
         raise HTTPException(
             status.HTTP_404_NOT_FOUND, "context function is not available"
         ) from None
     except CallInvalidInput as exc:
+        await _note_step(
+            redis,
+            command,
+            kind="llm",
+            name=_LLM_ACTIONS.get(body.action, body.action),
+            phase="error",
+            summary=str(exc),
+        )
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from None
     except CallRateLimited:
+        await _note_step(
+            redis,
+            command,
+            kind="llm",
+            name=_LLM_ACTIONS.get(body.action, body.action),
+            phase="error",
+            summary="rate limited",
+        )
         raise HTTPException(
             status.HTTP_429_TOO_MANY_REQUESTS,
             "Too many context calls; try again in a minute",
             headers={"Retry-After": "60"},
         ) from None
     except BridgeDisabled:
+        await _note_step(
+            redis,
+            command,
+            kind="llm",
+            name=_LLM_ACTIONS.get(body.action, body.action),
+            phase="error",
+            summary="context bridge is disabled",
+        )
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE, "Context bridge is disabled"
         ) from None
     except CallFailed as exc:
+        await _note_step(
+            redis,
+            command,
+            kind="llm",
+            name=_LLM_ACTIONS.get(body.action, body.action),
+            phase="error",
+            summary=str(exc),
+        )
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from None
     return ContextDispatchResponse(success=True, result=result)
+
+
+async def _note_step(
+    redis: RedisHandle,
+    command: Any,
+    *,
+    kind: str,
+    name: str,
+    phase: str,
+    step_id: str = "",
+    summary: Any = "",
+) -> str:
+    """Record one nested step. A recording failure must not fail the call."""
+    from uuid import uuid4
+
+    chosen = step_id or uuid4().hex
+    try:
+        await record_nested_step(
+            redis,
+            command_id=command.command_id,
+            run_id=command.run_id,
+            conversation_id=command.conversation_id,
+            parent_tool_call_id=command.tool_call_id,
+            kind=kind,
+            name=name,
+            phase=phase,
+            step_id=chosen,
+            summary="" if summary is None else summary,
+        )
+    except Exception:
+        logger.warning("nested step was not recorded", exc_info=True)
+    return chosen

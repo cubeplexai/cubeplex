@@ -55,6 +55,7 @@ export type AgentEventType =
   | 'tool_call'
   | 'tool_call_delta'
   | 'tool_result'
+  | 'nested_tool_call'
   | 'artifact'
   | 'presented_file'
   | 'error'
@@ -165,6 +166,18 @@ export interface ToolCallDeltaEvent extends AgentEvent {
     name: string | null
     args_delta: string
     index: number | null
+  }
+}
+
+export interface NestedToolCallEvent extends AgentEvent {
+  type: 'nested_tool_call'
+  data: {
+    parent_tool_call_id: string
+    kind: string
+    name: string
+    phase: string
+    step_id: string
+    summary: string
   }
 }
 
