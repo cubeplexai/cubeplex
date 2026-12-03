@@ -834,16 +834,15 @@ async def test_finished_command_attaches_recorded_nested_steps(
     from cubeplex.middleware import sandbox as sandbox_module
 
     steps = [{"kind": "llm", "name": "llm.generate", "phase": "end", "step_id": "s1"}]
+    handle = RedisHandle(client=object(), key_prefix="unit:test")
 
     async def fake_load(redis: RedisHandle, command_id: str) -> list[dict[str, Any]]:
-        assert redis.key_prefix.endswith(":test")
+        assert redis is handle
         assert command_id == "cmd-nested"
         return steps
 
-    monkeypatch.setattr(sandbox_module, "get_redis", lambda: object(), raising=False)
-    monkeypatch.setattr("cubeplex.cache.get_redis", lambda: object())
+    monkeypatch.setattr(sandbox_module, "_registered_redis_handle", lambda: handle)
     monkeypatch.setattr("cubeplex.services.context_bridge.load_nested_steps", fake_load)
-    monkeypatch.setenv("ENV_FOR_DYNACONF", "test")
 
     attached = await sandbox_module._with_nested_steps({"status": "exited"}, "cmd-nested")
     assert attached == {"status": "exited", "nested_steps": steps}
@@ -857,7 +856,7 @@ async def test_finished_command_attaches_recorded_nested_steps(
     failed = await sandbox_module._with_nested_steps({"status": "killed"}, "cmd-nested")
     assert failed == {"status": "killed"}
 
-    monkeypatch.setattr("cubeplex.cache.get_redis", MagicMock(side_effect=RuntimeError("no redis")))
+    monkeypatch.setattr(sandbox_module, "_registered_redis_handle", lambda: None)
     missing = await sandbox_module._load_nested_steps("cmd-nested")
     assert missing == []
 

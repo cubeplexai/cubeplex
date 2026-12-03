@@ -29,32 +29,17 @@ import type {
   ToolCallEvent,
   ToolCallRef,
   ToolResultEvent,
+  NestedStep,
   ToolResultMessage as ToolResultMessageType,
   UserMessage as UserMessageType,
 } from '../types'
-import { getTextContent, toolTimingFromDetails } from '../types'
+import {
+  getTextContent,
+  mergeNestedSteps,
+  nestedStepsFromDetails,
+  toolTimingFromDetails,
+} from '../types'
 
-interface NestedStep {
-  kind: string
-  name: string
-  phase: string
-  step_id: string
-  summary: string
-}
-
-function nestedStepsFromDetails(details: unknown): NestedStep[] | undefined {
-  if (!details || typeof details !== 'object' || !('nested_steps' in details)) return undefined
-  const raw = (details as { nested_steps?: unknown }).nested_steps
-  if (!Array.isArray(raw)) return undefined
-  const steps = raw.filter(
-    (step): step is NestedStep =>
-      Boolean(step) &&
-      typeof step === 'object' &&
-      typeof (step as NestedStep).name === 'string' &&
-      typeof (step as NestedStep).phase === 'string',
-  )
-  return steps.length > 0 ? steps : undefined
-}
 import type { ApiClient } from '../api'
 import {
   ApiError,
@@ -1334,7 +1319,7 @@ function applyStreamEvent(state: MessageStore, event: AgentEvent): Partial<Messa
           startedAt: current?.startedAt,
           contentType: current?.contentType,
           details: current?.details,
-          nestedSteps: [...previous, step],
+          nestedSteps: mergeNestedSteps([...previous, step]),
         },
       },
     }

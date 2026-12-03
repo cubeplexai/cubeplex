@@ -1,4 +1,4 @@
-"""Nested command steps: remembered in Redis, published on the run stream."""
+"""Nested command steps: one row per step, published on the run stream."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ from cubeplex.services.context_bridge.nested_progress import (
     _MAX_TEXT,
     delete_nested_steps,
     load_nested_steps,
-    publish_nested_step,
     record_nested_step,
     steps_key,
 )
@@ -62,6 +61,41 @@ class _Redis:
             raise RuntimeError("redis down")
         self.deleted.append(key)
         return 1 if self.lists.pop(key, None) is not None else 0
+
+    def pipeline(self, transaction: bool = True) -> _Pipeline:
+        del transaction
+        if "pipeline" in self.fail:
+            raise RuntimeError("redis down")
+        return _Pipeline(self)
+
+
+class _Pipeline:
+    def __init__(self, redis: _Redis) -> None:
+        self._redis = redis
+        self._ops: list[tuple[str, tuple[Any, ...]]] = []
+
+    def delete(self, key: str) -> None:
+        self._ops.append(("delete", (key,)))
+
+    def rpush(self, key: str, *values: str) -> None:
+        self._ops.append(("rpush", (key, *values)))
+
+    def expire(self, key: str, ttl: int) -> None:
+        self._ops.append(("expire", (key, ttl)))
+
+    async def execute(self) -> list[Any]:
+        if "execute" in self._redis.fail:
+            raise RuntimeError("redis down")
+        results: list[Any] = []
+        for name, args in self._ops:
+            if name == "delete":
+                results.append(await self._redis.delete(args[0]))
+            elif name == "rpush":
+                for value in args[1:]:
+                    results.append(await self._redis.rpush(args[0], value))
+            else:
+                results.append(await self._redis.expire(args[0], args[1]))
+        return results
 
 
 def _handle(redis: _Redis | None = None) -> RedisHandle:
@@ -130,25 +164,30 @@ async def test_record_is_a_noop_without_a_parent_or_a_run() -> None:
     assert redis.lists[steps_key("unit", "cmd-1")]
 
 
-async def test_publish_wrapper_records_the_same_step(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_a_later_phase_replaces_the_same_step(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "cubeplex.services.context_bridge.nested_progress.append_run_event",
         _append_ok,
     )
     redis = _Redis()
-    await publish_nested_step(
-        _handle(redis),
-        run_id="run-1",
-        conversation_id="conv-1",
-        parent_tool_call_id="tool-1",
-        kind="tool",
-        name="read",
-        phase="start",
-        step_id="step-1",
-        command_id="cmd-1",
-        summary="opened",
-    )
-    assert json.loads(redis.lists[steps_key("unit", "cmd-1")][0])["summary"] == "opened"
+    handle = _handle(redis)
+    for phase, summary in (("start", "opened"), ("end", "closed")):
+        await record_nested_step(
+            handle,
+            command_id="cmd-1",
+            run_id="run-1",
+            conversation_id="conv-1",
+            parent_tool_call_id="tool-1",
+            kind="tool",
+            name="read",
+            phase=phase,
+            step_id="step-1",
+            summary=summary,
+        )
+    stored = [json.loads(raw) for raw in redis.lists[steps_key("unit", "cmd-1")]]
+    assert [(step["step_id"], step["phase"], step["summary"]) for step in stored] == [
+        ("step-1", "end", "closed")
+    ]
 
 
 async def _append_ok(*_args: Any, **_kwargs: Any) -> str:

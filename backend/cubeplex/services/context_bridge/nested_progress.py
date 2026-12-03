@@ -6,9 +6,11 @@ tool call, so each step is recorded against that command and published on its
 run stream. The card joins on ``tool_call_id``.
 
 The run stream is the live view. It disappears when the run ends, so the same
-steps are also kept in Redis until the command finishes. The caller that builds
-the terminal tool result reads them back into ``details.nested_steps``. That is
-what a refresh renders.
+steps are also kept in Redis until the command finishes. One ``step_id`` is one
+row: a later phase replaces the earlier one instead of leaving a stuck
+"running" line next to the finished line. The caller that builds the terminal
+tool result reads them back into ``details.nested_steps``. That is what a
+refresh renders. The command then deletes the list.
 
 Recording is best-effort. A lost run claim or a Redis failure must not fail the
 tool or model call the script is waiting on. Summaries are short: this is a
@@ -115,42 +117,37 @@ async def record_nested_step(
         logger.warning("nested step for run {} was not published", run_id, exc_info=True)
 
 
-async def publish_nested_step(
-    redis: RedisHandle,
-    *,
-    run_id: str,
-    conversation_id: str,
-    parent_tool_call_id: str,
-    kind: str,
-    name: str,
-    phase: str,
-    step_id: str,
-    summary: str = "",
-    command_id: str = "",
-) -> None:
-    """Compatibility wrapper. New callers use :func:`record_nested_step`."""
-    await record_nested_step(
-        redis,
-        command_id=command_id,
-        run_id=run_id,
-        conversation_id=conversation_id,
-        parent_tool_call_id=parent_tool_call_id,
-        kind=kind,
-        name=name,
-        phase=phase,
-        step_id=step_id,
-        summary=summary,
-    )
-
-
 async def _remember(redis: RedisHandle, command_id: str, step: dict[str, Any]) -> None:
+    """Store ``step``, replacing any earlier row with the same ``step_id``."""
     key = steps_key(redis.key_prefix, command_id)
     try:
-        await redis.client.rpush(key, json.dumps(step, separators=(",", ":")))  # type: ignore[misc]
-        await redis.client.ltrim(key, -_MAX_STEPS, -1)  # type: ignore[misc]
-        await redis.client.expire(key, _STEPS_TTL_SECONDS)
+        current = await redis.client.lrange(key, 0, -1)  # type: ignore[misc]
+        kept = [raw for raw in current or [] if _step_id_of(raw) != step["step_id"]]
+        kept.append(json.dumps(step, separators=(",", ":")))
+        if len(kept) > _MAX_STEPS:
+            kept = kept[-_MAX_STEPS:]
+        pipe = redis.client.pipeline(transaction=True)
+        pipe.delete(key)
+        pipe.rpush(key, *kept)
+        pipe.expire(key, _STEPS_TTL_SECONDS)
+        await pipe.execute()
     except Exception:
         logger.warning("nested step for command {} was not stored", command_id, exc_info=True)
+
+
+def _step_id_of(raw: Any) -> str:
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8")
+    if not isinstance(raw, str):
+        return ""
+    try:
+        step = json.loads(raw)
+    except ValueError:
+        return ""
+    if not isinstance(step, dict):
+        return ""
+    step_id = step.get("step_id")
+    return step_id if isinstance(step_id, str) else ""
 
 
 async def load_nested_steps(redis: RedisHandle, command_id: str) -> list[dict[str, Any]]:

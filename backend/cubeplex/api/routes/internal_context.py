@@ -345,17 +345,30 @@ async def _dispatch_tool(
                 summary=result,
             )
     except ToolNotAllowed:
-        if step_id and body.tool_name:
+        await _note_step(
+            redis,
+            command,
+            kind="tool",
+            name=body.tool_name or "tool",
+            phase="error",
+            step_id=step_id,
+            summary="tool is not allowed",
+        )
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "tool is not allowed") from None
+    except HTTPException:
+        raise
+    except Exception as exc:
+        if step_id:
             await _note_step(
                 redis,
                 command,
                 kind="tool",
-                name=body.tool_name,
+                name=body.tool_name or "tool",
                 phase="error",
                 step_id=step_id,
-                summary="tool is not allowed",
+                summary=str(exc) or "tool call failed",
             )
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "tool is not allowed") from None
+        raise
     return ContextDispatchResponse(success=True, result=result)
 
 
@@ -379,6 +392,8 @@ async def _llm(
         run_id=command.run_id,
         command_id=command.command_id,
     )
+    name = _LLM_ACTIONS.get(body.action, body.action)
+    step_id = ""
     try:
         name = _LLM_ACTIONS[body.action]
         step_id = await _note_step(redis, command, kind="llm", name=name, phase="start")
@@ -389,75 +404,65 @@ async def _llm(
             redis=redis,
             policy=sandbox_policy(context, timeout_seconds=30),
         )
+    except KeyError:
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND, "context function is not available"
+        ) from None
+    except Exception as exc:
+        await _close_llm_step(redis, command, name=name, step_id=step_id, exc=exc)
+        raise
+    else:
         # The SDK returns the payload directly. Unwrap only these two.
         payload: Any = result
         if name == "llm.generate" and isinstance(result, dict):
             payload = result.get("text")
         elif name == "llm.classify" and isinstance(result, dict):
             payload = result.get("label")
-        result = payload
         await _note_step(
             redis, command, kind="llm", name=name, phase="end", step_id=step_id, summary=payload
         )
-    except FunctionNotFound:
-        await _note_step(
-            redis,
-            command,
-            kind="llm",
-            name=_LLM_ACTIONS.get(body.action, body.action),
-            phase="error",
-            summary="context function is not available",
-        )
-        raise HTTPException(
-            status.HTTP_404_NOT_FOUND, "context function is not available"
-        ) from None
-    except CallInvalidInput as exc:
-        await _note_step(
-            redis,
-            command,
-            kind="llm",
-            name=_LLM_ACTIONS.get(body.action, body.action),
-            phase="error",
-            summary=str(exc),
-        )
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from None
-    except CallRateLimited:
-        await _note_step(
-            redis,
-            command,
-            kind="llm",
-            name=_LLM_ACTIONS.get(body.action, body.action),
-            phase="error",
-            summary="rate limited",
-        )
-        raise HTTPException(
+        return ContextDispatchResponse(success=True, result=payload)
+
+
+def _llm_failure(exc: Exception) -> tuple[int, str, dict[str, str] | None]:
+    if isinstance(exc, FunctionNotFound):
+        return status.HTTP_404_NOT_FOUND, "context function is not available", None
+    if isinstance(exc, CallInvalidInput):
+        return status.HTTP_400_BAD_REQUEST, str(exc), None
+    if isinstance(exc, CallRateLimited):
+        return (
             status.HTTP_429_TOO_MANY_REQUESTS,
             "Too many context calls; try again in a minute",
-            headers={"Retry-After": "60"},
-        ) from None
-    except BridgeDisabled:
+            {"Retry-After": "60"},
+        )
+    if isinstance(exc, BridgeDisabled):
+        return status.HTTP_503_SERVICE_UNAVAILABLE, "Context bridge is disabled", None
+    if isinstance(exc, CallFailed):
+        return status.HTTP_502_BAD_GATEWAY, str(exc), None
+    return status.HTTP_502_BAD_GATEWAY, str(exc) or "context call failed", None
+
+
+async def _close_llm_step(
+    redis: RedisHandle,
+    command: Any,
+    *,
+    name: str,
+    step_id: str,
+    exc: Exception,
+) -> None:
+    """Finish the start row with the same id, then re-raise as HTTP."""
+    code, detail, headers = _llm_failure(exc)
+    if step_id:
         await _note_step(
             redis,
             command,
             kind="llm",
-            name=_LLM_ACTIONS.get(body.action, body.action),
+            name=name,
             phase="error",
-            summary="context bridge is disabled",
+            step_id=step_id,
+            summary=detail,
         )
-        raise HTTPException(
-            status.HTTP_503_SERVICE_UNAVAILABLE, "Context bridge is disabled"
-        ) from None
-    except CallFailed as exc:
-        await _note_step(
-            redis,
-            command,
-            kind="llm",
-            name=_LLM_ACTIONS.get(body.action, body.action),
-            phase="error",
-            summary=str(exc),
-        )
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from None
-    return ContextDispatchResponse(success=True, result=result)
+    raise HTTPException(code, detail, headers=headers) from None
 
 
 async def _note_step(
