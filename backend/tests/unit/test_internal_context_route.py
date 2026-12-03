@@ -104,7 +104,7 @@ async def test_pinned_registry_skips_the_sandbox_reconnect() -> None:
 
     tool.execute = execute
     body = ContextDispatchRequest(action="tool_list")
-    response = await _tools(_request([tool]), _command(), body)
+    response = await _tools(_request([tool]), _command(), body, redis=None)  # type: ignore[arg-type]
     assert response.result == [{"name": "calculator", "description": "calc"}]
 
 
@@ -134,7 +134,7 @@ async def test_read_runs_while_the_reconnected_sandbox_is_open(monkeypatch) -> N
     )
     monkeypatch.setattr("cubeplex.api.routes.internal_context._tools_for_command", fake_tools)
     body = ContextDispatchRequest(action="tool_call", tool_name="read", arguments={"path": "a.md"})
-    response = await _tools(_request(), _command(), body)
+    response = await _tools(_request(), _command(), body, redis=None)  # type: ignore[arg-type]
 
     assert response.result == "a.md"
     assert built[0].saw_open is True
@@ -246,6 +246,55 @@ async def test_llm_dispatch_uses_the_sandbox_surface(monkeypatch) -> None:
     response = await _llm(request, session=None, redis=None, command=_command(), body=body)  # type: ignore[arg-type]
     assert response.result == "classified"
     assert seen == {"surface": "sandbox", "name": "llm.classify", "quota_key": "sandbox"}
+
+
+@pytest.mark.asyncio
+async def test_tool_call_records_start_and_end(monkeypatch) -> None:
+    notes: list[dict[str, Any]] = []
+
+    async def note(_redis: Any, command: Any, **kwargs: Any) -> str:
+        notes.append({"command_id": command.command_id, **kwargs})
+        return kwargs.get("step_id") or "step-1"
+
+    async def execute(**_arguments: object) -> str:
+        return "done"
+
+    tool = SimpleNamespace(name="calculator", description="calc", parameters={"type": "object"})
+    tool.execute = execute
+    monkeypatch.setattr("cubeplex.api.routes.internal_context._note_step", note)
+    body = ContextDispatchRequest(action="tool_call", tool_name="calculator", arguments={"a": 1})
+    response = await _tools(_request([tool]), _command(), body, redis=object())  # type: ignore[arg-type]
+
+    assert response.result == "done"
+    assert [note["phase"] for note in notes] == ["start", "end"]
+    assert notes[0]["kind"] == "tool"
+    assert notes[0]["name"] == "calculator"
+    assert notes[1]["step_id"] == "step-1"
+    assert notes[1]["summary"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_llm_records_start_and_end(monkeypatch) -> None:
+    notes: list[dict[str, Any]] = []
+
+    async def note(_redis: Any, command: Any, **kwargs: Any) -> str:
+        del command
+        notes.append(kwargs)
+        return kwargs.get("step_id") or "llm-1"
+
+    async def fake_dispatch(*_args: Any, **_kwargs: Any) -> dict[str, str]:
+        return {"text": "hello"}
+
+    monkeypatch.setattr("cubeplex.api.routes.internal_context._note_step", note)
+    monkeypatch.setattr("cubeplex.api.routes.internal_context.dispatch", fake_dispatch)
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()))
+    body = ContextDispatchRequest(action="llm_generate", arguments={"prompt": "hi"})
+    response = await _llm(request, session=None, redis=object(), command=_command(), body=body)  # type: ignore[arg-type]
+
+    assert response.result == "hello"
+    assert [note["phase"] for note in notes] == ["start", "end"]
+    assert notes[0]["kind"] == "llm"
+    assert notes[1]["summary"] == "hello"
 
 
 @pytest.mark.asyncio

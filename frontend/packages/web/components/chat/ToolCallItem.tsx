@@ -49,6 +49,7 @@ interface ToolCallItemProps {
     startedAt?: number
     contentType?: string
     details?: unknown
+    nestedSteps?: NestedStep[]
   } | null
   timestamp?: string
   /** True while this tool is still executing */
@@ -58,6 +59,28 @@ interface ToolCallItemProps {
   showDivider?: boolean
   pendingConfirm?: PendingConfirm | null
   onSandboxConfirm?: (decision: 'approve' | 'deny' | 'cancel') => Promise<void>
+}
+
+interface NestedStep {
+  kind: string
+  name: string
+  phase: string
+  step_id: string
+  summary: string
+}
+
+function nestedStepsOf(
+  toolResult: { nestedSteps?: NestedStep[]; details?: unknown } | null | undefined,
+): NestedStep[] {
+  if (toolResult?.nestedSteps && toolResult.nestedSteps.length > 0) return toolResult.nestedSteps
+  const details = toolResult?.details
+  if (!details || typeof details !== 'object' || !('nested_steps' in details)) return []
+  const raw = (details as { nested_steps?: unknown }).nested_steps
+  if (!Array.isArray(raw)) return []
+  return raw.filter(
+    (step): step is NestedStep =>
+      Boolean(step) && typeof step === 'object' && typeof (step as NestedStep).name === 'string',
+  )
 }
 
 function formatDuration(ms: number): string {
@@ -123,6 +146,7 @@ export const ToolCallItem = memo(function ToolCallItem({
   const visibleMcpIconSrc = mcpIconSrc && !mcpIconFailed ? mcpIconSrc : null
   const hasMcpLogo = visibleMcpIconSrc !== null
   const canOpen = Boolean(toolResult) || allowOpenWhenPending
+  const nestedSteps = nestedStepsOf(toolResult)
   const labelTooltip = mcpEntry
     ? `${mcpEntry.server_name} · ${mcpEntry.bare_name}`
     : serverName
@@ -201,6 +225,27 @@ export const ToolCallItem = memo(function ToolCallItem({
           ) : null}
         </span>
       </button>
+      {nestedSteps.length > 0 && (
+        <div className="mb-1 ml-7 flex flex-col gap-px border-l border-border/70 pl-2">
+          {nestedSteps.map((step, index) => (
+            <div
+              key={`${step.step_id || step.name}-${step.phase}-${index}`}
+              className="flex min-w-0 items-baseline gap-1.5 text-[11px] leading-5 text-muted-foreground"
+            >
+              <span className="shrink-0 text-[10px] uppercase tracking-[0.06em] opacity-60">
+                {step.kind === 'llm' ? 'llm' : 'tool'}
+              </span>
+              <span className="truncate font-medium text-foreground/80">{step.name}</span>
+              <span className="shrink-0 opacity-60">
+                {step.phase === 'error' ? 'failed' : step.phase === 'start' ? 'running' : 'done'}
+              </span>
+              {step.summary && step.phase !== 'start' && (
+                <span className="min-w-0 truncate opacity-70">{step.summary}</span>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
       {pendingConfirm && onSandboxConfirm && (
         <div className="mt-1">
           <SandboxConfirmCard

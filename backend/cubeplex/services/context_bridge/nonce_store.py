@@ -26,6 +26,10 @@ class CommandNonce:
     run_id: str
     status: str
     provider_ref: str | None = None
+    # The execute/monitor tool call this command belongs to. Nested progress
+    # events join the chat card on this id. Empty on nonces written before
+    # the field existed; those commands simply publish no nested steps.
+    tool_call_id: str = ""
 
 
 def nonce_key(prefix: str, command_id: str) -> str:
@@ -44,6 +48,7 @@ def _payload(command: CommandNonce) -> dict[str, Any]:
         "run_id": command.run_id,
         "status": command.status,
         "provider_ref": command.provider_ref,
+        "tool_call_id": command.tool_call_id,
     }
 
 
@@ -78,6 +83,9 @@ def _parse(raw: str) -> CommandNonce | None:
         run_id=values[7],
         status=values[8],
         provider_ref=provider_ref if isinstance(provider_ref, str) and provider_ref else None,
+        tool_call_id=payload.get("tool_call_id")
+        if isinstance(payload.get("tool_call_id"), str)
+        else "",
     )
 
 
@@ -132,6 +140,7 @@ async def mark_command_nonce_running(
         run_id=command.run_id,
         status="running",
         provider_ref=provider_ref,
+        tool_call_id=command.tool_call_id,
     )
     await redis.client.set(
         key,

@@ -14,12 +14,29 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any
 
 from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from cubeplex.credentials.encryption import EncryptionBackend
+
+
+class OneshotProviderError(RuntimeError):
+    """The provider answered with an error instead of text.
+
+    Carries the response so a caller can tell a rate limit from a timeout
+    without parsing the message. The message itself stays the provider's.
+    """
+
+    def __init__(self, message: str, *, response: Any) -> None:
+        super().__init__(message)
+        self.response = response
+
+    @property
+    def status_code(self) -> int | None:
+        value = getattr(self.response, "status_code", None)
+        return value if isinstance(value, int) else None
 
 
 @dataclass(frozen=True)
@@ -31,6 +48,9 @@ class OneshotUsage:
     input_tokens: int | None
     output_tokens: int | None
     metadata: Mapping[str, str]
+    provider_id: str = ""
+    cache_read_tokens: int | None = None
+    cache_write_tokens: int | None = None
 
 
 def output_limit(bound: Any, ceiling: int) -> int:
@@ -46,24 +66,38 @@ def response_text(response: Any) -> str:
     return "".join(block.text for block in response.content if isinstance(block, TextContent))
 
 
-def _model_id(bound: Any, response: Any) -> str:
+def _model_identity(bound: Any, response: Any) -> tuple[str, str]:
+    """Provider slug and bare model id of the leg that actually answered.
+
+    A fallback chain's ``spec`` is the primary leg, which is the wrong model
+    once a later leg answered. The response carries the leg that ran.
+    """
     spec = getattr(bound, "spec", None)
-    model_id = getattr(spec, "id", None) or getattr(response, "model", None)
-    return str(model_id or "")
+    provider = str(
+        getattr(response, "provider_id", None) or getattr(spec, "provider_id", None) or ""
+    )
+    model_id = str(getattr(response, "model_id", None) or getattr(spec, "id", None) or "")
+    return provider, model_id
+
+
+def _token(usage: Any, name: str) -> int | None:
+    value = getattr(usage, name, None) if usage is not None else None
+    return int(value) if isinstance(value, int) else None
 
 
 def _usage_from(
-    response: Any, *, operation: str, model_id: str, metadata: Mapping[str, str]
+    response: Any, *, operation: str, provider_id: str, model_id: str, metadata: Mapping[str, str]
 ) -> OneshotUsage:
     usage = getattr(response, "usage", None)
-    input_tokens = getattr(usage, "input_tokens", None) if usage is not None else None
-    output_tokens = getattr(usage, "output_tokens", None) if usage is not None else None
     return OneshotUsage(
         operation=operation,
         model_id=model_id,
-        input_tokens=int(input_tokens) if isinstance(input_tokens, int) else None,
-        output_tokens=int(output_tokens) if isinstance(output_tokens, int) else None,
+        input_tokens=_token(usage, "input_tokens"),
+        output_tokens=_token(usage, "output_tokens"),
         metadata=metadata,
+        provider_id=provider_id,
+        cache_read_tokens=_token(usage, "cache_read_tokens"),
+        cache_write_tokens=_token(usage, "cache_write_tokens"),
     )
 
 
@@ -118,11 +152,11 @@ async def run_oneshot_llm(
     metadata = dict(trace_metadata or {})
     messages = [UserMessage(content=[TextContent(text=user_prompt)])]
 
-    # Title generation passes reasoning_off. cubeloop's traced generate() builds
-    # its own StreamOptions and cannot turn reasoning off, so that caller stays
-    # on the direct path. Tracing still wraps the call: the session is what
-    # records the span, and the model call is the same one either way.
-    if tracer is not None and reasoning_off:
+    # The trace session stays open so the call is recorded, but the completion
+    # itself goes direct. cubeloop's traced generate() turns a provider error
+    # into RuntimeError and drops the response, which would hide a 429. The
+    # direct path also honours reasoning_off, which that traced generate() cannot.
+    if tracer is not None:
         async with tracer.oneshot(
             model=bound,
             operation=operation,
@@ -136,38 +170,8 @@ async def run_oneshot_llm(
                 operation=operation,
                 metadata=metadata,
                 on_usage=on_usage,
-                reasoning_off=True,
+                reasoning_off=reasoning_off,
             )
-
-    if tracer is not None:
-        async with tracer.oneshot(
-            model=bound,
-            operation=operation,
-            metadata=metadata or None,
-        ) as trace_session:
-            text = cast(
-                str,
-                await trace_session.generate(
-                    system=system_prompt,
-                    messages=messages,
-                    max_output_tokens=limit,
-                ),
-            )
-            # generate() returns text only. cubeloop stashes the provider
-            # response on the run when the text is non-empty; that message is
-            # what carries usage for billing.
-            response = _oneshot_response(trace_session)
-            if response is not None:
-                await _emit_usage(
-                    on_usage,
-                    _usage_from(
-                        response,
-                        operation=operation,
-                        model_id=_model_id(bound, response),
-                        metadata=metadata,
-                    ),
-                )
-            return text
 
     return await _generate_direct(
         bound,
@@ -179,15 +183,6 @@ async def run_oneshot_llm(
         on_usage=on_usage,
         reasoning_off=reasoning_off,
     )
-
-
-def _oneshot_response(trace_session: Any) -> Any:
-    """The assistant message cubeloop stashed, or None if the trace hid it."""
-    run = getattr(trace_session, "_run", None)
-    output = getattr(run, "output_messages", None)
-    if not output:
-        return None
-    return output[-1]
 
 
 async def _generate_direct(
@@ -221,16 +216,21 @@ async def _generate_direct(
         raise
     if response.error_message is not None:
         logger.warning(
-            "oneshot provider error: operation={} error={}", operation, response.error_message
+            "oneshot provider error: operation={} status={} error={}",
+            operation,
+            getattr(response, "status_code", None),
+            response.error_message,
         )
-        raise RuntimeError(response.error_message)
+        raise OneshotProviderError(response.error_message, response=response)
 
+    provider_id, model_id = _model_identity(bound, response)
     await _emit_usage(
         on_usage,
         _usage_from(
             response,
             operation=operation,
-            model_id=_model_id(bound, response),
+            provider_id=provider_id,
+            model_id=model_id,
             metadata=metadata,
         ),
     )

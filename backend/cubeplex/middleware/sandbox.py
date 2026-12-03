@@ -960,7 +960,9 @@ def _make_execute_tool(
                                 suffix = "\n[killed by user]" if output else "[killed by user]"
                                 return AgentToolResult(
                                     content=[TextContent(text=output + suffix)],
-                                    details={"status": "killed"},
+                                    details=await _with_nested_steps(
+                                        {"status": "killed"}, command_id
+                                    ),
                                     is_error=True,
                                 )
                             if snap.exit_code is not None and snap.exit_code != 0:
@@ -978,7 +980,7 @@ def _make_execute_tool(
                                     _record_executed(workspace_id, conversation_id, args.command)
                             return AgentToolResult(
                                 content=[TextContent(text=output)],
-                                details={"status": "exited"},
+                                details=await _with_nested_steps({"status": "exited"}, command_id),
                             )
                         now = time.monotonic()
                         if kill_at is not None and now >= kill_at:
@@ -1136,6 +1138,40 @@ def _make_execute_tool(
     )
 
 
+async def _with_nested_steps(details: dict[str, Any], command_id: str) -> dict[str, Any]:
+    """Attach steps recorded for this command. Missing steps leave the result unchanged."""
+    steps = await _load_nested_steps(command_id)
+    if not steps:
+        return details
+    return {**details, "nested_steps": steps}
+
+
+async def _load_nested_steps(command_id: str) -> list[dict[str, Any]]:
+    """Steps a sandbox script recorded against this command. Empty when none exist."""
+    if not command_id:
+        return []
+    try:
+        from cubeplex.cache import get_redis
+        from cubeplex.config import get_settings
+        from cubeplex.services.context_bridge import load_nested_steps
+
+        redis = get_redis()
+    except Exception:
+        return []
+    if redis is None:
+        return []
+    try:
+        from cubeplex.cache import RedisHandle
+
+        return await load_nested_steps(
+            RedisHandle(client=redis, key_prefix=get_settings().redis_key_prefix),
+            command_id,
+        )
+    except Exception:
+        logger.warning("nested steps for {} were not attached", command_id)
+        return []
+
+
 def _make_foreground_execute_tool(
     sandbox: Sandbox,
     *,
@@ -1256,7 +1292,7 @@ def _make_foreground_execute_tool(
                 suffix += "\n\n[truncated] full output unavailable"
             return AgentToolResult(
                 content=[TextContent(text=excerpt.render(suffix=suffix))],
-                details={"status": "exited"},
+                details=await _with_nested_steps({"status": "exited"}, command_id),
                 is_error=bool(snapshot.error),
             )
 
@@ -2655,6 +2691,7 @@ class SandboxMiddleware(Middleware):
         if start_allowed:
             await self._store_command_nonce(
                 reservation.command.id,
+                tool_call_id=tool_call_id,
                 sandbox_instance_id=reservation.command.sandbox_instance_id or "",
                 timeout_seconds=timeout_seconds,
                 monitor_deadline_at=monitor_deadline_at,
@@ -3124,6 +3161,7 @@ class SandboxMiddleware(Middleware):
         self,
         command_id: str,
         *,
+        tool_call_id: str,
         sandbox_instance_id: str,
         timeout_seconds: int | None,
         monitor_deadline_at: datetime | None,
@@ -3153,6 +3191,7 @@ class SandboxMiddleware(Middleware):
                 user_id=self.user_id,
                 run_id=self.run_id or "",
                 status="starting",
+                tool_call_id=tool_call_id,
             ),
             ttl_seconds=self._nonce_ttl(
                 timeout_seconds=timeout_seconds,

@@ -33,6 +33,28 @@ import type {
   UserMessage as UserMessageType,
 } from '../types'
 import { getTextContent, toolTimingFromDetails } from '../types'
+
+interface NestedStep {
+  kind: string
+  name: string
+  phase: string
+  step_id: string
+  summary: string
+}
+
+function nestedStepsFromDetails(details: unknown): NestedStep[] | undefined {
+  if (!details || typeof details !== 'object' || !('nested_steps' in details)) return undefined
+  const raw = (details as { nested_steps?: unknown }).nested_steps
+  if (!Array.isArray(raw)) return undefined
+  const steps = raw.filter(
+    (step): step is NestedStep =>
+      Boolean(step) &&
+      typeof step === 'object' &&
+      typeof (step as NestedStep).name === 'string' &&
+      typeof (step as NestedStep).phase === 'string',
+  )
+  return steps.length > 0 ? steps : undefined
+}
 import type { ApiClient } from '../api'
 import {
   ApiError,
@@ -263,6 +285,7 @@ export interface MessageStore {
       startedAt?: number
       contentType?: string
       details?: unknown
+      nestedSteps?: NestedStep[]
     }
   >
   turnUsage: Record<string, import('../types').TurnUsage | null>
@@ -1041,6 +1064,7 @@ function toolResultsFromHistory(messages: Message[]): MessageStore['toolResultMa
       receivedAt: timing.receivedAt ?? (message.timestamp ?? 0) * 1000,
       startedAt: timing.startedAt,
       details: message.details,
+      nestedSteps: nestedStepsFromDetails(message.details),
     }
   }
   return results
@@ -1282,6 +1306,42 @@ function applyStreamEvent(state: MessageStore, event: AgentEvent): Partial<Messa
     }
   }
 
+  if (event.type === 'nested_tool_call') {
+    const data = event.data as {
+      parent_tool_call_id?: string
+      kind?: string
+      name?: string
+      phase?: string
+      step_id?: string
+      summary?: string
+    }
+    const parentId = data.parent_tool_call_id ?? ''
+    if (!parentId) return base
+    const current = state.toolResultMap[parentId]
+    const step: NestedStep = {
+      kind: data.kind ?? '',
+      name: data.name ?? '',
+      phase: data.phase ?? '',
+      step_id: data.step_id ?? '',
+      summary: data.summary ?? '',
+    }
+    const previous = current?.nestedSteps ?? []
+    return {
+      ...base,
+      toolResultMap: {
+        ...state.toolResultMap,
+        [parentId]: {
+          content: current?.content ?? '',
+          receivedAt: current?.receivedAt ?? timestampToMs(event.timestamp),
+          startedAt: current?.startedAt,
+          contentType: current?.contentType,
+          details: current?.details,
+          nestedSteps: [...previous, step],
+        },
+      },
+    }
+  }
+
   if (event.type === 'tool_result') {
     const e = event as ToolResultEvent
     const tcId = e.data.tool_call_id ?? ''
@@ -1299,6 +1359,8 @@ function applyStreamEvent(state: MessageStore, event: AgentEvent): Partial<Messa
           (e.data.started_at ? timestampToMs(e.data.started_at) : undefined),
         contentType: e.data.content_type,
         details: e.data.details,
+        nestedSteps:
+          nestedStepsFromDetails(e.data.details) ?? state.toolResultMap[tcId]?.nestedSteps,
       }
     }
 
