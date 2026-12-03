@@ -1151,8 +1151,10 @@ async def _load_nested_steps(command_id: str) -> list[dict[str, Any]]:
     if not command_id:
         return []
     try:
-        from cubeplex.cache import get_redis
-        from cubeplex.config import get_settings
+        import os
+
+        from cubeplex.cache import RedisHandle, get_redis
+        from cubeplex.config import config
         from cubeplex.services.context_bridge import load_nested_steps
 
         redis = get_redis()
@@ -1161,10 +1163,11 @@ async def _load_nested_steps(command_id: str) -> list[dict[str, Any]]:
     if redis is None:
         return []
     try:
-        from cubeplex.cache import RedisHandle
-
+        # Same prefix the app stamps onto run keys: "{redis.key_prefix}:{env}".
+        base_prefix = str(config.get("redis.key_prefix", "cubeplex"))
+        env_name = os.getenv("ENV_FOR_DYNACONF", "development")
         return await load_nested_steps(
-            RedisHandle(client=redis, key_prefix=get_settings().redis_key_prefix),
+            RedisHandle(client=redis, key_prefix=f"{base_prefix}:{env_name}"),
             command_id,
         )
     except Exception:
