@@ -113,18 +113,17 @@ async def get_turn_usage(
     them in would replace the chip with the sub-call and inflate the window.
     Session totals still count them: that number is spend, not context size.
     """
-    parent_turn = (
-        BillingEvent.conversation_id == conversation_id,  # type: ignore[arg-type]
-        BillingEvent.started_at >= after,  # type: ignore[arg-type]
-        LlmBillingEvent.subagent_depth == 0,  # type: ignore[arg-type]
-    )
     ctx_stmt = (
         sa_select(sa_func.coalesce(sa_func.max(LlmBillingEvent.input_tokens), 0))
         .join(
             BillingEvent,
             LlmBillingEvent.billing_event_id == BillingEvent.id,  # type: ignore[arg-type]
         )
-        .where(*parent_turn)
+        .where(
+            BillingEvent.conversation_id == conversation_id,  # type: ignore[arg-type]
+            BillingEvent.started_at >= after,  # type: ignore[arg-type]
+            LlmBillingEvent.subagent_depth == 0,  # type: ignore[arg-type]
+        )
     )
     last_stmt = (
         sa_select(LlmBillingEvent)
@@ -132,7 +131,11 @@ async def get_turn_usage(
             BillingEvent,
             LlmBillingEvent.billing_event_id == BillingEvent.id,  # type: ignore[arg-type]
         )
-        .where(*parent_turn)
+        .where(
+            BillingEvent.conversation_id == conversation_id,  # type: ignore[arg-type]
+            BillingEvent.started_at >= after,  # type: ignore[arg-type]
+            LlmBillingEvent.subagent_depth == 0,  # type: ignore[arg-type]
+        )
         .order_by(
             cast(Any, BillingEvent.started_at).desc(),
             cast(Any, BillingEvent.id).desc(),

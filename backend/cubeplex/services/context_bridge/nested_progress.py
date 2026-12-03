@@ -27,7 +27,7 @@ from loguru import logger
 from cubeplex.agents.schemas import AgentEvent
 from cubeplex.cache import RedisHandle
 from cubeplex.streams.execution_adapter import ensure_event_fits
-from cubeplex.streams.run_events import RunClaimLost, append_run_event, get_run_meta
+from cubeplex.streams.run_events import RunClaimLost, append_run_event
 
 # One step is a status line. Keep it far under the 1 MiB event budget so a
 # huge tool result cannot crowd the parent run's stream.
@@ -97,7 +97,6 @@ async def record_nested_step(
         return
     event = _event(parent_tool_call_id, step)
     try:
-        meta = await get_run_meta(redis.client, prefix=redis.key_prefix, run_id=run_id)
         payload = event.model_dump()
         ensure_event_fits(payload)
         await append_run_event(
@@ -108,7 +107,7 @@ async def record_nested_step(
             payload=payload,
             ttl_seconds=_STREAM_TTL_SECONDS,
             maxlen=_STREAM_MAX_EVENTS,
-            claim_token=meta.claim_token if meta is not None else None,
+            claim_token=None,
         )
     except RunClaimLost:
         logger.info("nested step skipped; run {} claim already moved on", run_id)
@@ -147,8 +146,8 @@ async def publish_nested_step(
 async def _remember(redis: RedisHandle, command_id: str, step: dict[str, Any]) -> None:
     key = steps_key(redis.key_prefix, command_id)
     try:
-        await redis.client.rpush(key, json.dumps(step, separators=(",", ":")))
-        await redis.client.ltrim(key, -_MAX_STEPS, -1)
+        await redis.client.rpush(key, json.dumps(step, separators=(",", ":")))  # type: ignore[misc]
+        await redis.client.ltrim(key, -_MAX_STEPS, -1)  # type: ignore[misc]
         await redis.client.expire(key, _STEPS_TTL_SECONDS)
     except Exception:
         logger.warning("nested step for command {} was not stored", command_id, exc_info=True)
@@ -159,7 +158,9 @@ async def load_nested_steps(redis: RedisHandle, command_id: str) -> list[dict[st
     if not command_id:
         return []
     try:
-        raw_steps = await redis.client.lrange(steps_key(redis.key_prefix, command_id), 0, -1)
+        raw_steps = await redis.client.lrange(  # type: ignore[misc]
+            steps_key(redis.key_prefix, command_id), 0, -1
+        )
     except Exception:
         logger.warning("nested steps for command {} were not loaded", command_id, exc_info=True)
         return []
