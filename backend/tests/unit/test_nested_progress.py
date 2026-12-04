@@ -53,10 +53,14 @@ class _Redis:
         return True
 
     async def lrange(self, key: str, start: int, end: int) -> list[str | bytes]:
-        del start, end
         if "lrange" in self.fail:
             raise RuntimeError("redis down")
-        return list(self.lists.get(key, []))
+        values = self.lists.get(key, [])
+        if start < 0:
+            start = max(len(values) + start, 0)
+        if end < 0:
+            end = len(values) + end
+        return list(values[start : end + 1])
 
     async def delete(self, key: str) -> int:
         if "delete" in self.fail:
@@ -64,40 +68,33 @@ class _Redis:
         self.deleted.append(key)
         return 1 if self.lists.pop(key, None) is not None else 0
 
-    def pipeline(self, transaction: bool = True) -> _Pipeline:
-        del transaction
-        if "pipeline" in self.fail:
+    async def eval(self, script: str, numkeys: int, *args: Any) -> int:
+        """The one script ``_remember`` sends: replace one step, then trim."""
+        del script
+        if "eval" in self.fail:
             raise RuntimeError("redis down")
-        return _Pipeline(self)
-
-
-class _Pipeline:
-    def __init__(self, redis: _Redis) -> None:
-        self._redis = redis
-        self._ops: list[tuple[str, tuple[Any, ...]]] = []
-
-    def delete(self, key: str) -> None:
-        self._ops.append(("delete", (key,)))
-
-    def rpush(self, key: str, *values: str) -> None:
-        self._ops.append(("rpush", (key, *values)))
-
-    def expire(self, key: str, ttl: int) -> None:
-        self._ops.append(("expire", (key, ttl)))
-
-    async def execute(self) -> list[Any]:
-        if "execute" in self._redis.fail:
-            raise RuntimeError("redis down")
-        results: list[Any] = []
-        for name, args in self._ops:
-            if name == "delete":
-                results.append(await self._redis.delete(args[0]))
-            elif name == "rpush":
-                for value in args[1:]:
-                    results.append(await self._redis.rpush(args[0], value))
-            else:
-                results.append(await self._redis.expire(args[0], args[1]))
-        return results
+        if numkeys != 1:
+            raise RuntimeError("unexpected key count")
+        key, step_id, payload, max_steps, ttl = args
+        current = await self.lrange(key, 0, -1)
+        await self.delete(key)
+        self.deleted.pop()
+        kept: list[str] = []
+        for raw in current:
+            text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+            try:
+                decoded = json.loads(text)
+            except ValueError:
+                decoded = None
+            if isinstance(decoded, dict) and decoded.get("step_id") == step_id:
+                continue
+            kept.append(text)
+        kept.append(payload)
+        if len(kept) > int(max_steps):
+            kept = kept[-int(max_steps) :]
+        self.lists[key] = kept
+        await self.expire(key, int(ttl))
+        return len(kept)
 
 
 def _handle(redis: _Redis | None = None) -> RedisHandle:

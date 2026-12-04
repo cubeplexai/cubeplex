@@ -815,7 +815,12 @@ async def _claim_wakes(
 
 
 def _render_nested_steps(steps: list[dict[str, Any]]) -> str:
-    """One short line per step, so a late notice still shows what the script did."""
+    """Name and status only. Tool output stays in the UI details, not the prompt.
+
+    Summaries are clipped tool and model results. Putting them in the wake
+    would both spend context and give untrusted tool output a path into the
+    next model turn.
+    """
     lines: list[str] = []
     for step in steps:
         name = step.get("name")
@@ -823,13 +828,9 @@ def _render_nested_steps(steps: list[dict[str, Any]]) -> str:
             continue
         phase = step.get("phase")
         phase_text = phase.strip() if isinstance(phase, str) else ""
-        summary = step.get("summary")
-        summary_text = summary.strip() if isinstance(summary, str) else ""
         line = name.strip()
         if phase_text:
             line += f" ({phase_text})"
-        if summary_text:
-            line += f": {summary_text}"
         lines.append(line)
     return "\n".join(lines)
 
@@ -842,14 +843,17 @@ async def _take_nested_steps(command_id: str) -> list[dict[str, Any]]:
     A Redis miss leaves the notice text unchanged.
     """
     try:
-        from cubeplex.middleware.sandbox import _load_nested_steps, _registered_redis_handle
-        from cubeplex.services.context_bridge import delete_nested_steps
+        from cubeplex.services.context_bridge import (
+            delete_nested_steps,
+            load_nested_steps,
+            registered_redis_handle,
+        )
     except Exception:
         return []
-    handle = _registered_redis_handle()
+    handle = registered_redis_handle()
     if handle is None:
         return []
-    steps = await _load_nested_steps(command_id)
+    steps = await load_nested_steps(handle, command_id)
     if steps:
         await delete_nested_steps(handle, command_id)
     return steps

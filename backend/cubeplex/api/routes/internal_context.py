@@ -75,19 +75,17 @@ def _tool_is_allowed(name: str) -> bool:
     return tool_allowed(name)
 
 
-def _tool_timeout_seconds(command: Any) -> float:
-    """The shorter of the per-call cap and the command's remaining deadline.
+def _tool_timeout_seconds(command: Any, row: Any | None = None) -> float:
+    """The shorter of the per-call cap and the command row's remaining deadline.
 
-    A hung MCP server must not outlive the command that called it. When the
-    command has no deadline, the per-call cap still applies.
+    A hung MCP server must not outlive the command that called it. The nonce
+    does not carry ``monitor_deadline_at``; that field lives on the
+    ``sandbox_commands`` row the route already loaded. When the row has no
+    deadline, the per-call cap still applies.
     """
     cap = float(config.get("codemode.tool_timeout_seconds", _DEFAULT_TOOL_TIMEOUT_SECONDS))
-    # Monitors carry the deadline that bounds the whole command. An execute
-    # command does not; its nonce TTL is the other bound, and the per-call cap
-    # still applies when neither is on the object the route is holding.
-    deadline = getattr(command, "monitor_deadline_at", None) or getattr(
-        command, "deadline_at", None
-    )
+    source = row if row is not None else command
+    deadline = getattr(source, "monitor_deadline_at", None)
     if deadline is None:
         return cap
     if getattr(deadline, "tzinfo", None) is None:
@@ -98,7 +96,7 @@ def _tool_timeout_seconds(command: Any) -> float:
     return min(cap, remaining)
 
 
-def _tool_policy(command: Any) -> DispatchPolicy:
+def _tool_policy(command: Any, row: Any | None = None) -> DispatchPolicy:
     """Same per-command window as ``llm.*``. Tools are not registered functions."""
     return sandbox_policy(
         CallContext(
@@ -111,7 +109,7 @@ def _tool_policy(command: Any) -> DispatchPolicy:
             run_id=command.run_id,
             command_id=command.command_id,
         ),
-        timeout_seconds=_tool_timeout_seconds(command),
+        timeout_seconds=_tool_timeout_seconds(command, row),
     )
 
 
@@ -349,7 +347,7 @@ async def context_dispatch(
         raise HTTPException(status.HTTP_403_FORBIDDEN, "command is not live")
 
     if body.action in {"tool_list", "tool_describe", "tool_call"}:
-        return await _tools(request, command, body, redis)
+        return await _tools(request, command, body, redis, row)
     return await _llm(request, session, redis, command, body)
 
 
@@ -358,6 +356,7 @@ async def _tools(
     command: Any,
     body: ContextDispatchRequest,
     redis: RedisHandle,
+    row: Any | None = None,
 ) -> ContextDispatchResponse:
     # Code mode runs as the caller, never above them. A membership lookup
     # failure must not widen the role, so an unknown member stays a member.
@@ -366,10 +365,10 @@ async def _tools(
     if sandbox_cm is None:
         if registry is None:
             registry = await _tools_for_command(request, command)
-        return await _dispatch_tool(registry, body, command, redis)
+        return await _dispatch_tool(registry, body, command, redis, row)
     async with sandbox_cm() as sandbox:
         registry = await _tools_for_command(request, command, sandbox=sandbox)
-        return await _dispatch_tool(registry, body, command, redis)
+        return await _dispatch_tool(registry, body, command, redis, row)
 
 
 async def _dispatch_tool(
@@ -377,6 +376,7 @@ async def _dispatch_tool(
     body: ContextDispatchRequest,
     command: Any,
     redis: RedisHandle,
+    row: Any | None = None,
 ) -> ContextDispatchResponse:
     step_id = ""
     try:
@@ -389,14 +389,16 @@ async def _dispatch_tool(
         else:
             if not body.tool_name:
                 raise HTTPException(status.HTTP_400_BAD_REQUEST, "tool_name required")
-            policy = _tool_policy(command)
+            policy = _tool_policy(command, row)
             # The allow-list check happens inside tool_call. Count only calls
             # that are about to run, so a denied name cannot burn the budget.
+            # One bucket for every tool: a script that rotates names must not
+            # get a fresh 64/minute for each name.
             if not _tool_is_allowed(body.tool_name):
                 raise ToolNotAllowed(body.tool_name)
             await enforce_rate_limit(
                 redis,
-                name=body.tool_name,
+                name="tool",
                 policy=policy,
                 limit=policy.quota_limit,
             )

@@ -79,8 +79,8 @@ class _Provider:
         return self.sandbox
 
 
-def _command_with_deadline(deadline: datetime) -> SimpleNamespace:
-    return SimpleNamespace(**{**_command().__dict__, "monitor_deadline_at": deadline})
+def _row_with_deadline(deadline: datetime | None) -> SimpleNamespace:
+    return SimpleNamespace(monitor_deadline_at=deadline)
 
 
 def _command() -> CommandNonce:
@@ -579,13 +579,17 @@ async def test_tool_call_is_rate_limited_per_command(monkeypatch) -> None:
 
     tool = SimpleNamespace(name="calculator", description="calc", parameters={"type": "object"})
     tool.execute = execute
+    other = SimpleNamespace(name="datetime", description="now", parameters={"type": "object"})
+    other.execute = execute
     monkeypatch.setattr("cubeplex.api.routes.internal_context._note_step", note)
     body = ContextDispatchRequest(action="tool_call", tool_name="calculator", arguments={})
     redis = _limited_redis()
-    first = await _dispatch_tool([tool], body, _command(), redis)  # type: ignore[arg-type]
+    first = await _dispatch_tool([tool, other], body, _command(), redis)  # type: ignore[arg-type]
     assert first.result == "done"
+    # A different tool name shares the command's one bucket.
+    rotated = ContextDispatchRequest(action="tool_call", tool_name="datetime", arguments={})
     with pytest.raises(HTTPException) as caught:
-        await _dispatch_tool([tool], body, _command(), redis)  # type: ignore[arg-type]
+        await _dispatch_tool([tool, other], rotated, _command(), redis)  # type: ignore[arg-type]
     assert caught.value.status_code == 429
     assert caught.value.headers is not None
     assert caught.value.headers["Retry-After"] == "60"
@@ -612,7 +616,8 @@ async def test_hung_tool_call_times_out(monkeypatch) -> None:
     from fastapi import HTTPException
 
     monkeypatch.setattr(
-        "cubeplex.api.routes.internal_context._tool_timeout_seconds", lambda _command: 0.01
+        "cubeplex.api.routes.internal_context._tool_timeout_seconds",
+        lambda _command, _row=None: 0.01,
     )
 
     async def execute(**_arguments: object) -> str:
@@ -637,10 +642,13 @@ def test_tool_timeout_is_the_shorter_of_the_cap_and_the_deadline(monkeypatch) ->
         "cubeplex.api.routes.internal_context.config.get",
         lambda key, default=None: 30 if key == "codemode.tool_timeout_seconds" else default,
     )
-    soon = _command_with_deadline(datetime.now(UTC) + timedelta(seconds=5))
-    assert 0 < _tool_timeout_seconds(soon) <= 5
-    later = _command_with_deadline(datetime.now(UTC) + timedelta(seconds=120))
-    assert _tool_timeout_seconds(later) == 30
-    past = _command_with_deadline(datetime.now(UTC) - timedelta(seconds=1))
-    assert _tool_timeout_seconds(past) == 0
-    assert _tool_timeout_seconds(_command()) == 30
+    command = _command()
+    soon = _row_with_deadline(datetime.now(UTC) + timedelta(seconds=5))
+    assert 0 < _tool_timeout_seconds(command, soon) <= 5
+    later = _row_with_deadline(datetime.now(UTC) + timedelta(seconds=120))
+    assert _tool_timeout_seconds(command, later) == 30
+    past = _row_with_deadline(datetime.now(UTC) - timedelta(seconds=1))
+    assert _tool_timeout_seconds(command, past) == 0
+    # The nonce itself has no deadline. Without the command row, the cap applies.
+    assert _tool_timeout_seconds(command) == 30
+    assert _tool_timeout_seconds(command, _row_with_deadline(None)) == 30

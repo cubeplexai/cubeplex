@@ -2544,24 +2544,28 @@ async def test_completion_notice_copies_steps_recorded_before_the_nonce_was_dele
     ]
     deleted: list[str] = []
 
-    async def fake_load(command_id: str) -> list[dict[str, Any]]:
+    async def fake_load(_handle: object, command_id: str) -> list[dict[str, Any]]:
         assert command_id == "scmd-late"
         return steps
 
     async def fake_delete(_handle: object, command_id: str) -> None:
         deleted.append(command_id)
 
-    monkeypatch.setattr("cubeplex.middleware.sandbox._load_nested_steps", fake_load)
-    monkeypatch.setattr("cubeplex.middleware.sandbox._registered_redis_handle", lambda: object())
+    monkeypatch.setattr("cubeplex.services.context_bridge.load_nested_steps", fake_load)
+    monkeypatch.setattr(
+        "cubeplex.services.context_bridge.registered_redis_handle", lambda: object()
+    )
     monkeypatch.setattr("cubeplex.services.context_bridge.delete_nested_steps", fake_delete)
 
     text = command_coordinator._render_nested_steps(steps)
-    assert text == "llm.generate (end): drafted the reply"
+    # The wake names the step. The tool summary stays out of the model prompt.
+    assert text == "llm.generate (end)"
+    assert "drafted the reply" not in text
     taken = await command_coordinator._take_nested_steps("scmd-late")
     assert taken == steps
     assert deleted == ["scmd-late"]
 
-    monkeypatch.setattr("cubeplex.middleware.sandbox._registered_redis_handle", lambda: None)
+    monkeypatch.setattr("cubeplex.services.context_bridge.registered_redis_handle", lambda: None)
     assert await command_coordinator._take_nested_steps("scmd-late") == []
 
 
