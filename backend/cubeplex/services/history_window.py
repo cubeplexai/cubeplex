@@ -153,7 +153,7 @@ def _parse_write_todos_block(block: object) -> list[dict[str, Any]] | None:
         if not isinstance(description, str) or not description.strip():
             continue
         status = item.get("status")
-        if status not in ("in_progress", "completed"):
+        if status not in ("in_progress", "blocked", "completed"):
             status = "pending"
         out.append({"id": None, "description": description.strip(), "status": status})
     return out

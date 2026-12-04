@@ -194,7 +194,7 @@ exclude_lines = [
 [tool.uv.sources]
 # Path-linked sibling project; never resolved from an index.
 cubeplex-ee = { path = "ee", editable = true }
-cubeloop = { git = "https://github.com/cubeplexai/cubeloop.git", rev = "53297c4f33b19a652eac1682e61e2d4862ff0f6f" }
+cubeloop = { git = "https://github.com/cubeplexai/cubeloop.git", rev = "94068b365b81796812a7612a31b5bf93a89cfa4e" }
 
 [dependency-groups]
 # Deliberately a group and not an extra: `uv sync --all-extras` (what
