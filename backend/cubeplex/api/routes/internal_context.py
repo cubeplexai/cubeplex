@@ -2,14 +2,16 @@
 
 Sidecar authentication proves the sandbox. The command nonce proves which
 managed command inside that sandbox is calling, and the command row must still
-be starting or running. Tool calls go through the default-deny adapter. Model
-calls go through the shared bridge, which keeps validation, limits, and
-timeouts.
+be starting or running. Tool calls go through the default-deny adapter, then
+the same per-command rate limit and timeout as model calls. Model calls go
+through the shared bridge, which keeps validation, limits, and timeouts.
 """
 
 from __future__ import annotations
 
+import asyncio
 import hmac
+from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -18,10 +20,17 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from cubeplex.cache import RedisHandle, redis_dep
+from cubeplex.config import config
 from cubeplex.db import get_session
 from cubeplex.models.membership import Role
 from cubeplex.models.sandbox_command import SandboxCommand, SandboxCommandStatus
-from cubeplex.sandbox_env.context_bridge import ToolNotAllowed, tool_call, tool_describe, tool_list
+from cubeplex.sandbox_env.context_bridge import (
+    ToolNotAllowed,
+    tool_allowed,
+    tool_call,
+    tool_describe,
+    tool_list,
+)
 from cubeplex.sandbox_env.exchange_auth import SidecarAuthenticator
 from cubeplex.services.call_bridge import (
     BridgeDisabled,
@@ -29,8 +38,10 @@ from cubeplex.services.call_bridge import (
     CallFailed,
     CallInvalidInput,
     CallRateLimited,
+    DispatchPolicy,
     FunctionNotFound,
     dispatch,
+    enforce_rate_limit,
     sandbox_policy,
 )
 from cubeplex.services.context_bridge import load_command_nonce, record_nested_step
@@ -55,6 +66,53 @@ class ContextDispatchResponse(BaseModel):
 
 def _authenticator(request: Request) -> SidecarAuthenticator:
     return request.app.state.sidecar_authenticator  # type: ignore[no-any-return]
+
+
+_DEFAULT_TOOL_TIMEOUT_SECONDS = 30.0
+
+
+def _tool_is_allowed(name: str) -> bool:
+    return tool_allowed(name)
+
+
+def _tool_timeout_seconds(command: Any) -> float:
+    """The shorter of the per-call cap and the command's remaining deadline.
+
+    A hung MCP server must not outlive the command that called it. When the
+    command has no deadline, the per-call cap still applies.
+    """
+    cap = float(config.get("codemode.tool_timeout_seconds", _DEFAULT_TOOL_TIMEOUT_SECONDS))
+    # Monitors carry the deadline that bounds the whole command. An execute
+    # command does not; its nonce TTL is the other bound, and the per-call cap
+    # still applies when neither is on the object the route is holding.
+    deadline = getattr(command, "monitor_deadline_at", None) or getattr(
+        command, "deadline_at", None
+    )
+    if deadline is None:
+        return cap
+    if getattr(deadline, "tzinfo", None) is None:
+        deadline = deadline.replace(tzinfo=UTC)
+    remaining = (deadline - datetime.now(UTC)).total_seconds()
+    if remaining <= 0:
+        return 0.0
+    return min(cap, remaining)
+
+
+def _tool_policy(command: Any) -> DispatchPolicy:
+    """Same per-command window as ``llm.*``. Tools are not registered functions."""
+    return sandbox_policy(
+        CallContext(
+            org_id=command.org_id,
+            workspace_id=command.workspace_id,
+            user_id=command.user_id,
+            role=Role.MEMBER,
+            conversation_id=command.conversation_id,
+            surface="sandbox",
+            run_id=command.run_id,
+            command_id=command.command_id,
+        ),
+        timeout_seconds=_tool_timeout_seconds(command),
+    )
 
 
 def _tool_registry(request: Request) -> Any:
@@ -331,10 +389,25 @@ async def _dispatch_tool(
         else:
             if not body.tool_name:
                 raise HTTPException(status.HTTP_400_BAD_REQUEST, "tool_name required")
+            policy = _tool_policy(command)
+            # The allow-list check happens inside tool_call. Count only calls
+            # that are about to run, so a denied name cannot burn the budget.
+            if not _tool_is_allowed(body.tool_name):
+                raise ToolNotAllowed(body.tool_name)
+            await enforce_rate_limit(
+                redis,
+                name=body.tool_name,
+                policy=policy,
+                limit=policy.quota_limit,
+            )
             step_id = await _note_step(
                 redis, command, kind="tool", name=body.tool_name, phase="start"
             )
-            result = await tool_call(registry, body.tool_name, body.arguments)
+            try:
+                async with asyncio.timeout(policy.timeout_seconds):
+                    result = await tool_call(registry, body.tool_name, body.arguments)
+            except TimeoutError:
+                raise CallFailed("timed out") from None
             await _note_step(
                 redis,
                 command,
@@ -344,6 +417,18 @@ async def _dispatch_tool(
                 step_id=step_id,
                 summary=result,
             )
+    except (CallRateLimited, CallFailed) as exc:
+        code, detail, headers = _llm_failure(exc)
+        await _note_step(
+            redis,
+            command,
+            kind="tool",
+            name=body.tool_name or "tool",
+            phase="error",
+            step_id=step_id,
+            summary=detail,
+        )
+        raise HTTPException(code, detail, headers=headers) from None
     except ToolNotAllowed:
         await _note_step(
             redis,

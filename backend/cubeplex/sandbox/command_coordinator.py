@@ -708,11 +708,18 @@ async def enqueue_pending_notices_once(
             detail = f"Background command {row.id} {row.status}"
             if row.exit_code is not None:
                 detail += f" (exit {row.exit_code})"
+            detail += "."
+            # The nonce (and its tool-call id) is already gone. Copy the steps
+            # into the notice so a refresh can still show them, then drop the
+            # list. A notice that was written earlier keeps its original text.
+            steps = await _take_nested_steps(row.id)
+            if steps:
+                detail += "\n" + _render_nested_steps(steps)
             wake = await _ensure_wake(
                 session,
                 row,
                 reason="completion",
-                text_tail=detail + ".",
+                text_tail=detail,
                 dedupe_suffix="completion",
             )
             enqueued.append(wake.id)
@@ -805,6 +812,47 @@ async def _claim_wakes(
         session.add(row)
     await session.commit()
     return rows
+
+
+def _render_nested_steps(steps: list[dict[str, Any]]) -> str:
+    """One short line per step, so a late notice still shows what the script did."""
+    lines: list[str] = []
+    for step in steps:
+        name = step.get("name")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        phase = step.get("phase")
+        phase_text = phase.strip() if isinstance(phase, str) else ""
+        summary = step.get("summary")
+        summary_text = summary.strip() if isinstance(summary, str) else ""
+        line = name.strip()
+        if phase_text:
+            line += f" ({phase_text})"
+        if summary_text:
+            line += f": {summary_text}"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+async def _take_nested_steps(command_id: str) -> list[dict[str, Any]]:
+    """Read the steps a script recorded, then drop them. Empty when none exist.
+
+    The command already released this list with a short TTL. Copying it into the
+    durable notice is the last reader, so the list does not linger after that.
+    A Redis miss leaves the notice text unchanged.
+    """
+    try:
+        from cubeplex.middleware.sandbox import _load_nested_steps, _registered_redis_handle
+        from cubeplex.services.context_bridge import delete_nested_steps
+    except Exception:
+        return []
+    handle = _registered_redis_handle()
+    if handle is None:
+        return []
+    steps = await _load_nested_steps(command_id)
+    if steps:
+        await delete_nested_steps(handle, command_id)
+    return steps
 
 
 def _wake_message(wake: SandboxCommandWake, *, description: str = "") -> str:

@@ -11,9 +11,11 @@ from cubeplex.cache import RedisHandle
 from cubeplex.services.context_bridge.nested_progress import (
     _MAX_STEPS,
     _MAX_TEXT,
+    _NOTICE_GRACE_SECONDS,
     delete_nested_steps,
     load_nested_steps,
     record_nested_step,
+    release_nested_steps,
     steps_key,
 )
 from cubeplex.streams.execution_adapter import EventProjectionError
@@ -272,6 +274,32 @@ async def test_load_skips_garbage_and_decodes_bytes() -> None:
     assert [step["step_id"] for step in steps] == ["ok", "bytes"]
     assert await load_nested_steps(_handle(redis), "") == []
     assert await load_nested_steps(_handle(_Redis(fail={"lrange"})), "cmd-1") == []
+
+
+async def test_release_keeps_steps_until_the_notice_reads_them() -> None:
+    """A handed-off command deletes its nonce before the notice is written."""
+    redis = _Redis()
+    handle = _handle(redis)
+    await record_nested_step(
+        handle,
+        command_id="cmd-1",
+        run_id="",
+        conversation_id="",
+        parent_tool_call_id="tool-1",
+        kind="llm",
+        name="llm.generate",
+        phase="end",
+        step_id="step-1",
+        summary="drafted the reply",
+    )
+
+    await release_nested_steps(handle, "cmd-1")
+
+    steps = await load_nested_steps(handle, "cmd-1")
+    assert [step["step_id"] for step in steps] == ["step-1"]
+    assert redis.expires[steps_key("unit", "cmd-1")] == _NOTICE_GRACE_SECONDS
+    await release_nested_steps(handle, None)
+    await release_nested_steps(_handle(_Redis(fail={"expire"})), "cmd-1")
 
 
 async def test_store_and_delete_failures_do_not_raise() -> None:
