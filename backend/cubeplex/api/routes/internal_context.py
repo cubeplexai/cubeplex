@@ -92,7 +92,7 @@ def _tool_timeout_seconds(command: Any) -> float:
         return cap
     if getattr(deadline, "tzinfo", None) is None:
         deadline = deadline.replace(tzinfo=UTC)
-    remaining = (deadline - datetime.now(UTC)).total_seconds()
+    remaining = float((deadline - datetime.now(UTC)).total_seconds())
     if remaining <= 0:
         return 0.0
     return min(cap, remaining)
