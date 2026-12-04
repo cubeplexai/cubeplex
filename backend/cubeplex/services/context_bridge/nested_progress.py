@@ -27,8 +27,9 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Awaitable
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
 from loguru import logger
 
@@ -162,14 +163,17 @@ async def _remember(redis: RedisHandle, command_id: str, step: dict[str, Any]) -
     """
     key = steps_key(redis.key_prefix, command_id)
     try:
-        await redis.client.eval(  # type: ignore[no-untyped-call]
-            _REMEMBER,
-            1,
-            key,
-            step["step_id"],
-            json.dumps(step, separators=(",", ":")),
-            _MAX_STEPS,
-            _STEPS_TTL_SECONDS,
+        await cast(
+            "Awaitable[object]",
+            redis.client.eval(
+                _REMEMBER,
+                1,
+                key,
+                step["step_id"],
+                json.dumps(step, separators=(",", ":")),
+                _MAX_STEPS,
+                _STEPS_TTL_SECONDS,
+            ),
         )
     except Exception:
         logger.warning("nested step for command {} was not stored", command_id, exc_info=True)
