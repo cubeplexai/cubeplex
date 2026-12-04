@@ -4,6 +4,7 @@ from cubeplex.services.context_bridge.nested_progress import (
     delete_nested_steps,
     load_nested_steps,
     record_nested_step,
+    registered_redis_handle,
     release_nested_steps,
 )
 from cubeplex.services.context_bridge.nonce_store import (
@@ -25,5 +26,6 @@ __all__ = [
     "mark_command_nonce_running",
     "nonce_key",
     "record_nested_step",
+    "registered_redis_handle",
     "store_command_nonce",
 ]

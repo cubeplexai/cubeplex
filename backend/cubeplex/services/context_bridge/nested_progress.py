@@ -45,8 +45,10 @@ _STREAM_TTL_SECONDS = 43_200
 _STREAM_MAX_EVENTS = 1_000_000
 # Outlives a command whose nonce TTL was the one-hour fallback.
 _STEPS_TTL_SECONDS = 86_400
-# Long enough for the completion notice to be written after the nonce is gone.
-_NOTICE_GRACE_SECONDS = 86_400
+# The nonce is deleted as soon as the command leaves running. A completion
+# notice is written after that, so the list stays readable, but not for the
+# same full day the live list was kept.
+_NOTICE_GRACE_SECONDS = 3_600
 
 
 def steps_key(prefix: str, command_id: str) -> str:
@@ -125,37 +127,52 @@ async def record_nested_step(
         logger.warning("nested step for run {} was not published", run_id, exc_info=True)
 
 
+_REMEMBER = """
+local key = KEYS[1]
+local step_id = ARGV[1]
+local payload = ARGV[2]
+local max_steps = tonumber(ARGV[3])
+local ttl = tonumber(ARGV[4])
+local items = redis.call('LRANGE', key, 0, -1)
+redis.call('DEL', key)
+local kept = 0
+for _, raw in ipairs(items) do
+  local ok, decoded = pcall(cjson.decode, raw)
+  if not (ok and type(decoded) == 'table' and decoded['step_id'] == step_id) then
+    redis.call('RPUSH', key, raw)
+    kept = kept + 1
+  end
+end
+redis.call('RPUSH', key, payload)
+kept = kept + 1
+if kept > max_steps then
+  redis.call('LTRIM', key, kept - max_steps, -1)
+end
+redis.call('EXPIRE', key, ttl)
+return kept
+"""
+
+
 async def _remember(redis: RedisHandle, command_id: str, step: dict[str, Any]) -> None:
-    """Store ``step``, replacing any earlier row with the same ``step_id``."""
+    """Store ``step``, replacing any earlier row with the same ``step_id``.
+
+    The read, replace, and trim happen in one Lua script. Two overlapping
+    calls (a script may run several tools and model calls at once) would
+    otherwise each rewrite the whole list and drop the other's row.
+    """
     key = steps_key(redis.key_prefix, command_id)
     try:
-        current = await redis.client.lrange(key, 0, -1)  # type: ignore[misc]
-        kept = [raw for raw in current or [] if _step_id_of(raw) != step["step_id"]]
-        kept.append(json.dumps(step, separators=(",", ":")))
-        if len(kept) > _MAX_STEPS:
-            kept = kept[-_MAX_STEPS:]
-        pipe = redis.client.pipeline(transaction=True)
-        pipe.delete(key)
-        pipe.rpush(key, *kept)
-        pipe.expire(key, _STEPS_TTL_SECONDS)
-        await pipe.execute()
+        await redis.client.eval(  # type: ignore[no-untyped-call]
+            _REMEMBER,
+            1,
+            key,
+            step["step_id"],
+            json.dumps(step, separators=(",", ":")),
+            _MAX_STEPS,
+            _STEPS_TTL_SECONDS,
+        )
     except Exception:
         logger.warning("nested step for command {} was not stored", command_id, exc_info=True)
-
-
-def _step_id_of(raw: Any) -> str:
-    if isinstance(raw, bytes):
-        raw = raw.decode("utf-8")
-    if not isinstance(raw, str):
-        return ""
-    try:
-        step = json.loads(raw)
-    except ValueError:
-        return ""
-    if not isinstance(step, dict):
-        return ""
-    step_id = step.get("step_id")
-    return step_id if isinstance(step_id, str) else ""
 
 
 async def load_nested_steps(redis: RedisHandle, command_id: str) -> list[dict[str, Any]]:
@@ -189,7 +206,8 @@ async def release_nested_steps(redis: RedisHandle, command_id: str | None) -> No
 
     The nonce is deleted as soon as the command leaves ``running``. A handed-off
     command writes its notice after that, so deleting the list here would make
-    the notice show a command that recorded nothing. Shorten the TTL instead.
+    the notice show a command that recorded nothing. Shorten the TTL to
+    ``_NOTICE_GRACE_SECONDS`` instead of keeping the live-list lifetime.
     """
     if not command_id:
         return
@@ -207,3 +225,17 @@ async def delete_nested_steps(redis: RedisHandle, command_id: str | None) -> Non
         await redis.client.delete(steps_key(redis.key_prefix, command_id))
     except Exception:
         logger.warning("nested steps for command {} were not deleted", command_id, exc_info=True)
+
+
+def registered_redis_handle(client: Any | None = None) -> RedisHandle | None:
+    """Redis handle using the prefix app lifespan registered. None before that."""
+    from cubeplex.cache import RedisHandle as Handle
+    from cubeplex.cache import get_redis, get_redis_key_prefix
+
+    prefix = get_redis_key_prefix()
+    if not prefix:
+        return None
+    redis = client if client is not None else get_redis()
+    if redis is None:
+        return None
+    return Handle(client=redis, key_prefix=prefix)

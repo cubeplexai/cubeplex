@@ -1151,15 +1151,9 @@ async def _with_nested_steps(details: dict[str, Any], command_id: str) -> dict[s
 
 def _registered_redis_handle(client: Any | None = None) -> Any | None:
     """Redis handle using the prefix app lifespan registered. None before that."""
-    from cubeplex.cache import RedisHandle, get_redis, get_redis_key_prefix
+    from cubeplex.services.context_bridge import registered_redis_handle
 
-    prefix = get_redis_key_prefix()
-    if not prefix:
-        return None
-    redis = client if client is not None else get_redis()
-    if redis is None:
-        return None
-    return RedisHandle(client=redis, key_prefix=prefix)
+    return registered_redis_handle(client)
 
 
 async def _load_nested_steps(command_id: str) -> list[dict[str, Any]]:
