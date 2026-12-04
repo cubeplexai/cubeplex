@@ -60,6 +60,7 @@ export function TaskProgressStrip({
   const allDone = completed === todos.length
   const current =
     todos.find((todo) => todo.status === 'in_progress') ??
+    todos.find((todo) => todo.status === 'blocked') ??
     todos.find((todo) => todo.status === 'pending') ??
     null
   const label = allDone
@@ -90,6 +91,8 @@ export function TaskProgressStrip({
           <CheckCircle2 aria-hidden className="size-3.5 shrink-0 text-success-fg" />
         ) : isRunning && current?.status === 'in_progress' ? (
           <Loader2 aria-hidden className="size-3.5 shrink-0 animate-spin text-primary" />
+        ) : current?.status === 'blocked' ? (
+          <PauseCircle aria-hidden className="size-3.5 shrink-0 text-warning-fg" />
         ) : (
           <ListChecks aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
         )}
@@ -137,6 +140,7 @@ export function TaskProgressStrip({
 function TodoRow({ todo, isRunning }: { todo: TodoItem; isRunning: boolean }) {
   const done = todo.status === 'completed'
   const active = todo.status === 'in_progress'
+  const blocked = todo.status === 'blocked'
   return (
     <li className="flex items-center gap-2 py-0.5 text-xs">
       {done ? (
@@ -145,6 +149,8 @@ function TodoRow({ todo, isRunning }: { todo: TodoItem; isRunning: boolean }) {
         <Loader2 aria-hidden className="size-3 shrink-0 animate-spin text-primary" />
       ) : active ? (
         <PauseCircle aria-hidden className="size-3 shrink-0 text-muted-foreground" />
+      ) : blocked ? (
+        <PauseCircle aria-hidden className="size-3 shrink-0 text-warning-fg" />
       ) : (
         <Circle aria-hidden className="size-3 shrink-0 text-muted-foreground/40" />
       )}

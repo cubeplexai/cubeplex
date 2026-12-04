@@ -348,6 +348,7 @@ describe('messageStore.send', () => {
               arguments: {
                 todos: [
                   { content: 'Inspect frontend todo parsing', status: 'in_progress' },
+                  { content: 'Wait for user approval', status: 'blocked' },
                   { content: 'Verify backend payload shape', status: 'pending' },
                 ],
               },
@@ -373,6 +374,11 @@ describe('messageStore.send', () => {
       },
       {
         id: null,
+        description: 'Wait for user approval',
+        status: 'blocked',
+      },
+      {
+        id: null,
         description: 'Verify backend payload shape',
         status: 'pending',
       },
@@ -392,6 +398,7 @@ describe('messageStore.send', () => {
               arguments: {
                 todos: [
                   { content: 'Inspect frontend todo parsing', status: 'in_progress' },
+                  { content: 'Wait for user approval', status: 'blocked' },
                   { content: 'Verify backend payload shape', status: 'pending' },
                 ],
               },

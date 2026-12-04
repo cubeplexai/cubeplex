@@ -17,6 +17,7 @@ def test_last_valid_write_todos_in_one_message_wins() -> None:
             "arguments": {
                 "todos": [
                     {"content": "old step", "status": "completed"},
+                    {"content": "blocked step", "status": "blocked"},
                     {"content": "new step", "status": "in_progress"},
                     {"content": "  ", "status": "pending"},
                     {"content": "later", "status": "weird"},
@@ -26,6 +27,7 @@ def test_last_valid_write_todos_in_one_message_wins() -> None:
     ]
     assert latest_write_todos(content) == [
         {"id": None, "description": "old step", "status": "completed"},
+        {"id": None, "description": "blocked step", "status": "blocked"},
         {"id": None, "description": "new step", "status": "in_progress"},
         {"id": None, "description": "later", "status": "pending"},
     ]

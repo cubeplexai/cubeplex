@@ -943,7 +943,9 @@ function appendToolCallBlock(
 }
 
 function normalizeTodoStatus(status: unknown): TodoItem['status'] {
-  return status === 'in_progress' || status === 'completed' ? status : 'pending'
+  return status === 'in_progress' || status === 'blocked' || status === 'completed'
+    ? status
+    : 'pending'
 }
 
 function parseTodosFromToolCall(args: Record<string, unknown>): TodoItem[] | null {

@@ -28,7 +28,7 @@ export type ContentBlock =
 export interface TodoItem {
   id: string | null
   description: string
-  status: 'pending' | 'in_progress' | 'completed'
+  status: 'pending' | 'in_progress' | 'blocked' | 'completed'
 }
 
 export interface ToolCallRef {
