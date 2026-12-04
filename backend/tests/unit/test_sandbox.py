@@ -2527,6 +2527,45 @@ async def test_repository_monitor_finalization_preserves_the_last_output_line(
 
 
 @pytest.mark.asyncio
+async def test_completion_notice_copies_steps_recorded_before_the_nonce_was_deleted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A refresh of the late notice is the only place those steps survive."""
+    from cubeplex.sandbox import command_coordinator
+
+    steps = [
+        {
+            "kind": "llm",
+            "name": "llm.generate",
+            "phase": "end",
+            "step_id": "s1",
+            "summary": "drafted the reply",
+        }
+    ]
+    deleted: list[str] = []
+
+    async def fake_load(command_id: str) -> list[dict[str, Any]]:
+        assert command_id == "scmd-late"
+        return steps
+
+    async def fake_delete(_handle: object, command_id: str) -> None:
+        deleted.append(command_id)
+
+    monkeypatch.setattr("cubeplex.middleware.sandbox._load_nested_steps", fake_load)
+    monkeypatch.setattr("cubeplex.middleware.sandbox._registered_redis_handle", lambda: object())
+    monkeypatch.setattr("cubeplex.services.context_bridge.delete_nested_steps", fake_delete)
+
+    text = command_coordinator._render_nested_steps(steps)
+    assert text == "llm.generate (end): drafted the reply"
+    taken = await command_coordinator._take_nested_steps("scmd-late")
+    assert taken == steps
+    assert deleted == ["scmd-late"]
+
+    monkeypatch.setattr("cubeplex.middleware.sandbox._registered_redis_handle", lambda: None)
+    assert await command_coordinator._take_nested_steps("scmd-late") == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["mark_running", "update_log_cursor"])
 async def test_command_persistence_cas_miss_is_not_silently_accepted(method: str) -> None:
     repo = MagicMock()

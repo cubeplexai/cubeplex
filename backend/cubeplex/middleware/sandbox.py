@@ -1017,6 +1017,9 @@ def _make_execute_tool(
                                 await persist_killed(command_id)
                             return AgentToolResult(
                                 content=[TextContent(text=_timeout_tool_message(timeout))],
+                                details=await _with_nested_steps(
+                                    {"status": "timed_out"}, command_id
+                                ),
                                 is_error=True,
                             )
                         if now >= bg_deadline:
@@ -1270,7 +1273,7 @@ def _make_foreground_execute_tool(
             if snapshot.error and _is_provider_timeout_status(snapshot.error):
                 return AgentToolResult(
                     content=[TextContent(text=_timeout_tool_message(timeout))],
-                    details={"status": "timed_out"},
+                    details=await _with_nested_steps({"status": "timed_out"}, command_id),
                     is_error=True,
                 )
             error_suffix = ""
@@ -1282,7 +1285,7 @@ def _make_foreground_execute_tool(
             if snapshot.status == "killed":
                 return AgentToolResult(
                     content=[TextContent(text="[killed]" + error_suffix)],
-                    details={"status": "killed"},
+                    details=await _with_nested_steps({"status": "killed"}, command_id),
                     is_error=True,
                 )
             if snapshot.exit_code == 0 and not snapshot.error and workspace_id and conversation_id:
@@ -1378,6 +1381,7 @@ def _make_foreground_execute_tool(
                 )
             return AgentToolResult(
                 content=[TextContent(text=_timeout_tool_message(timeout))],
+                details=await _with_nested_steps({"status": "timed_out"}, command_id),
                 is_error=True,
             )
         finally:
@@ -3218,12 +3222,15 @@ class SandboxMiddleware(Middleware):
         self._command_nonces.pop(command_id, None)
         if self._redis is None:
             return
-        from cubeplex.services.context_bridge import delete_command_nonce, delete_nested_steps
+        from cubeplex.services.context_bridge import delete_command_nonce, release_nested_steps
 
         await delete_command_nonce(self._redis, command_id)
+        # The completion notice is written after this returns. Keep the steps
+        # until that notice copies them; the shortened TTL drops them if no
+        # notice is ever sent.
         handle = _registered_redis_handle(self._redis)
         if handle is not None:
-            await delete_nested_steps(handle, command_id)
+            await release_nested_steps(handle, command_id)
 
     async def _renew_live_leases(self) -> None:
         if not self._live_commands or self._session_factory is None:

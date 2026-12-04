@@ -10,7 +10,13 @@ steps are also kept in Redis until the command finishes. One ``step_id`` is one
 row: a later phase replaces the earlier one instead of leaving a stuck
 "running" line next to the finished line. The caller that builds the terminal
 tool result reads them back into ``details.nested_steps``. That is what a
-refresh renders. The command then deletes the list.
+refresh renders.
+
+A background command does not return that tool result to the original card.
+Its completion notice is written later, after the nonce is already gone, so
+the step list outlives the nonce by ``_NOTICE_GRACE_SECONDS``. The notice
+reads the list, then deletes it. A command that never notifies still drops
+the list on its own once that grace expires.
 
 Recording is best-effort. A lost run claim or a Redis failure must not fail the
 tool or model call the script is waiting on. Summaries are short: this is a
@@ -39,6 +45,8 @@ _STREAM_TTL_SECONDS = 43_200
 _STREAM_MAX_EVENTS = 1_000_000
 # Outlives a command whose nonce TTL was the one-hour fallback.
 _STEPS_TTL_SECONDS = 86_400
+# Long enough for the completion notice to be written after the nonce is gone.
+_NOTICE_GRACE_SECONDS = 86_400
 
 
 def steps_key(prefix: str, command_id: str) -> str:
@@ -176,7 +184,23 @@ async def load_nested_steps(redis: RedisHandle, command_id: str) -> list[dict[st
     return steps
 
 
+async def release_nested_steps(redis: RedisHandle, command_id: str | None) -> None:
+    """Keep steps until a late completion notice can read them, then drop them.
+
+    The nonce is deleted as soon as the command leaves ``running``. A handed-off
+    command writes its notice after that, so deleting the list here would make
+    the notice show a command that recorded nothing. Shorten the TTL instead.
+    """
+    if not command_id:
+        return
+    try:
+        await redis.client.expire(steps_key(redis.key_prefix, command_id), _NOTICE_GRACE_SECONDS)
+    except Exception:
+        logger.warning("nested steps for command {} were not released", command_id, exc_info=True)
+
+
 async def delete_nested_steps(redis: RedisHandle, command_id: str | None) -> None:
+    """Drop the step list once a notice has copied it, or when none will be sent."""
     if not command_id:
         return
     try:

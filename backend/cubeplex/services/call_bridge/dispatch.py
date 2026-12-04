@@ -62,21 +62,36 @@ def sandbox_policy(ctx: CallContext, *, timeout_seconds: float) -> DispatchPolic
     )
 
 
+async def enforce_rate_limit(
+    redis: RedisHandle,
+    *,
+    name: str,
+    policy: DispatchPolicy,
+    limit: int,
+) -> None:
+    """Fixed-window counter scoped by the policy, not by the surface.
+
+    MCP and native tool calls are not registered bridge functions, so the
+    counter is keyed by the call name. A registered function passes its own
+    name and gets the same window.
+    """
+    bucket = int(time.time() // 60)
+    key = f"{redis.key_prefix}:bridge:{policy.quota_key}:{policy.quota_scope}:{name}:{bucket}"
+    # SET NX seeds the TTL before INCR counts: a crash between the two leaves an
+    # expiring zero counter instead of a permanent key.
+    await redis.client.set(key, 0, ex=120, nx=True)
+    count = await redis.client.incr(key)
+    if count > limit:
+        raise CallRateLimited(name)
+
+
 async def _enforce_rate_limit(
     redis: RedisHandle,
     function: BridgeFunction,
     policy: DispatchPolicy,
     limit: int,
 ) -> None:
-    """Fixed-window counter scoped by the policy, not by the surface."""
-    bucket = int(time.time() // 60)
-    key = f"{redis.key_prefix}:bridge:{policy.quota_key}:{policy.quota_scope}:{function.name}:{bucket}"
-    # SET NX seeds the TTL before INCR counts: a crash between the two leaves an
-    # expiring zero counter instead of a permanent key.
-    await redis.client.set(key, 0, ex=120, nx=True)
-    count = await redis.client.incr(key)
-    if count > limit:
-        raise CallRateLimited(function.name)
+    await enforce_rate_limit(redis, name=function.name, policy=policy, limit=limit)
 
 
 async def _invoke(
