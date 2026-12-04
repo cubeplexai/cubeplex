@@ -55,6 +55,7 @@ export type AgentEventType =
   | 'tool_call'
   | 'tool_call_delta'
   | 'tool_result'
+  | 'nested_tool_call'
   | 'artifact'
   | 'presented_file'
   | 'error'
@@ -165,6 +166,61 @@ export interface ToolCallDeltaEvent extends AgentEvent {
     name: string | null
     args_delta: string
     index: number | null
+  }
+}
+
+export interface NestedStep {
+  kind: string
+  name: string
+  phase: string
+  step_id: string
+  summary: string
+}
+
+export function nestedStepsFromDetails(details: unknown): NestedStep[] | undefined {
+  if (!details || typeof details !== 'object' || !('nested_steps' in details)) return undefined
+  const raw = (details as { nested_steps?: unknown }).nested_steps
+  if (!Array.isArray(raw)) return undefined
+  const steps = mergeNestedSteps(
+    raw.filter(
+      (step): step is NestedStep =>
+        Boolean(step) &&
+        typeof step === 'object' &&
+        typeof (step as NestedStep).name === 'string' &&
+        typeof (step as NestedStep).phase === 'string',
+    ),
+  )
+  return steps.length > 0 ? steps : undefined
+}
+
+/** One row per step_id. A later phase replaces the earlier one. */
+export function mergeNestedSteps(steps: NestedStep[]): NestedStep[] {
+  const order: string[] = []
+  const byId = new Map<string, NestedStep>()
+  steps.forEach((step, index) => {
+    const id = step.step_id || `anon-${index}`
+    if (!byId.has(id)) order.push(id)
+    const previous = byId.get(id)
+    byId.set(id, {
+      kind: step.kind || previous?.kind || '',
+      name: step.name || previous?.name || '',
+      phase: step.phase || previous?.phase || '',
+      step_id: step.step_id,
+      summary: step.summary || previous?.summary || '',
+    })
+  })
+  return order.map((id) => byId.get(id)!)
+}
+
+export interface NestedToolCallEvent extends AgentEvent {
+  type: 'nested_tool_call'
+  data: {
+    parent_tool_call_id: string
+    kind: string
+    name: string
+    phase: string
+    step_id: string
+    summary: string
   }
 }
 

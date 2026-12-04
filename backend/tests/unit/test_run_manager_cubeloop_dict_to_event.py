@@ -12,6 +12,7 @@ from __future__ import annotations
 from cubeplex.agents.schemas import (
     ArtifactEvent,
     ErrorEvent,
+    NestedToolCallEvent,
     PresentedFileEvent,
     ReasoningEvent,
     TextDeltaEvent,
@@ -70,6 +71,25 @@ def test_tool_call_dict_maps_to_tool_call_event() -> None:
     )
     assert isinstance(evt, ToolCallEvent)
     assert evt.data == {"tool_call_id": "t1", "name": "calc", "arguments": "{}"}
+
+
+def test_nested_tool_call_dict_maps_to_event() -> None:
+    evt = cubeloop_dict_to_agent_event(
+        {
+            "type": "nested_tool_call",
+            "parent_tool_call_id": "tc-parent",
+            "kind": "llm",
+            "name": "llm.generate",
+            "phase": "start",
+            "step_id": "s1",
+            "summary": "",
+        },
+        TS,
+    )
+    assert isinstance(evt, NestedToolCallEvent)
+    assert evt.data["parent_tool_call_id"] == "tc-parent"
+    assert evt.data["name"] == "llm.generate"
+    assert evt.data["phase"] == "start"
 
 
 def test_tool_result_dict_maps_to_tool_result_event() -> None:

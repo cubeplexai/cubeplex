@@ -2,14 +2,16 @@
 
 Sidecar authentication proves the sandbox. The command nonce proves which
 managed command inside that sandbox is calling, and the command row must still
-be starting or running. Tool calls go through the default-deny adapter. Model
-calls go through the shared bridge, which keeps validation, limits, and
-timeouts.
+be starting or running. Tool calls go through the default-deny adapter, then
+the same per-command rate limit and timeout as model calls. Model calls go
+through the shared bridge, which keeps validation, limits, and timeouts.
 """
 
 from __future__ import annotations
 
+import asyncio
 import hmac
+from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -18,10 +20,17 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from cubeplex.cache import RedisHandle, redis_dep
+from cubeplex.config import config
 from cubeplex.db import get_session
 from cubeplex.models.membership import Role
 from cubeplex.models.sandbox_command import SandboxCommand, SandboxCommandStatus
-from cubeplex.sandbox_env.context_bridge import ToolNotAllowed, tool_call, tool_describe, tool_list
+from cubeplex.sandbox_env.context_bridge import (
+    ToolNotAllowed,
+    tool_allowed,
+    tool_call,
+    tool_describe,
+    tool_list,
+)
 from cubeplex.sandbox_env.exchange_auth import SidecarAuthenticator
 from cubeplex.services.call_bridge import (
     BridgeDisabled,
@@ -29,11 +38,13 @@ from cubeplex.services.call_bridge import (
     CallFailed,
     CallInvalidInput,
     CallRateLimited,
+    DispatchPolicy,
     FunctionNotFound,
     dispatch,
+    enforce_rate_limit,
     sandbox_policy,
 )
-from cubeplex.services.context_bridge import load_command_nonce
+from cubeplex.services.context_bridge import load_command_nonce, record_nested_step
 
 router = APIRouter(prefix="/internal/context", tags=["internal-context"])
 
@@ -55,6 +66,51 @@ class ContextDispatchResponse(BaseModel):
 
 def _authenticator(request: Request) -> SidecarAuthenticator:
     return request.app.state.sidecar_authenticator  # type: ignore[no-any-return]
+
+
+_DEFAULT_TOOL_TIMEOUT_SECONDS = 30.0
+
+
+def _tool_is_allowed(name: str) -> bool:
+    return tool_allowed(name)
+
+
+def _tool_timeout_seconds(command: Any, row: Any | None = None) -> float:
+    """The shorter of the per-call cap and the command row's remaining deadline.
+
+    A hung MCP server must not outlive the command that called it. The nonce
+    does not carry ``monitor_deadline_at``; that field lives on the
+    ``sandbox_commands`` row the route already loaded. When the row has no
+    deadline, the per-call cap still applies.
+    """
+    cap = float(config.get("codemode.tool_timeout_seconds", _DEFAULT_TOOL_TIMEOUT_SECONDS))
+    source = row if row is not None else command
+    deadline = getattr(source, "monitor_deadline_at", None)
+    if deadline is None:
+        return cap
+    if getattr(deadline, "tzinfo", None) is None:
+        deadline = deadline.replace(tzinfo=UTC)
+    remaining = float((deadline - datetime.now(UTC)).total_seconds())
+    if remaining <= 0:
+        return 0.0
+    return min(cap, remaining)
+
+
+def _tool_policy(command: Any, row: Any | None = None) -> DispatchPolicy:
+    """Same per-command window as ``llm.*``. Tools are not registered functions."""
+    return sandbox_policy(
+        CallContext(
+            org_id=command.org_id,
+            workspace_id=command.workspace_id,
+            user_id=command.user_id,
+            role=Role.MEMBER,
+            conversation_id=command.conversation_id,
+            surface="sandbox",
+            run_id=command.run_id,
+            command_id=command.command_id,
+        ),
+        timeout_seconds=_tool_timeout_seconds(command, row),
+    )
 
 
 def _tool_registry(request: Request) -> Any:
@@ -291,7 +347,7 @@ async def context_dispatch(
         raise HTTPException(status.HTTP_403_FORBIDDEN, "command is not live")
 
     if body.action in {"tool_list", "tool_describe", "tool_call"}:
-        return await _tools(request, command, body)
+        return await _tools(request, command, body, redis, row)
     return await _llm(request, session, redis, command, body)
 
 
@@ -299,6 +355,8 @@ async def _tools(
     request: Request,
     command: Any,
     body: ContextDispatchRequest,
+    redis: RedisHandle,
+    row: Any | None = None,
 ) -> ContextDispatchResponse:
     # Code mode runs as the caller, never above them. A membership lookup
     # failure must not widen the role, so an unknown member stays a member.
@@ -307,13 +365,20 @@ async def _tools(
     if sandbox_cm is None:
         if registry is None:
             registry = await _tools_for_command(request, command)
-        return await _dispatch_tool(registry, body)
+        return await _dispatch_tool(registry, body, command, redis, row)
     async with sandbox_cm() as sandbox:
         registry = await _tools_for_command(request, command, sandbox=sandbox)
-        return await _dispatch_tool(registry, body)
+        return await _dispatch_tool(registry, body, command, redis, row)
 
 
-async def _dispatch_tool(registry: Any, body: ContextDispatchRequest) -> ContextDispatchResponse:
+async def _dispatch_tool(
+    registry: Any,
+    body: ContextDispatchRequest,
+    command: Any,
+    redis: RedisHandle,
+    row: Any | None = None,
+) -> ContextDispatchResponse:
+    step_id = ""
     try:
         if body.action == "tool_list":
             result: Any = tool_list(registry)
@@ -324,9 +389,73 @@ async def _dispatch_tool(registry: Any, body: ContextDispatchRequest) -> Context
         else:
             if not body.tool_name:
                 raise HTTPException(status.HTTP_400_BAD_REQUEST, "tool_name required")
-            result = await tool_call(registry, body.tool_name, body.arguments)
+            policy = _tool_policy(command, row)
+            # The allow-list check happens inside tool_call. Count only calls
+            # that are about to run, so a denied name cannot burn the budget.
+            # One bucket for every tool: a script that rotates names must not
+            # get a fresh 64/minute for each name.
+            if not _tool_is_allowed(body.tool_name):
+                raise ToolNotAllowed(body.tool_name)
+            await enforce_rate_limit(
+                redis,
+                name="tool",
+                policy=policy,
+                limit=policy.quota_limit,
+            )
+            step_id = await _note_step(
+                redis, command, kind="tool", name=body.tool_name, phase="start"
+            )
+            try:
+                async with asyncio.timeout(policy.timeout_seconds):
+                    result = await tool_call(registry, body.tool_name, body.arguments)
+            except TimeoutError:
+                raise CallFailed("timed out") from None
+            await _note_step(
+                redis,
+                command,
+                kind="tool",
+                name=body.tool_name,
+                phase="end",
+                step_id=step_id,
+                summary=result,
+            )
+    except (CallRateLimited, CallFailed) as exc:
+        code, detail, headers = _llm_failure(exc)
+        await _note_step(
+            redis,
+            command,
+            kind="tool",
+            name=body.tool_name or "tool",
+            phase="error",
+            step_id=step_id,
+            summary=detail,
+        )
+        raise HTTPException(code, detail, headers=headers) from None
     except ToolNotAllowed:
+        await _note_step(
+            redis,
+            command,
+            kind="tool",
+            name=body.tool_name or "tool",
+            phase="error",
+            step_id=step_id,
+            summary="tool is not allowed",
+        )
         raise HTTPException(status.HTTP_403_FORBIDDEN, "tool is not allowed") from None
+    except HTTPException:
+        raise
+    except Exception as exc:
+        if step_id:
+            await _note_step(
+                redis,
+                command,
+                kind="tool",
+                name=body.tool_name or "tool",
+                phase="error",
+                step_id=step_id,
+                summary=str(exc) or "tool call failed",
+            )
+        raise
     return ContextDispatchResponse(success=True, result=result)
 
 
@@ -350,30 +479,106 @@ async def _llm(
         run_id=command.run_id,
         command_id=command.command_id,
     )
+    name = _LLM_ACTIONS.get(body.action, body.action)
+    step_id = ""
     try:
+        name = _LLM_ACTIONS[body.action]
+        step_id = await _note_step(redis, command, kind="llm", name=name, phase="start")
         result = await dispatch(
             context,
-            _LLM_ACTIONS[body.action],
+            name,
             body.arguments,
             redis=redis,
             policy=sandbox_policy(context, timeout_seconds=30),
         )
-    except FunctionNotFound:
+    except KeyError:
         raise HTTPException(
             status.HTTP_404_NOT_FOUND, "context function is not available"
         ) from None
-    except CallInvalidInput as exc:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from None
-    except CallRateLimited:
-        raise HTTPException(
+    except Exception as exc:
+        await _close_llm_step(redis, command, name=name, step_id=step_id, exc=exc)
+        raise
+    else:
+        # The SDK returns the payload directly. Unwrap only these two.
+        payload: Any = result
+        if name == "llm.generate" and isinstance(result, dict):
+            payload = result.get("text")
+        elif name == "llm.classify" and isinstance(result, dict):
+            payload = result.get("label")
+        await _note_step(
+            redis, command, kind="llm", name=name, phase="end", step_id=step_id, summary=payload
+        )
+        return ContextDispatchResponse(success=True, result=payload)
+
+
+def _llm_failure(exc: Exception) -> tuple[int, str, dict[str, str] | None]:
+    if isinstance(exc, FunctionNotFound):
+        return status.HTTP_404_NOT_FOUND, "context function is not available", None
+    if isinstance(exc, CallInvalidInput):
+        return status.HTTP_400_BAD_REQUEST, str(exc), None
+    if isinstance(exc, CallRateLimited):
+        return (
             status.HTTP_429_TOO_MANY_REQUESTS,
             "Too many context calls; try again in a minute",
-            headers={"Retry-After": "60"},
-        ) from None
-    except BridgeDisabled:
-        raise HTTPException(
-            status.HTTP_503_SERVICE_UNAVAILABLE, "Context bridge is disabled"
-        ) from None
-    except CallFailed as exc:
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from None
-    return ContextDispatchResponse(success=True, result=result)
+            {"Retry-After": "60"},
+        )
+    if isinstance(exc, BridgeDisabled):
+        return status.HTTP_503_SERVICE_UNAVAILABLE, "Context bridge is disabled", None
+    if isinstance(exc, CallFailed):
+        return status.HTTP_502_BAD_GATEWAY, str(exc), None
+    return status.HTTP_502_BAD_GATEWAY, str(exc) or "context call failed", None
+
+
+async def _close_llm_step(
+    redis: RedisHandle,
+    command: Any,
+    *,
+    name: str,
+    step_id: str,
+    exc: Exception,
+) -> None:
+    """Finish the start row with the same id, then re-raise as HTTP."""
+    code, detail, headers = _llm_failure(exc)
+    if step_id:
+        await _note_step(
+            redis,
+            command,
+            kind="llm",
+            name=name,
+            phase="error",
+            step_id=step_id,
+            summary=detail,
+        )
+    raise HTTPException(code, detail, headers=headers) from None
+
+
+async def _note_step(
+    redis: RedisHandle,
+    command: Any,
+    *,
+    kind: str,
+    name: str,
+    phase: str,
+    step_id: str = "",
+    summary: Any = "",
+) -> str:
+    """Record one nested step. A recording failure must not fail the call."""
+    from uuid import uuid4
+
+    chosen = step_id or uuid4().hex
+    try:
+        await record_nested_step(
+            redis,
+            command_id=command.command_id,
+            run_id=command.run_id,
+            conversation_id=command.conversation_id,
+            parent_tool_call_id=command.tool_call_id,
+            kind=kind,
+            name=name,
+            phase=phase,
+            step_id=chosen,
+            summary="" if summary is None else summary,
+        )
+    except Exception:
+        logger.warning("nested step was not recorded", exc_info=True)
+    return chosen

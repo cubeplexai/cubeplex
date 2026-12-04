@@ -7,6 +7,7 @@ added in Task A7 (chain length 1 only for PR 1) and Task B1 (length >1).
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
+from cubeloop.providers.base import ModelCost as LoopModelCost
 from cubeloop.providers.base import ReasoningControl
 
 from cubeplex.llm.request_parameters import validate_request_extensions, validate_request_headers
@@ -160,12 +161,22 @@ def build_bound_model(
             schedule_runtime_status_writeback(observation=observation, exc=exc)
 
         provider.subscribe_response(record_response)
+    # cubeloop.ModelCost is a different pydantic model from cubeplex.llm.config.ModelCost.
+    # Passing the cubeplex instance fails validation; copy the four price fields.
+    cost = model_cfg.cost
+    bound_cost = LoopModelCost(
+        input=cost.input,
+        output=cost.output,
+        cache_read=cost.cache_read,
+        cache_write=cost.cache_write,
+    )
     return provider.model(
         model_id,
         reasoning=model_cfg.reasoning,
         context_window=model_cfg.context_window,
         max_tokens=model_cfg.max_tokens,
         temperature=0.7,
+        cost=bound_cost,
     )
 
 

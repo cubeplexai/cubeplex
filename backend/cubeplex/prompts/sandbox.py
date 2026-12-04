@@ -164,7 +164,19 @@ Read `/workspace/.codemode/tools.pyi` for the typed signatures. \
 Call them as ``tools.<name>(...)`` or ``tools["name"](...)``. \
 `tools.list()` and `tools.describe(name)` reflect the live whitelist. \
 A name that is not listed is rejected. `tools.list`, `tools.describe`, \
-and `tools.call` are the SDK itself and hide a tool of the same name."""
+and `tools.call` are the SDK itself and hide a tool of the same name.
+
+One-shot model calls are functions on the same package, not tools:
+
+```python
+from cubeplex_context import classify, generate
+
+generate("summarize this in one sentence")
+classify("hello", ["greeting", "other"])
+```
+
+Each call is a single completion with no tools of its own. A command may have \
+only a few of them in flight at once; extra calls are rejected."""
 
 
 def build_sandbox_prompt(

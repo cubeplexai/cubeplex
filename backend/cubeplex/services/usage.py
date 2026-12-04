@@ -107,6 +107,11 @@ async def get_turn_usage(
     The usage chip shows that last call. ``context_tokens`` is still the
     largest single-call input in the window — each call already carries the
     full context, so MAX is the context size rather than a sum.
+
+    Nested sub-calls (``subagent_depth > 0``, including Code Mode one-shots)
+    are billed on the same conversation but are not the parent turn. Leaving
+    them in would replace the chip with the sub-call and inflate the window.
+    Session totals still count them: that number is spend, not context size.
     """
     ctx_stmt = (
         sa_select(sa_func.coalesce(sa_func.max(LlmBillingEvent.input_tokens), 0))
@@ -117,6 +122,7 @@ async def get_turn_usage(
         .where(
             BillingEvent.conversation_id == conversation_id,  # type: ignore[arg-type]
             BillingEvent.started_at >= after,  # type: ignore[arg-type]
+            LlmBillingEvent.subagent_depth == 0,  # type: ignore[arg-type]
         )
     )
     last_stmt = (
@@ -128,6 +134,7 @@ async def get_turn_usage(
         .where(
             BillingEvent.conversation_id == conversation_id,  # type: ignore[arg-type]
             BillingEvent.started_at >= after,  # type: ignore[arg-type]
+            LlmBillingEvent.subagent_depth == 0,  # type: ignore[arg-type]
         )
         .order_by(
             cast(Any, BillingEvent.started_at).desc(),

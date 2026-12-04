@@ -56,7 +56,7 @@ In addition to network rules, sandbox policies can match shell commands the agen
 Use **Confirm** for sensitive operations you want a person to sign off on, and **Deny** for commands that should never run.
 
 :::note
-Each sandbox run also has an execution timeout: long-running commands are cut off automatically so a stuck process cannot hold a sandbox open indefinitely.
+Each sandbox run also has an execution timeout: long-running commands are cut off automatically so a stuck process cannot hold a sandbox open indefinitely. Calls that the command makes back into CubePlex tools have a per-command per-minute limit and stop when the command stops.
 :::
 
 ### Agent troubleshooting metadata

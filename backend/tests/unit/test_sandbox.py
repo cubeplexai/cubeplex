@@ -826,6 +826,42 @@ async def test_execute_tool_delegates_to_sandbox() -> None:
 
 
 @pytest.mark.asyncio
+async def test_finished_command_attaches_recorded_nested_steps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A refresh reads steps off the terminal result, so the finish path attaches them."""
+    from cubeplex.cache import RedisHandle
+    from cubeplex.middleware import sandbox as sandbox_module
+
+    steps = [{"kind": "llm", "name": "llm.generate", "phase": "end", "step_id": "s1"}]
+    handle = RedisHandle(client=object(), key_prefix="unit:test")
+
+    async def fake_load(redis: RedisHandle, command_id: str) -> list[dict[str, Any]]:
+        assert redis is handle
+        assert command_id == "cmd-nested"
+        return steps
+
+    monkeypatch.setattr(sandbox_module, "_registered_redis_handle", lambda: handle)
+    monkeypatch.setattr("cubeplex.services.context_bridge.load_nested_steps", fake_load)
+
+    attached = await sandbox_module._with_nested_steps({"status": "exited"}, "cmd-nested")
+    assert attached == {"status": "exited", "nested_steps": steps}
+    unchanged = await sandbox_module._with_nested_steps({"status": "exited"}, "")
+    assert unchanged == {"status": "exited"}
+
+    monkeypatch.setattr(
+        "cubeplex.services.context_bridge.load_nested_steps",
+        AsyncMock(side_effect=RuntimeError("redis down")),
+    )
+    failed = await sandbox_module._with_nested_steps({"status": "killed"}, "cmd-nested")
+    assert failed == {"status": "killed"}
+
+    monkeypatch.setattr(sandbox_module, "_registered_redis_handle", lambda: None)
+    missing = await sandbox_module._load_nested_steps("cmd-nested")
+    assert missing == []
+
+
+@pytest.mark.asyncio
 async def test_execute_tool_appends_exit_code_on_failure() -> None:
     sandbox = _make_sandbox()
     exec_result = MagicMock()
@@ -2488,6 +2524,49 @@ async def test_repository_monitor_finalization_preserves_the_last_output_line(
         False,
     )
     terminalize.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_completion_notice_copies_steps_recorded_before_the_nonce_was_deleted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A refresh of the late notice is the only place those steps survive."""
+    from cubeplex.sandbox import command_coordinator
+
+    steps = [
+        {
+            "kind": "llm",
+            "name": "llm.generate",
+            "phase": "end",
+            "step_id": "s1",
+            "summary": "drafted the reply",
+        }
+    ]
+    deleted: list[str] = []
+
+    async def fake_load(_handle: object, command_id: str) -> list[dict[str, Any]]:
+        assert command_id == "scmd-late"
+        return steps
+
+    async def fake_delete(_handle: object, command_id: str) -> None:
+        deleted.append(command_id)
+
+    monkeypatch.setattr("cubeplex.services.context_bridge.load_nested_steps", fake_load)
+    monkeypatch.setattr(
+        "cubeplex.services.context_bridge.registered_redis_handle", lambda: object()
+    )
+    monkeypatch.setattr("cubeplex.services.context_bridge.delete_nested_steps", fake_delete)
+
+    text = command_coordinator._render_nested_steps(steps)
+    # The wake names the step. The tool summary stays out of the model prompt.
+    assert text == "llm.generate (end)"
+    assert "drafted the reply" not in text
+    taken = await command_coordinator._take_nested_steps("scmd-late")
+    assert taken == steps
+    assert deleted == ["scmd-late"]
+
+    monkeypatch.setattr("cubeplex.services.context_bridge.registered_redis_handle", lambda: None)
+    assert await command_coordinator._take_nested_steps("scmd-late") == []
 
 
 @pytest.mark.asyncio

@@ -212,9 +212,10 @@ async def test_artifact_switch_does_not_disable_the_sandbox_surface() -> None:
     config.set("artifact_bridge.enabled", False)
     config.set("codemode.enabled", True)
     try:
-        # Phase 1 does not register llm.generate. Getting past the switch is
-        # the contract: a missing function, not "bridge disabled".
-        with pytest.raises(FunctionNotFound):
+        # The artifact switch must not take the sandbox surface down. The
+        # handler can fail later (no credential vault here); that is not
+        # "bridge disabled", and the function must resolve.
+        with pytest.raises(CallFailed, match="credential vault unavailable") as raised:
             await dispatch(
                 _sandbox_ctx(),
                 "llm.generate",
@@ -227,6 +228,7 @@ async def test_artifact_switch_does_not_disable_the_sandbox_surface() -> None:
                     timeout_seconds=30,
                 ),
             )
+        assert not isinstance(raised.value, (BridgeDisabled, FunctionNotFound))
     finally:
         config.set("artifact_bridge.enabled", previous_artifact)
         config.set("codemode.enabled", previous_code)
@@ -238,7 +240,7 @@ async def test_codemode_switch_disables_only_the_sandbox_surface() -> None:
     try:
         with pytest.raises(BridgeDisabled):
             await dispatch(_sandbox_ctx(), "chat", {"prompt": "hi"}, redis=_redis())
-        with pytest.raises(Exception) as raised:
+        with pytest.raises(CallFailed, match="credential vault unavailable") as raised:
             await dispatch(_ctx(), "chat", {"prompt": "hi"}, redis=_redis())
         assert not isinstance(raised.value, BridgeDisabled)
     finally:

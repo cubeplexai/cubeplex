@@ -6,7 +6,9 @@ are pinned so the tests exercise the route itself.
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
+from datetime import datetime
 from types import SimpleNamespace
 from typing import Any
 
@@ -16,9 +18,11 @@ from pydantic import BaseModel
 from cubeplex.api.routes.internal_context import (
     ContextDispatchRequest,
     _command_sandbox,
+    _dispatch_tool,
     _llm,
     _mcp_tools,
     _native_tools,
+    _note_step,
     _tools,
     _tools_for_command,
     context_dispatch,
@@ -75,6 +79,10 @@ class _Provider:
         return self.sandbox
 
 
+def _row_with_deadline(deadline: datetime | None) -> SimpleNamespace:
+    return SimpleNamespace(monitor_deadline_at=deadline)
+
+
 def _command() -> CommandNonce:
     return CommandNonce(
         nonce="nonce",
@@ -104,7 +112,7 @@ async def test_pinned_registry_skips_the_sandbox_reconnect() -> None:
 
     tool.execute = execute
     body = ContextDispatchRequest(action="tool_list")
-    response = await _tools(_request([tool]), _command(), body)
+    response = await _tools(_request([tool]), _command(), body, redis=None)  # type: ignore[arg-type]
     assert response.result == [{"name": "calculator", "description": "calc"}]
 
 
@@ -134,7 +142,7 @@ async def test_read_runs_while_the_reconnected_sandbox_is_open(monkeypatch) -> N
     )
     monkeypatch.setattr("cubeplex.api.routes.internal_context._tools_for_command", fake_tools)
     body = ContextDispatchRequest(action="tool_call", tool_name="read", arguments={"path": "a.md"})
-    response = await _tools(_request(), _command(), body)
+    response = await _tools(_request(), _command(), body, redis=_limited_redis())  # type: ignore[arg-type]
 
     assert response.result == "a.md"
     assert built[0].saw_open is True
@@ -246,6 +254,132 @@ async def test_llm_dispatch_uses_the_sandbox_surface(monkeypatch) -> None:
     response = await _llm(request, session=None, redis=None, command=_command(), body=body)  # type: ignore[arg-type]
     assert response.result == "classified"
     assert seen == {"surface": "sandbox", "name": "llm.classify", "quota_key": "sandbox"}
+
+
+@pytest.mark.asyncio
+async def test_tool_call_records_start_and_end(monkeypatch) -> None:
+    notes: list[dict[str, Any]] = []
+
+    async def note(_redis: Any, command: Any, **kwargs: Any) -> str:
+        notes.append({"command_id": command.command_id, **kwargs})
+        return kwargs.get("step_id") or "step-1"
+
+    async def execute(**_arguments: object) -> str:
+        return "done"
+
+    tool = SimpleNamespace(name="calculator", description="calc", parameters={"type": "object"})
+    tool.execute = execute
+    monkeypatch.setattr("cubeplex.api.routes.internal_context._note_step", note)
+    body = ContextDispatchRequest(action="tool_call", tool_name="calculator", arguments={"a": 1})
+    response = await _tools(_request([tool]), _command(), body, redis=_limited_redis())  # type: ignore[arg-type]
+
+    assert response.result == "done"
+    assert [note["phase"] for note in notes] == ["start", "end"]
+    assert notes[0]["kind"] == "tool"
+    assert notes[0]["name"] == "calculator"
+    assert notes[1]["step_id"] == "step-1"
+    assert notes[1]["summary"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_llm_records_start_and_end(monkeypatch) -> None:
+    notes: list[dict[str, Any]] = []
+
+    async def note(_redis: Any, command: Any, **kwargs: Any) -> str:
+        del command
+        notes.append(kwargs)
+        return kwargs.get("step_id") or "llm-1"
+
+    async def fake_dispatch(*_args: Any, **_kwargs: Any) -> dict[str, str]:
+        return {"text": "hello"}
+
+    monkeypatch.setattr("cubeplex.api.routes.internal_context._note_step", note)
+    monkeypatch.setattr("cubeplex.api.routes.internal_context.dispatch", fake_dispatch)
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()))
+    body = ContextDispatchRequest(action="llm_generate", arguments={"prompt": "hi"})
+    response = await _llm(request, session=None, redis=object(), command=_command(), body=body)  # type: ignore[arg-type]
+
+    assert response.result == "hello"
+    assert [note["phase"] for note in notes] == ["start", "end"]
+    assert notes[0]["kind"] == "llm"
+    assert notes[1]["summary"] == "hello"
+
+
+@pytest.mark.asyncio
+async def test_llm_classify_unwraps_the_label_and_a_denied_tool_is_noted(
+    monkeypatch,
+) -> None:
+    notes: list[dict[str, Any]] = []
+
+    async def note(_redis: Any, command: Any, **kwargs: Any) -> str:
+        del command
+        notes.append(kwargs)
+        return kwargs.get("step_id") or "llm-1"
+
+    async def fake_dispatch(*_args: Any, **_kwargs: Any) -> dict[str, str]:
+        return {"label": "urgent"}
+
+    monkeypatch.setattr("cubeplex.api.routes.internal_context._note_step", note)
+    monkeypatch.setattr("cubeplex.api.routes.internal_context.dispatch", fake_dispatch)
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()))
+    body = ContextDispatchRequest(
+        action="llm_classify", arguments={"text": "now", "labels": ["urgent"]}
+    )
+    response = await _llm(request, session=None, redis=object(), command=_command(), body=body)  # type: ignore[arg-type]
+    assert response.result == "urgent"
+    assert notes[-1]["summary"] == "urgent"
+
+    from fastapi import HTTPException
+
+    tool = SimpleNamespace(name="write", description="write", parameters={"type": "object"})
+
+    async def execute(**_arguments: object) -> str:
+        return "nope"
+
+    tool.execute = execute
+    denied = ContextDispatchRequest(action="tool_call", tool_name="write", arguments={})
+    with pytest.raises(HTTPException) as caught:
+        await _dispatch_tool([tool], denied, _command(), redis=object())  # type: ignore[arg-type]
+    assert caught.value.status_code == 403
+    assert notes[-1]["phase"] == "error"
+    assert notes[-1]["summary"] == "tool is not allowed"
+
+
+@pytest.mark.asyncio
+async def test_note_step_records_and_survives_a_recorder_failure(monkeypatch) -> None:
+    seen: dict[str, Any] = {}
+
+    async def fake_record(redis: Any, **kwargs: Any) -> None:
+        del redis
+        seen.update(kwargs)
+
+    monkeypatch.setattr("cubeplex.api.routes.internal_context.record_nested_step", fake_record)
+    command = _command()
+    chosen = await _note_step(
+        object(),  # type: ignore[arg-type]
+        command,
+        kind="tool",
+        name="read",
+        phase="end",
+        step_id="step-9",
+        summary=None,
+    )
+    assert chosen == "step-9"
+    assert seen["summary"] == ""
+    assert seen["parent_tool_call_id"] == command.tool_call_id
+
+    async def boom(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("redis down")
+
+    monkeypatch.setattr("cubeplex.api.routes.internal_context.record_nested_step", boom)
+    generated = await _note_step(
+        object(),  # type: ignore[arg-type]
+        command,
+        kind="llm",
+        name="llm.generate",
+        phase="start",
+    )
+    assert generated
 
 
 @pytest.mark.asyncio
@@ -403,3 +537,118 @@ async def test_context_dispatch_checks_live_row_and_dispatches(monkeypatch) -> N
             authenticator=_Authenticator(),  # type: ignore[arg-type]
         )
     assert dead.value.status_code == 403
+
+
+class _CountingRedis:
+    def __init__(self) -> None:
+        self.counters: dict[str, int] = {}
+
+    async def set(self, key: str, value: int, ex: int | None = None, nx: bool = False) -> bool:
+        del ex
+        if nx and key in self.counters:
+            return False
+        self.counters[key] = int(value)
+        return True
+
+    async def incr(self, key: str) -> int:
+        self.counters[key] = self.counters.get(key, 0) + 1
+        return self.counters[key]
+
+
+def _limited_redis(limit: int = 1) -> SimpleNamespace:
+    return SimpleNamespace(client=_CountingRedis(), key_prefix="unit")
+
+
+@pytest.mark.asyncio
+async def test_tool_call_is_rate_limited_per_command(monkeypatch) -> None:
+    from fastapi import HTTPException
+
+    monkeypatch.setattr(
+        "cubeplex.api.routes.internal_context.config.get",
+        lambda key, default=None: 1 if key == "codemode.rate_limit_per_minute" else default,
+    )
+    notes: list[str] = []
+
+    async def note(_redis: Any, command: Any, **kwargs: Any) -> str:
+        del command
+        notes.append(kwargs["phase"])
+        return kwargs.get("step_id") or "step-1"
+
+    async def execute(**_arguments: object) -> str:
+        return "done"
+
+    tool = SimpleNamespace(name="calculator", description="calc", parameters={"type": "object"})
+    tool.execute = execute
+    other = SimpleNamespace(name="datetime", description="now", parameters={"type": "object"})
+    other.execute = execute
+    monkeypatch.setattr("cubeplex.api.routes.internal_context._note_step", note)
+    body = ContextDispatchRequest(action="tool_call", tool_name="calculator", arguments={})
+    redis = _limited_redis()
+    first = await _dispatch_tool([tool, other], body, _command(), redis)  # type: ignore[arg-type]
+    assert first.result == "done"
+    # A different tool name shares the command's one bucket.
+    rotated = ContextDispatchRequest(action="tool_call", tool_name="datetime", arguments={})
+    with pytest.raises(HTTPException) as caught:
+        await _dispatch_tool([tool, other], rotated, _command(), redis)  # type: ignore[arg-type]
+    assert caught.value.status_code == 429
+    assert caught.value.headers is not None
+    assert caught.value.headers["Retry-After"] == "60"
+    assert notes[-1] == "error"
+
+
+@pytest.mark.asyncio
+async def test_tool_list_does_not_consume_the_call_budget(monkeypatch) -> None:
+    counted = {"calls": 0}
+
+    async def count(*_args: Any, **_kwargs: Any) -> None:
+        counted["calls"] += 1
+
+    monkeypatch.setattr("cubeplex.api.routes.internal_context.enforce_rate_limit", count)
+    tool = SimpleNamespace(name="calculator", description="calc", parameters={"type": "object"})
+    body = ContextDispatchRequest(action="tool_list")
+    response = await _dispatch_tool([tool], body, _command(), redis=object())  # type: ignore[arg-type]
+    assert response.result == [{"name": "calculator", "description": "calc"}]
+    assert counted["calls"] == 0
+
+
+@pytest.mark.asyncio
+async def test_hung_tool_call_times_out(monkeypatch) -> None:
+    from fastapi import HTTPException
+
+    monkeypatch.setattr(
+        "cubeplex.api.routes.internal_context._tool_timeout_seconds",
+        lambda _command, _row=None: 0.01,
+    )
+
+    async def execute(**_arguments: object) -> str:
+        await asyncio.sleep(5)
+        return "late"
+
+    tool = SimpleNamespace(name="calculator", description="calc", parameters={"type": "object"})
+    tool.execute = execute
+    body = ContextDispatchRequest(action="tool_call", tool_name="calculator", arguments={})
+    with pytest.raises(HTTPException) as caught:
+        await _dispatch_tool([tool], body, _command(), _limited_redis())  # type: ignore[arg-type]
+    assert caught.value.status_code == 502
+    assert caught.value.detail == "timed out"
+
+
+def test_tool_timeout_is_the_shorter_of_the_cap_and_the_deadline(monkeypatch) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from cubeplex.api.routes.internal_context import _tool_timeout_seconds
+
+    monkeypatch.setattr(
+        "cubeplex.api.routes.internal_context.config.get",
+        lambda key, default=None: 30 if key == "codemode.tool_timeout_seconds" else default,
+    )
+    command = _command()
+    soon = _row_with_deadline(datetime.now(UTC) + timedelta(seconds=5))
+    assert 0 < _tool_timeout_seconds(command, soon) <= 5
+    later = _row_with_deadline(datetime.now(UTC) + timedelta(seconds=120))
+    assert _tool_timeout_seconds(command, later) == 30
+    past = _row_with_deadline(datetime.now(UTC) - timedelta(seconds=1))
+    assert _tool_timeout_seconds(command, past) == 0
+    # The nonce itself has no deadline. Without the command row, the cap applies.
+    assert _tool_timeout_seconds(command) == 30
+    assert _tool_timeout_seconds(command, _row_with_deadline(None)) == 30

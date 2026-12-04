@@ -9,6 +9,7 @@ and error translation are shared here.
 from cubeplex.services.call_bridge.dispatch import (
     artifact_policy,
     dispatch,
+    enforce_rate_limit,
     sandbox_policy,
 )
 from cubeplex.services.call_bridge.registry import (
@@ -43,6 +44,7 @@ __all__ = [
     "artifact_policy",
     "catalogue",
     "dispatch",
+    "enforce_rate_limit",
     "get_function",
     "register_function",
     "sandbox_policy",

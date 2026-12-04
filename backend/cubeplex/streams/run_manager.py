@@ -576,6 +576,7 @@ def cubeloop_dict_to_agent_event(
         AskUserResolvedEvent,
         ErrorEvent,
         InjectedMessageEvent,
+        NestedToolCallEvent,
         PresentedFileEvent,
         ReasoningEvent,
         SandboxConfirmRequestEvent,
@@ -649,6 +650,18 @@ def cubeloop_dict_to_agent_event(
                 "content": str(d.get("result", "")),
                 "is_error": d.get("is_error", False),
                 "details": d.get("details"),
+            },
+        )
+    if t == "nested_tool_call":
+        return NestedToolCallEvent(
+            timestamp=timestamp,
+            data={
+                "parent_tool_call_id": d.get("parent_tool_call_id", ""),
+                "kind": d.get("kind", ""),
+                "name": d.get("name", ""),
+                "phase": d.get("phase", ""),
+                "step_id": d.get("step_id", ""),
+                "summary": d.get("summary", ""),
             },
         )
     if t == "artifact":

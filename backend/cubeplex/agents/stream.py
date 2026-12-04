@@ -422,6 +422,20 @@ class StreamConverter:
         """Translate a single cubeloop AgentEvent into 0..N cubeplex SSE dicts."""
         if isinstance(evt, MessageUpdateEvent):
             return self.convert(evt.stream_event)
+        if getattr(evt, "type", None) == "nested_tool_call":
+            raw = getattr(evt, "data", None)
+            data = raw if isinstance(raw, dict) else {}
+            return [
+                {
+                    "type": "nested_tool_call",
+                    "parent_tool_call_id": data.get("parent_tool_call_id", ""),
+                    "kind": data.get("kind", ""),
+                    "name": data.get("name", ""),
+                    "phase": data.get("phase", ""),
+                    "step_id": data.get("step_id", ""),
+                    "summary": data.get("summary", ""),
+                }
+            ]
         return _convert_terminal_agent_event(evt)
 
     # ------------------------------------------------------------------

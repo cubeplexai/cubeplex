@@ -24,6 +24,8 @@ class _Response:
         self.content = [TextContent(text=text)]
         self.error_message = None
         self.usage = _Usage()
+        self.provider_id = "openai"
+        self.model_id = "answered"
 
 
 class _Bound:
@@ -51,11 +53,18 @@ class _Tracer:
     def __init__(self, bound: _Bound) -> None:
         self.bound = bound
         self.operations: list[str] = []
+        self.open = False
+        self.closed_before_return = False
 
     @asynccontextmanager
     async def oneshot(self, **kwargs: Any):
         self.operations.append(kwargs["operation"])
-        yield _Session(self.bound)
+        self.open = True
+        try:
+            yield _Session(self.bound)
+            self.closed_before_return = not self.open
+        finally:
+            self.open = False
 
 
 @pytest.mark.asyncio
@@ -91,6 +100,8 @@ async def test_reasoning_off_still_traces_and_records_usage(
     )
     assert text == "title"
     assert tracer.operations == ["conversation_title"]
+    assert tracer.closed_before_return is False
+    assert tracer.open is False
     assert bound.calls[0]["options"].reasoning.mode == "off"
     assert seen[0].input_tokens == 3
     assert seen[0].output_tokens == 5
@@ -125,8 +136,12 @@ async def test_traced_generate_emits_usage_from_the_stashed_response() -> None:
         on_usage=_on_usage,
     )
     assert text == "title"
+    assert tracer.closed_before_return is False
     assert seen[0].operation == "artifact_chat"
-    assert seen[0].model_id == "model-1"
+    assert seen[0].model_id == "answered"
+    assert seen[0].provider_id == "openai"
+    assert seen[0].input_tokens == 3
+    assert seen[0].cache_read_tokens is None
 
 
 @pytest.mark.asyncio
@@ -158,4 +173,5 @@ async def test_missing_spec_id_does_not_fail_usage_extraction() -> None:
         on_usage=_on_usage,
     )
     assert text == "title"
-    assert seen[0].model_id == ""
+    assert seen[0].model_id == "answered"
+    assert seen[0].provider_id == "openai"
