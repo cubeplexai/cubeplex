@@ -161,8 +161,14 @@ async def run_oneshot_llm(
             model=bound,
             operation=operation,
             metadata=metadata or None,
-        ):
-            return await _generate_direct(
+        ) as trace_session:
+            # Skipping the traced generate() also skips what it stashes on the
+            # run. The session stamps system/input/output onto the root span
+            # from these fields when it closes; without them `cubepi trace`
+            # shows a oneshot with blank content.
+            trace_run = getattr(trace_session, "_run", None)
+            _seed_trace_run(trace_run, system_prompt=system_prompt, messages=messages)
+            text, response = await _generate_direct(
                 bound,
                 messages=messages,
                 system_prompt=system_prompt,
@@ -172,8 +178,11 @@ async def run_oneshot_llm(
                 on_usage=on_usage,
                 reasoning_off=reasoning_off,
             )
+            if text and trace_run is not None:
+                trace_run.output_messages = [response]
+            return text
 
-    return await _generate_direct(
+    text, _response = await _generate_direct(
         bound,
         messages=messages,
         system_prompt=system_prompt,
@@ -183,6 +192,16 @@ async def run_oneshot_llm(
         on_usage=on_usage,
         reasoning_off=reasoning_off,
     )
+    return text
+
+
+def _seed_trace_run(run: Any, *, system_prompt: str, messages: list[Any]) -> None:
+    """Mirror what cubeloop's traced generate() records before the call."""
+    if run is None:
+        return
+    run.transcript = list(messages)
+    run.input_messages = list(messages)
+    run.system_prompt = system_prompt
 
 
 async def _generate_direct(
@@ -195,8 +214,8 @@ async def _generate_direct(
     metadata: Mapping[str, str],
     on_usage: Callable[[OneshotUsage], Awaitable[None]] | None,
     reasoning_off: bool,
-) -> str:
-    """One completion without a trace session. Reasoning can be forced off."""
+) -> tuple[str, Any]:
+    """One completion and the provider response. Reasoning can be forced off."""
     from cubeloop.providers.base import ReasoningControl, StreamOptions
 
     abort = asyncio.Event()
@@ -234,4 +253,4 @@ async def _generate_direct(
             metadata=metadata,
         ),
     )
-    return response_text(response)
+    return response_text(response), response

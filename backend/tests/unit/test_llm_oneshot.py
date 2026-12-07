@@ -175,3 +175,52 @@ async def test_missing_spec_id_does_not_fail_usage_extraction() -> None:
     assert text == "title"
     assert seen[0].model_id == "answered"
     assert seen[0].provider_id == "openai"
+
+
+@pytest.mark.asyncio
+async def test_traced_call_keeps_prompt_and_reply_on_the_root_span() -> None:
+    """``cubepi trace ls`` reads input/output off the root span. The direct path
+    must still put them there, or artifact chat traces show blank content."""
+    from cubeloop.providers.base import AssistantMessage, TextContent
+    from cubeloop.tracing import Tracer
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    exporter = InMemorySpanExporter()
+    tracer = Tracer(exporters=[exporter], record_content=True, atexit_flush=False)
+    bound = _Bound()
+    bound.provider = object()  # type: ignore[attr-defined]  # not a BaseProvider: no listeners
+
+    async def _reply(**kwargs: Any) -> AssistantMessage:
+        bound.calls.append(kwargs)
+        return AssistantMessage(content=[TextContent(text="title")])
+
+    bound.generate = _reply  # type: ignore[method-assign]
+
+    async def _load(session: Any, org_id: str, backend: Any) -> object:
+        del session, org_id, backend
+        return object()
+
+    try:
+        text = await run_oneshot_llm(
+            session=None,  # type: ignore[arg-type]
+            org_id="org",
+            encryption_backend=None,  # type: ignore[arg-type]
+            load_llm_snapshot=_load,
+            resolve_preset=lambda snap, preset: object(),
+            build_chain_model=lambda snap, resolved: bound,
+            preset=None,
+            system_prompt="be brief",
+            user_prompt="summarize the page",
+            max_output_tokens=32,
+            operation="artifact_chat",
+            tracer=tracer,
+        )
+    finally:
+        await tracer.shutdown()
+
+    assert text == "title"
+    (root,) = [s for s in exporter.get_finished_spans() if s.parent is None]
+    attrs = dict(root.attributes or {})
+    assert "be brief" in str(attrs["gen_ai.system_instructions"])
+    assert "summarize the page" in str(attrs["gen_ai.input.messages"])
+    assert "title" in str(attrs["gen_ai.output.messages"])
