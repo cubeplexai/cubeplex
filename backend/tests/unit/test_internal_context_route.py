@@ -83,7 +83,7 @@ def _row_with_deadline(deadline: datetime | None) -> SimpleNamespace:
     return SimpleNamespace(monitor_deadline_at=deadline)
 
 
-def _command() -> CommandNonce:
+def _command(**overrides: Any) -> CommandNonce:
     return CommandNonce(
         nonce="nonce",
         command_id="cmd_1",
@@ -94,6 +94,7 @@ def _command() -> CommandNonce:
         user_id="usr_1",
         run_id="run_1",
         status="running",
+        **overrides,
     )
 
 
@@ -652,3 +653,52 @@ def test_tool_timeout_is_the_shorter_of_the_cap_and_the_deadline(monkeypatch) ->
     # The nonce itself has no deadline. Without the command row, the cap applies.
     assert _tool_timeout_seconds(command) == 30
     assert _tool_timeout_seconds(command, _row_with_deadline(None)) == 30
+
+
+def test_execute_nonce_deadline_bounds_both_tool_and_llm_timeouts(monkeypatch) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from cubeplex.api.routes.internal_context import _llm_timeout_seconds, _tool_timeout_seconds
+
+    monkeypatch.setattr(
+        "cubeplex.api.routes.internal_context.config.get",
+        lambda key, default=None: (
+            30
+            if key in {"codemode.tool_timeout_seconds", "codemode.llm_timeout_seconds"}
+            else default
+        ),
+    )
+    soon = (datetime.now(UTC) + timedelta(seconds=6)).isoformat()
+    command = _command(deadline_at=soon)
+    execute_row = _row_with_deadline(None)
+    assert 0 < _tool_timeout_seconds(command, execute_row) <= 6
+    assert 0 < _llm_timeout_seconds(command, execute_row) <= 6
+
+
+@pytest.mark.asyncio
+async def test_llm_dispatch_clamps_timeout_to_command_deadline(monkeypatch) -> None:
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+
+    from cubeplex.api.routes.internal_context import ContextDispatchRequest, _llm
+    from cubeplex.cache import RedisHandle
+
+    seen: list[float] = []
+
+    async def fake_dispatch(context, name, args, *, redis, policy):
+        del context, name, args, redis
+        seen.append(policy.timeout_seconds)
+        return {"text": "ok"}
+
+    async def _noop(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr("cubeplex.api.routes.internal_context.dispatch", fake_dispatch)
+    monkeypatch.setattr("cubeplex.api.routes.internal_context.record_nested_step", _noop)
+    soon = (datetime.now(UTC) + timedelta(seconds=4)).isoformat()
+    command = _command(deadline_at=soon)
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()))
+    body = ContextDispatchRequest(action="llm_generate", arguments={"prompt": "hi"})
+    await _llm(request, object(), RedisHandle(client=object(), key_prefix="p"), command, body, None)
+    assert len(seen) == 1
+    assert 0 < seen[0] <= 4

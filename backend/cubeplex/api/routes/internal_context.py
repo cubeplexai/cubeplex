@@ -69,31 +69,62 @@ def _authenticator(request: Request) -> SidecarAuthenticator:
 
 
 _DEFAULT_TOOL_TIMEOUT_SECONDS = 30.0
+_DEFAULT_LLM_TIMEOUT_SECONDS = 30.0
 
 
 def _tool_is_allowed(name: str) -> bool:
     return tool_allowed(name)
 
 
-def _tool_timeout_seconds(command: Any, row: Any | None = None) -> float:
-    """The shorter of the per-call cap and the command row's remaining deadline.
+def _command_deadline(command: Any, row: Any | None = None) -> datetime | None:
+    """Resolve the command's deadline from the DB row or the command nonce."""
+    raw = getattr(row, "monitor_deadline_at", None) if row is not None else None
+    if raw is None:
+        raw = getattr(command, "monitor_deadline_at", None) or getattr(command, "deadline_at", None)
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        if not raw:
+            return None
+        try:
+            deadline = datetime.fromisoformat(raw)
+        except ValueError:
+            return None
+    elif isinstance(raw, datetime):
+        deadline = raw
+    else:
+        return None
+    if deadline.tzinfo is None:
+        return deadline.replace(tzinfo=UTC)
+    return deadline
 
-    A hung MCP server must not outlive the command that called it. The nonce
-    does not carry ``monitor_deadline_at``; that field lives on the
-    ``sandbox_commands`` row the route already loaded. When the row has no
-    deadline, the per-call cap still applies.
-    """
-    cap = float(config.get("codemode.tool_timeout_seconds", _DEFAULT_TOOL_TIMEOUT_SECONDS))
-    source = row if row is not None else command
-    deadline = getattr(source, "monitor_deadline_at", None)
+
+def _remaining_timeout_seconds(
+    command: Any,
+    row: Any | None = None,
+    *,
+    cap: float,
+) -> float:
+    """The shorter of ``cap`` and the command's remaining deadline."""
+    deadline = _command_deadline(command, row)
     if deadline is None:
         return cap
-    if getattr(deadline, "tzinfo", None) is None:
-        deadline = deadline.replace(tzinfo=UTC)
     remaining = float((deadline - datetime.now(UTC)).total_seconds())
     if remaining <= 0:
         return 0.0
     return min(cap, remaining)
+
+
+def _tool_timeout_seconds(command: Any, row: Any | None = None) -> float:
+    """The shorter of the per-call cap and the command's remaining deadline."""
+    cap = float(config.get("codemode.tool_timeout_seconds", _DEFAULT_TOOL_TIMEOUT_SECONDS))
+    return _remaining_timeout_seconds(command, row, cap=cap)
+
+
+def _llm_timeout_seconds(command: Any, row: Any | None = None) -> float:
+    """The shorter of the per-call cap and the command's remaining deadline."""
+    cap = float(config.get("codemode.llm_timeout_seconds", _DEFAULT_LLM_TIMEOUT_SECONDS))
+    return _remaining_timeout_seconds(command, row, cap=cap)
 
 
 def _tool_policy(command: Any, row: Any | None = None) -> DispatchPolicy:
@@ -348,7 +379,7 @@ async def context_dispatch(
 
     if body.action in {"tool_list", "tool_describe", "tool_call"}:
         return await _tools(request, command, body, redis, row)
-    return await _llm(request, session, redis, command, body)
+    return await _llm(request, session, redis, command, body, row)
 
 
 async def _tools(
@@ -465,6 +496,7 @@ async def _llm(
     redis: RedisHandle,
     command: Any,
     body: ContextDispatchRequest,
+    row: Any | None = None,
 ) -> ContextDispatchResponse:
     context = CallContext(
         org_id=command.org_id,
@@ -489,7 +521,7 @@ async def _llm(
             name,
             body.arguments,
             redis=redis,
-            policy=sandbox_policy(context, timeout_seconds=30),
+            policy=sandbox_policy(context, timeout_seconds=_llm_timeout_seconds(command, row)),
         )
     except KeyError:
         raise HTTPException(

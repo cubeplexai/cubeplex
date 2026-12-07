@@ -244,6 +244,7 @@ async def test_managed_command_nonce_follows_reserve_running_and_terminal() -> N
     assert reserved is not False
     stored = await load_command_nonce(redis, "cmd_1")
     assert stored is not None and stored.status == "starting"
+    assert stored.deadline_at is not None
     env = middleware.command_env("cmd_1")
     assert env is not None
     assert env["CUBEPLEX_COMMAND_ID"] == "cmd_1"
