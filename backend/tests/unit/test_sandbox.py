@@ -3576,3 +3576,139 @@ async def test_wait_for_tasks_rejects_parallel_tool_calls() -> None:
     assert override.is_error is True
     assert override.terminate is False
     assert "parallel" in override.content[0].text.lower()
+
+
+@pytest.mark.asyncio
+async def test_wait_for_tasks_terminates_immediately_when_assistant_message_has_text() -> None:
+    from cubeloop.agent.types import AfterToolCallContext, AgentContext, AgentToolResult
+    from cubeloop.providers.base import AssistantMessage, TextContent, ToolCall
+
+    sandbox = _make_sandbox()
+    mw = SandboxMiddleware(sandbox=sandbox)
+    wait_call = ToolCall(id="tc-wait", name="wait_for_tasks", arguments={"task_ids": ["bgt-1"]})
+    agent_ctx = AgentContext(
+        system_prompt="",
+        messages=[],
+        extra={"todos": [{"id": "t1", "content": "transfer", "status": "in_progress"}]},
+    )
+    mw._wait_task_validations["tc-wait"] = {"task_revisions": {"bgt-1": 1}}
+    ok_res = AgentToolResult(
+        content=[TextContent(text="Waiting for background task(s): bgt-1.")],
+        details={"status": "waiting", "task_ids": ["bgt-1"]},
+        terminate=False,
+    )
+
+    res = await mw.after_tool_call(
+        AfterToolCallContext(
+            assistant_message=AssistantMessage(
+                content=[TextContent(text="后台传输还在跑，我等它完成后继续。"), wait_call]
+            ),
+            tool_call=wait_call,
+            args={"task_ids": ["bgt-1"]},
+            result=ok_res,
+            is_error=False,
+            context=agent_ctx,
+        )
+    )
+    assert res is not None
+    assert res.terminate is True
+    assert res.is_error is False
+    assert agent_ctx.extra["todo_task_wait"]["task_ids"] == ["bgt-1"]
+
+
+@pytest.mark.asyncio
+async def test_wait_for_tasks_hard_stops_after_repeated_blocked_tool_turns() -> None:
+    from cubeloop.agent.types import (
+        AfterToolCallContext,
+        AgentContext,
+        AgentToolResult,
+        BeforeToolCallContext,
+        ShouldStopAfterTurnContext,
+    )
+    from cubeloop.providers.base import AssistantMessage, TextContent, ToolCall, UserMessage
+
+    sandbox = _make_sandbox()
+    mw = SandboxMiddleware(sandbox=sandbox)
+    wait_call = ToolCall(id="tc-wait", name="wait_for_tasks", arguments={"task_ids": ["bgt-1"]})
+    exec_call_1 = ToolCall(id="tc-exec-1", name="execute", arguments={"command": "ls"})
+    exec_call_2 = ToolCall(id="tc-exec-2", name="execute", arguments={"command": "ls"})
+    agent_ctx = AgentContext(system_prompt="", messages=[])
+    ok_res = AgentToolResult(
+        content=[TextContent(text="Waiting for background task(s): bgt-1.")],
+        details={"status": "waiting", "task_ids": ["bgt-1"]},
+        terminate=False,
+    )
+
+    wait_msg = AssistantMessage(content=[wait_call])
+    assert (
+        await mw.after_tool_call(
+            AfterToolCallContext(
+                assistant_message=wait_msg,
+                tool_call=wait_call,
+                args={"task_ids": ["bgt-1"]},
+                result=ok_res,
+                is_error=False,
+                context=agent_ctx,
+            )
+        )
+        is None
+    )
+    assert (
+        await mw.should_stop_after_turn(
+            ShouldStopAfterTurnContext(
+                message=wait_msg, tool_results=[], context=agent_ctx, new_messages=[]
+            )
+        )
+        is False
+    )
+
+    # First blocked tool turn: allow one follow-up turn so the model can reply with plain text.
+    msg_1 = AssistantMessage(content=[exec_call_1])
+    blocked_1 = await mw.before_tool_call(
+        BeforeToolCallContext(
+            assistant_message=msg_1,
+            tool_call=exec_call_1,
+            args={"command": "ls"},
+            context=agent_ctx,
+        )
+    )
+    assert blocked_1 is not None and blocked_1.block is True
+    assert (
+        await mw.should_stop_after_turn(
+            ShouldStopAfterTurnContext(
+                message=msg_1, tool_results=[], context=agent_ctx, new_messages=[]
+            )
+        )
+        is False
+    )
+
+    # Second blocked tool turn: model ignored the block; hard-stop the turn.
+    msg_2 = AssistantMessage(content=[exec_call_2])
+    blocked_2 = await mw.before_tool_call(
+        BeforeToolCallContext(
+            assistant_message=msg_2,
+            tool_call=exec_call_2,
+            args={"command": "ls"},
+            context=agent_ctx,
+        )
+    )
+    assert blocked_2 is not None and blocked_2.block is True
+    assert (
+        await mw.should_stop_after_turn(
+            ShouldStopAfterTurnContext(
+                message=msg_2, tool_results=[], context=agent_ctx, new_messages=[]
+            )
+        )
+        is True
+    )
+
+    # New user input resets the boundary and counter.
+    agent_ctx.messages.append(UserMessage(content=[TextContent(text="status?")]))
+    assert (
+        await mw.should_stop_after_turn(
+            ShouldStopAfterTurnContext(
+                message=msg_2, tool_results=[], context=agent_ctx, new_messages=[]
+            )
+        )
+        is False
+    )
