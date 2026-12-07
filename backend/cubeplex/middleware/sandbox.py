@@ -3183,6 +3183,9 @@ class SandboxMiddleware(Middleware):
         from cubeplex.services.context_bridge import CommandNonce, store_command_nonce
 
         nonce = secrets.token_urlsafe(32)
+        deadline_at = monitor_deadline_at
+        if deadline_at is None and timeout_seconds is not None and timeout_seconds > 0:
+            deadline_at = now + timedelta(seconds=timeout_seconds)
         await store_command_nonce(
             self._redis,
             CommandNonce(
@@ -3196,6 +3199,7 @@ class SandboxMiddleware(Middleware):
                 run_id=self.run_id or "",
                 status="starting",
                 tool_call_id=tool_call_id,
+                deadline_at=utc_isoformat(deadline_at) if deadline_at is not None else None,
             ),
             ttl_seconds=self._nonce_ttl(
                 timeout_seconds=timeout_seconds,

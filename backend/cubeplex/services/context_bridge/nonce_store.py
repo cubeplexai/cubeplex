@@ -30,6 +30,9 @@ class CommandNonce:
     # events join the chat card on this id. Empty on nonces written before
     # the field existed; those commands simply publish no nested steps.
     tool_call_id: str = ""
+    # UTC ISO-8601 deadline for execute or monitor commands, so internal context
+    # calls can clamp per-call timeouts to the command's remaining budget.
+    deadline_at: str | None = None
 
 
 def nonce_key(prefix: str, command_id: str) -> str:
@@ -49,6 +52,7 @@ def _payload(command: CommandNonce) -> dict[str, Any]:
         "status": command.status,
         "provider_ref": command.provider_ref,
         "tool_call_id": command.tool_call_id,
+        "deadline_at": command.deadline_at,
     }
 
 
@@ -72,6 +76,7 @@ def _parse(raw: str) -> CommandNonce | None:
     if not all(isinstance(value, str) and value for value in values):
         return None
     provider_ref = payload.get("provider_ref")
+    deadline_at = payload.get("deadline_at")
     return CommandNonce(
         nonce=values[0],
         command_id=values[1],
@@ -86,6 +91,7 @@ def _parse(raw: str) -> CommandNonce | None:
         tool_call_id=payload.get("tool_call_id")
         if isinstance(payload.get("tool_call_id"), str)
         else "",
+        deadline_at=deadline_at if isinstance(deadline_at, str) and deadline_at else None,
     )
 
 
@@ -141,6 +147,7 @@ async def mark_command_nonce_running(
         status="running",
         provider_ref=provider_ref,
         tool_call_id=command.tool_call_id,
+        deadline_at=command.deadline_at,
     )
     await redis.client.set(
         key,
