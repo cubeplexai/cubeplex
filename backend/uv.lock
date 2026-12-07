@@ -929,8 +929,8 @@ wheels = [
 
 [[package]]
 name = "cubeloop"
-version = "0.16.4"
-source = { git = "https://github.com/cubeplexai/cubeloop.git?rev=94068b365b81796812a7612a31b5bf93a89cfa4e#94068b365b81796812a7612a31b5bf93a89cfa4e" }
+version = "0.16.5"
+source = { git = "https://github.com/cubeplexai/cubeloop.git?rev=763f009ccd7d27d19c7ee5bf63a7af65e988274e#763f009ccd7d27d19c7ee5bf63a7af65e988274e" }
 dependencies = [
     { name = "anthropic" },
     { name = "openai" },
@@ -1044,7 +1044,7 @@ requires-dist = [
     { name = "click", specifier = ">=8.3.1" },
     { name = "croniter", specifier = ">=6.2.2" },
     { name = "cryptography", specifier = ">=50.0.0" },
-    { name = "cubeloop", extras = ["mcp", "postgres", "trace-cli", "tracing", "tracing-otlp"], git = "https://github.com/cubeplexai/cubeloop.git?rev=94068b365b81796812a7612a31b5bf93a89cfa4e" },
+    { name = "cubeloop", extras = ["mcp", "postgres", "trace-cli", "tracing", "tracing-otlp"], git = "https://github.com/cubeplexai/cubeloop.git?rev=763f009ccd7d27d19c7ee5bf63a7af65e988274e" },
     { name = "cubepod", specifier = ">=0.8.0" },
     { name = "dingtalk-stream", specifier = ">=0.24.3" },
     { name = "discord-py", specifier = ">=2.7.1" },

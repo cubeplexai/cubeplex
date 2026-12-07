@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NoReturn
 
 from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -152,96 +152,69 @@ async def run_oneshot_llm(
     metadata = dict(trace_metadata or {})
     messages = [UserMessage(content=[TextContent(text=user_prompt)])]
 
-    # The trace session stays open so the call is recorded, but the completion
-    # itself goes direct. cubeloop's traced generate() turns a provider error
-    # into RuntimeError and drops the response, which would hide a 429. The
-    # direct path also honours reasoning_off, which that traced generate() cannot.
+    options = _stream_options(reasoning_off)
     if tracer is not None:
+        from cubeloop.tracing import OneShotProviderError as TracedProviderError
+
         async with tracer.oneshot(
             model=bound,
             operation=operation,
             metadata=metadata or None,
         ) as trace_session:
-            # Skipping the traced generate() also skips what it stashes on the
-            # run. The session stamps system/input/output onto the root span
-            # from these fields when it closes; without them `cubepi trace`
-            # shows a oneshot with blank content.
-            trace_run = getattr(trace_session, "_run", None)
-            _seed_trace_run(trace_run, system_prompt=system_prompt, messages=messages)
-            text, response = await _generate_direct(
-                bound,
-                messages=messages,
-                system_prompt=system_prompt,
-                max_output_tokens=limit,
-                operation=operation,
-                metadata=metadata,
-                on_usage=on_usage,
-                reasoning_off=reasoning_off,
+            # generate_message() records system/input/output on the root span
+            # and hands back the full response, so usage and status survive.
+            try:
+                response = await trace_session.generate_message(
+                    system=system_prompt,
+                    messages=messages,
+                    max_output_tokens=limit,
+                    options=options,
+                )
+            except TracedProviderError as exc:
+                _raise_provider_error(exc.response, operation=operation)
+            return await _accept(
+                bound, response, operation=operation, metadata=metadata, on_usage=on_usage
             )
-            if text and trace_run is not None:
-                trace_run.output_messages = [response]
-            return text
 
-    text, _response = await _generate_direct(
+    response = await _generate_direct(
         bound,
         messages=messages,
         system_prompt=system_prompt,
         max_output_tokens=limit,
-        operation=operation,
-        metadata=metadata,
-        on_usage=on_usage,
-        reasoning_off=reasoning_off,
+        options=options,
     )
-    return text
+    if response.error_message is not None:
+        _raise_provider_error(response, operation=operation)
+    return await _accept(bound, response, operation=operation, metadata=metadata, on_usage=on_usage)
 
 
-def _seed_trace_run(run: Any, *, system_prompt: str, messages: list[Any]) -> None:
-    """Mirror what cubeloop's traced generate() records before the call."""
-    if run is None:
-        return
-    run.transcript = list(messages)
-    run.input_messages = list(messages)
-    run.system_prompt = system_prompt
+def _stream_options(reasoning_off: bool) -> Any:
+    from cubeloop.providers.base import ReasoningControl, StreamOptions
+
+    return StreamOptions(
+        signal=asyncio.Event(),
+        reasoning=ReasoningControl(mode="off") if reasoning_off else ReasoningControl(),
+    )
 
 
-async def _generate_direct(
+def _raise_provider_error(response: Any, *, operation: str) -> NoReturn:
+    logger.warning(
+        "oneshot provider error: operation={} status={} error={}",
+        operation,
+        getattr(response, "status_code", None),
+        response.error_message,
+    )
+    raise OneshotProviderError(response.error_message, response=response)
+
+
+async def _accept(
     bound: Any,
+    response: Any,
     *,
-    messages: list[Any],
-    system_prompt: str,
-    max_output_tokens: int,
     operation: str,
     metadata: Mapping[str, str],
     on_usage: Callable[[OneshotUsage], Awaitable[None]] | None,
-    reasoning_off: bool,
-) -> tuple[str, Any]:
-    """One completion and the provider response. Reasoning can be forced off."""
-    from cubeloop.providers.base import ReasoningControl, StreamOptions
-
-    abort = asyncio.Event()
-    options = StreamOptions(
-        signal=abort,
-        reasoning=ReasoningControl(mode="off") if reasoning_off else ReasoningControl(),
-    )
-    try:
-        response = await bound.generate(
-            messages=messages,
-            system_prompt=system_prompt,
-            options=options,
-            max_output_tokens=max_output_tokens,
-        )
-    except BaseException:
-        abort.set()
-        raise
-    if response.error_message is not None:
-        logger.warning(
-            "oneshot provider error: operation={} status={} error={}",
-            operation,
-            getattr(response, "status_code", None),
-            response.error_message,
-        )
-        raise OneshotProviderError(response.error_message, response=response)
-
+) -> str:
     provider_id, model_id = _model_identity(bound, response)
     await _emit_usage(
         on_usage,
@@ -253,4 +226,25 @@ async def _generate_direct(
             metadata=metadata,
         ),
     )
-    return response_text(response), response
+    return response_text(response)
+
+
+async def _generate_direct(
+    bound: Any,
+    *,
+    messages: list[Any],
+    system_prompt: str,
+    max_output_tokens: int,
+    options: Any,
+) -> Any:
+    """One untraced completion. A multi-model preset keeps its failover legs."""
+    try:
+        return await bound.generate(
+            messages=messages,
+            system_prompt=system_prompt,
+            options=options,
+            max_output_tokens=max_output_tokens,
+        )
+    except BaseException:
+        options.signal.set()
+        raise

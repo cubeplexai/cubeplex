@@ -161,15 +161,18 @@ class _FakeOneShotSession:
     async def __aexit__(self, *exc: Any) -> bool:
         return False
 
-    async def generate(self, **kwargs: Any) -> str:
+    async def generate_message(self, **kwargs: Any) -> AssistantMessage:
+        from cubeloop.tracing import OneShotProviderError
+
         response = await self._bound.generate(
             system_prompt=kwargs["system"],
             messages=kwargs["messages"],
             max_output_tokens=kwargs["max_output_tokens"],
+            options=kwargs.get("options"),
         )
         if response.error_message is not None:
-            raise RuntimeError(response.error_message)
-        return "".join(b.text for b in response.content if isinstance(b, TextContent))
+            raise OneShotProviderError(response.error_message, response=response)
+        return response
 
 
 class _FakeTracer:
