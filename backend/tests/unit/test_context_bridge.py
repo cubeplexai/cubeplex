@@ -106,6 +106,27 @@ async def test_agent_tool_is_called_with_validated_args() -> None:
     assert tool.seen == ("codemode", "pool")
 
 
+@pytest.mark.asyncio
+async def test_invalid_args_and_tool_errors_preserve_cause() -> None:
+    from cubeplex.services.call_bridge.types import CallFailed, CallInvalidInput
+
+    tool = _AgentTool()
+    with pytest.raises(CallInvalidInput):
+        await tool_call(SimpleNamespace(flat_tools=[tool]), tool.name, {})
+
+    async def _err_execute(_tc_id: str, _args: object) -> SimpleNamespace:
+        return SimpleNamespace(content=[SimpleNamespace(text="file not found")], is_error=True)
+
+    failing = SimpleNamespace(
+        name="read",
+        description="Read.",
+        parameters=_SearchArgs,
+        execute=_err_execute,
+    )
+    with pytest.raises(CallFailed, match="file not found"):
+        await tool_call(SimpleNamespace(flat_tools=[failing]), "read", {"query": "missing.txt"})
+
+
 class _Redis:
     def __init__(self) -> None:
         self.values: dict[str, str] = {}

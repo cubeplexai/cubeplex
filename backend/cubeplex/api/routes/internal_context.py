@@ -450,7 +450,7 @@ async def _dispatch_tool(
                 step_id=step_id,
                 summary=result,
             )
-    except (CallRateLimited, CallFailed) as exc:
+    except (CallRateLimited, CallFailed, CallInvalidInput) as exc:
         code, detail, headers = _llm_failure(exc)
         await _note_step(
             redis,

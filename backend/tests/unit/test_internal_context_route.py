@@ -702,3 +702,58 @@ async def test_llm_dispatch_clamps_timeout_to_command_deadline(monkeypatch) -> N
     await _llm(request, object(), RedisHandle(client=object(), key_prefix="p"), command, body, None)
     assert len(seen) == 1
     assert 0 < seen[0] <= 4
+
+
+@pytest.mark.asyncio
+async def test_tool_call_invalid_input_and_execution_errors_return_400_and_502(monkeypatch) -> None:
+    from fastapi import HTTPException
+
+    from cubeplex.api.routes.internal_context import ContextDispatchRequest, _dispatch_tool
+    from cubeplex.cache import RedisHandle
+    from cubeplex.services.call_bridge import CallFailed, CallInvalidInput
+
+    steps: list[tuple[str, str]] = []
+
+    async def fake_note(_redis, _cmd, *, kind, name, phase, step_id="", summary=""):
+        del kind, name
+        steps.append((phase, str(summary)))
+        return step_id or "step_1"
+
+    async def noop_limit(*_args, **_kwargs) -> None:
+        return None
+
+    monkeypatch.setattr("cubeplex.api.routes.internal_context._note_step", fake_note)
+    monkeypatch.setattr("cubeplex.api.routes.internal_context.enforce_rate_limit", noop_limit)
+    monkeypatch.setattr("cubeplex.api.routes.internal_context._tool_is_allowed", lambda _n: True)
+
+    async def raise_invalid(*_args, **_kwargs):
+        raise CallInvalidInput("missing path")
+
+    monkeypatch.setattr("cubeplex.api.routes.internal_context.tool_call", raise_invalid)
+    with pytest.raises(HTTPException) as bad:
+        await _dispatch_tool(
+            SimpleNamespace(flat_tools=[]),
+            ContextDispatchRequest(action="tool_call", tool_name="read", arguments={}),
+            _command(),
+            RedisHandle(client=object(), key_prefix="p"),
+        )
+    assert bad.value.status_code == 400
+    assert "missing path" in str(bad.value.detail)
+    assert steps[-1] == ("error", "missing path")
+
+    async def raise_failed(*_args, **_kwargs):
+        raise CallFailed("file not found")
+
+    monkeypatch.setattr("cubeplex.api.routes.internal_context.tool_call", raise_failed)
+    with pytest.raises(HTTPException) as err:
+        await _dispatch_tool(
+            SimpleNamespace(flat_tools=[]),
+            ContextDispatchRequest(
+                action="tool_call", tool_name="read", arguments={"path": "/missing"}
+            ),
+            _command(),
+            RedisHandle(client=object(), key_prefix="p"),
+        )
+    assert err.value.status_code == 502
+    assert "file not found" in str(err.value.detail)
+    assert steps[-1] == ("error", "file not found")

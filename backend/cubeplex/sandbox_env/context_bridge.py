@@ -14,6 +14,8 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from cubeplex.services.call_bridge.types import CallFailed, CallInvalidInput
+
 _NATIVE = frozenset({"read", "calculator", "datetime", "memory_search"})
 # MCP names are ``{slug}__{tool}``. slugify_for_namespace collapses
 # non-alphanumeric runs to a single underscore, and disambiguated slugs add
@@ -75,7 +77,7 @@ async def tool_call(registry: Any, name: str, arguments: dict[str, Any]) -> Any:
         try:
             parsed = parameters.model_validate(arguments)
         except Exception as exc:
-            raise ToolNotAllowed(name) from exc
+            raise CallInvalidInput(f"invalid arguments for {name}: {exc}") from exc
         # Real AgentTool handlers take (tool_call_id, model). A test double
         # whose parameters happen to be a model still takes the arguments
         # directly; the signature decides which.
@@ -129,5 +131,5 @@ def _plain(result: Any) -> Any:
         return result
     text = "".join(str(getattr(block, "text", "")) for block in content)
     if getattr(result, "is_error", False):
-        raise ToolNotAllowed(text or "tool failed")
+        raise CallFailed(text or "tool failed")
     return text
