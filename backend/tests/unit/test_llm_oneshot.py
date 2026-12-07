@@ -39,14 +39,20 @@ class _Bound:
 
 
 class _Session:
+    """Mirrors cubeloop's ``_OneShotSession.generate_message`` contract."""
+
     def __init__(self, bound: _Bound) -> None:
         self._bound = bound
-        self._run = SimpleNamespace(output_messages=[])
 
-    async def generate(self, **kwargs: Any) -> str:
-        response = await self._bound.generate(**kwargs)
-        self._run.output_messages = [response]
-        return response.content[0].text
+    async def generate_message(
+        self, *, system: str, messages: Any, max_output_tokens: int, options: Any
+    ) -> _Response:
+        return await self._bound.generate(
+            system_prompt=system,
+            messages=messages,
+            max_output_tokens=max_output_tokens,
+            options=options,
+        )
 
 
 class _Tracer:
@@ -108,7 +114,7 @@ async def test_reasoning_off_still_traces_and_records_usage(
 
 
 @pytest.mark.asyncio
-async def test_traced_generate_emits_usage_from_the_stashed_response() -> None:
+async def test_traced_generate_emits_usage_from_the_response() -> None:
     bound = _Bound()
     tracer = _Tracer(bound)
     seen: list[Any] = []
