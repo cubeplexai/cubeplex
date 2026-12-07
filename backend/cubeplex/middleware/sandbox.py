@@ -39,6 +39,7 @@ from cubeloop.agent.types import (
     AgentToolResult,
     BeforeToolCallContext,
     BeforeToolCallResult,
+    ShouldStopAfterTurnContext,
 )
 from cubeloop.hitl import HitlCancelled, HitlChannel, HitlTimedOut
 from cubeloop.middleware.base import Middleware
@@ -2407,6 +2408,7 @@ class SandboxMiddleware(Middleware):
         self._owner_id = f"run:{run_id}" if run_id else "run:local"
         self._lease_task: asyncio.Task[None] | None = None
         self._wait_for_tasks_boundary: tuple[str | None, str] | None = None
+        self._wait_for_tasks_blocked_turns: int = 0
         self._wait_task_validations: dict[str, dict[str, Any]] = {}
 
         caps = _sandbox_capabilities(sandbox)
@@ -2520,6 +2522,7 @@ class SandboxMiddleware(Middleware):
         """Hand off work once; task delivery starts a later run when needed."""
         del ctx, signal
         self._wait_for_tasks_boundary = None
+        self._wait_for_tasks_blocked_turns = 0
         self._wait_task_validations.clear()
         await self._release_managed_commands()
         return None
@@ -3314,6 +3317,7 @@ class SandboxMiddleware(Middleware):
                     ),
                 )
             self._wait_for_tasks_boundary = None
+            self._wait_for_tasks_blocked_turns = 0
         tool_name = getattr(ctx.tool_call, "name", None)
         if tool_name not in ("execute", "monitor"):
             return None
@@ -3407,6 +3411,7 @@ class SandboxMiddleware(Middleware):
 
                 boundary = _input_boundary(ctx.context)
                 self._wait_for_tasks_boundary = (ctx.context.run_id, boundary)
+                self._wait_for_tasks_blocked_turns = 0
                 todos = ctx.context.extra.get("todos")
                 details = ctx.result.details if isinstance(ctx.result.details, dict) else {}
                 task_ids = details.get("task_ids")
@@ -3427,6 +3432,16 @@ class SandboxMiddleware(Middleware):
                         validation=copy.deepcopy(wait_validation),
                     ).model_dump(mode="json")
                     ctx.context.extra["todo_task_wait_outcome"] = None
+                if any(
+                    isinstance(block, TextContent) and block.text.strip()
+                    for block in ctx.assistant_message.content
+                ):
+                    return AfterToolCallResult(
+                        content=ctx.result.content,
+                        details=ctx.result.details,
+                        is_error=False,
+                        terminate=True,
+                    )
             return None
         return AfterToolCallResult(
             content=[
@@ -3440,6 +3455,33 @@ class SandboxMiddleware(Middleware):
             is_error=True,
             terminate=False,
         )
+
+    async def should_stop_after_turn(
+        self,
+        ctx: AgentContext | ShouldStopAfterTurnContext,
+    ) -> bool:
+        """Hard-stop the run if the model keeps calling tools after ``wait_for_tasks``."""
+        if self._wait_for_tasks_boundary is None:
+            return False
+
+        from cubeloop.middleware.todo import _input_boundary
+
+        agent_ctx = ctx.context if isinstance(ctx, ShouldStopAfterTurnContext) else ctx
+        current_boundary = (agent_ctx.run_id, _input_boundary(agent_ctx))
+        if self._wait_for_tasks_boundary != current_boundary:
+            self._wait_for_tasks_boundary = None
+            self._wait_for_tasks_blocked_turns = 0
+            return False
+
+        message = ctx.message if isinstance(ctx, ShouldStopAfterTurnContext) else None
+        if message is not None and any(
+            isinstance(block, ToolCall) and block.name != "wait_for_tasks"
+            for block in message.content
+        ):
+            self._wait_for_tasks_blocked_turns += 1
+            return self._wait_for_tasks_blocked_turns >= 2
+
+        return False
 
     async def transform_system_prompt(
         self,
