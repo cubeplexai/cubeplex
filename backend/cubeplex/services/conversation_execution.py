@@ -8,11 +8,13 @@ from typing import Literal
 from uuid import uuid4
 
 from cubeloop.providers.base import ReasoningControl
+from loguru import logger
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col
 
+from cubeplex.llm.errors import UnknownPresetError
 from cubeplex.llm.resolver import parse_model_ref, resolve_model_preset
 from cubeplex.llm.snapshot import LLMSnapshot, ModelPreset
 from cubeplex.models.attachment import Attachment
@@ -1210,13 +1212,25 @@ class ConversationExecutionService:
                 self._validate_models(execution, snapshot)
             return AdmittedExecution(previous, execution, False)
 
-        preset = resolve_model_preset(snapshot, conversation.model_key)
+        used_fallback_preset = False
+        try:
+            preset = resolve_model_preset(snapshot, conversation.model_key)
+        except UnknownPresetError:
+            logger.warning(
+                "conversation {} preset {!r} not found during background notice {}; "
+                "falling back to org default preset",
+                conversation_id,
+                conversation.model_key,
+                notice_id,
+            )
+            preset = resolve_model_preset(snapshot, None)
+            used_fallback_preset = True
         execution = ResolvedExecution(
             model_key=preset.key,
             primary=preset.primary,
             fallbacks=preset.fallbacks,
             reasoning=ReasoningControl.model_validate(conversation.reasoning)
-            if conversation.reasoning is not None
+            if (conversation.reasoning is not None and not used_fallback_preset)
             else None,
             trigger="automated",
         )

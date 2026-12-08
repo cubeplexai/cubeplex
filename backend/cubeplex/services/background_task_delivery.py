@@ -18,7 +18,7 @@ from sqlmodel import col
 from uuid_utils import uuid7
 
 from cubeplex.agents.schemas import BackgroundTaskNotice
-from cubeplex.llm.errors import LLMConfigError
+from cubeplex.llm.errors import LLMConfigError, UnknownPresetError
 from cubeplex.models.background_task import (
     BackgroundTask,
     BackgroundTaskEvent,
@@ -384,6 +384,36 @@ class BackgroundTaskDeliveryService:
         event.owner_until = None
         event.revision += 1
         self._finish_fenced_admission(admission, now=now)
+        await self.session.flush()
+        return True
+
+    async def discard_unstartable(
+        self,
+        *,
+        notice_id: str,
+        owner_token: str,
+        reason: str,
+        now: datetime,
+    ) -> bool:
+        """Discard a claimed unbound notice that cannot be admitted (e.g. broken LLM config)."""
+        require_aware(now)
+        event = await self.session.get(
+            BackgroundTaskEvent, notice_id, with_for_update=True, populate_existing=True
+        )
+        if (
+            event is None
+            or event.org_id != self.org_id
+            or event.workspace_id != self.workspace_id
+            or event.state != BackgroundTaskEventState.claimed.value
+            or event.owner_token != owner_token
+            or event.delivery_attempt_id is not None
+        ):
+            return False
+        event.state = BackgroundTaskEventState.discarded.value
+        event.discard_reason = reason[:64]
+        event.owner_token = None
+        event.owner_until = None
+        event.revision += 1
         await self.session.flush()
         return True
 
@@ -767,6 +797,7 @@ class BackgroundTaskDeliveryCoordinator:
                 )
                 if active is None:
                     revoked = False
+                    unstartable_reason: str | None = None
                     try:
                         started = await self.run_manager.start_background_notice(
                             notice_id=claim.notice.notice_id,
@@ -779,9 +810,14 @@ class BackgroundTaskDeliveryCoordinator:
                         started = False
                     except LLMConfigError as exc:
                         logger.warning(
-                            "background task notice {} skipped due to LLM config error: {}",
+                            "background task notice {} discarded due to LLM config error: {}",
                             claim.notice.notice_id,
                             exc,
+                        )
+                        unstartable_reason = (
+                            "unknown_preset"
+                            if isinstance(exc, UnknownPresetError)
+                            else "llm_config_error"
                         )
                         started = False
                     except (LookupError, RuntimeError):
@@ -799,6 +835,19 @@ class BackgroundTaskDeliveryCoordinator:
                                 ).discard_stopped_unbound_initial(
                                     notice_id=claim.notice.notice_id,
                                     owner_token=self.owner_token,
+                                    now=now,
+                                )
+                                await session.commit()
+                        elif unstartable_reason is not None:
+                            async with self.session_factory() as session:
+                                settled = await BackgroundTaskDeliveryService(
+                                    session,
+                                    org_id=org_id,
+                                    workspace_id=workspace_id,
+                                ).discard_unstartable(
+                                    notice_id=claim.notice.notice_id,
+                                    owner_token=self.owner_token,
+                                    reason=unstartable_reason,
                                     now=now,
                                 )
                                 await session.commit()

@@ -1910,7 +1910,7 @@ async def test_retry_locks_existing_admission_before_notice(
 
 
 @pytest.mark.asyncio
-async def test_delivery_coordinator_skips_unknown_preset_without_crashing_tick(
+async def test_delivery_coordinator_discards_unstartable_llm_config_error(
     db_session: AsyncSession,
     reservation_context: ReservationContext,
 ) -> None:
@@ -1941,5 +1941,65 @@ async def test_delivery_coordinator_skips_unknown_preset_without_crashing_tick(
     assert routed == []
     fake_rm.start_background_notice.assert_awaited_once()
     await db_session.refresh(event)
-    assert event.state == "pending"
+    assert event.state == "discarded"
+    assert event.discard_reason == "unknown_preset"
     assert event.owner_token is None
+
+    # Subsequent ticks must not re-claim or retry the discarded notice.
+    routed_again = await coordinator.deliver_once(
+        now=NOW + timedelta(seconds=20),
+        lease_until=NOW + timedelta(seconds=80),
+    )
+    assert routed_again == []
+    assert fake_rm.start_background_notice.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_admit_background_notice_falls_back_to_default_preset_when_unknown(
+    db_session: AsyncSession,
+    reservation_context: ReservationContext,
+) -> None:
+    event = await _event(db_session, reservation_context, readiness="ready")
+    conversation = await db_session.get(Conversation, event.conversation_id)
+    assert conversation is not None
+    conversation.model_key = "deleted-preset"
+    conversation.reasoning = {"mode": "on", "effort": "high", "summary": "auto"}
+    await db_session.commit()
+
+    delivery = BackgroundTaskDeliveryService(
+        db_session,
+        org_id=event.org_id,
+        workspace_id=event.workspace_id,
+    )
+    claims = await delivery.claim_ready(
+        owner_token="worker-fallback",
+        now=NOW + timedelta(seconds=5),
+        owner_until=NOW + timedelta(seconds=65),
+    )
+    assert len(claims) == 1
+    await db_session.commit()
+
+    snap = snapshot()
+    default_preset = next(p for p in snap.model_presets if p.is_default)
+    task = await db_session.get(BackgroundTask, event.task_id)
+    assert task is not None
+
+    admitted = await ConversationExecutionService(
+        db_session,
+        org_id=event.org_id,
+        workspace_id=event.workspace_id,
+    ).admit_background_notice(
+        conversation_id=event.conversation_id,
+        actor_user_id=task.started_by_user_id,
+        notice_id=event.id,
+        owner_token="worker-fallback",
+        execution_generation=event.execution_generation,
+        intent=UserMessageIntent(content="Background task completed"),
+        snapshot=snap,
+        now=NOW + timedelta(seconds=6),
+    )
+    await db_session.commit()
+
+    assert admitted.execution.model_key == default_preset.key
+    assert admitted.execution.primary == default_preset.primary
+    assert admitted.execution.reasoning is None
