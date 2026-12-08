@@ -47,11 +47,16 @@ from cubeloop.providers.base import (
     UserMessage,
 )
 
+from cubeplex.streams.execution_adapter import MAX_EVENT_BYTES, json_size
+
 # cubeloop's deferred dispatcher exposes this tool name to the model. Matches
 # ``DISPATCH_TOOL_NAME`` in cubeloop.deferred._dispatch_tool; pinned by string
 # because it's a wire contract — changing it requires coordinated updates on
 # both sides.
 _DEFERRED_DISPATCH_TOOL_NAME = "deferred_tool_call"
+# Leave headroom for the outer ToolResultEvent wrapper (timestamp, agent_id, data).
+_TOOL_RESULT_SSE_BUDGET = MAX_EVENT_BYTES - 1024
+_TOOL_RESULT_TRUNCATED_SUFFIX = "\n\n[truncated: tool output exceeded 1 MiB SSE event limit]"
 
 
 def _stringify_tool_result(result: Any) -> tuple[str, Any]:
@@ -72,10 +77,12 @@ def _stringify_tool_result(result: Any) -> tuple[str, Any]:
         # CitationMiddleware rewrites .content to 【N-M】-marked chunk text for
         # the LLM and stashes the pre-rewrite raw output in
         # details["original_content"] so the frontend preview can still parse
-        # the original (e.g. JSON for web_search). Prefer it when present.
+        # the original (e.g. JSON for web_search). Prefer it when present and
+        # omit the duplicate from SSE `details` (DB persistence keeps it).
         details = result.details
         if isinstance(details, dict) and isinstance(details.get("original_content"), str):
-            return details["original_content"], details
+            sse_details = {k: v for k, v in details.items() if k != "original_content"}
+            return details["original_content"], sse_details or None
         text = "".join(b.text for b in result.content if isinstance(b, TextContent))
         return text, details
     if isinstance(result, str):
@@ -83,6 +90,51 @@ def _stringify_tool_result(result: Any) -> tuple[str, Any]:
     if result is None:
         return "", None
     return str(result), None
+
+
+def _fit_tool_result_event(item: dict[str, Any]) -> dict[str, Any]:
+    """Keep a projected tool_result SSE dict within the 1 MiB event budget."""
+    if json_size(item) <= _TOOL_RESULT_SSE_BUDGET:
+        return item
+
+    details = item.get("details")
+    if isinstance(details, dict) and "citations" in details:
+        # Citations are already streamed individually via CitationMiddleware's queue.
+        trimmed_details = {k: v for k, v in details.items() if k != "citations"}
+        item["details"] = trimmed_details or None
+        if json_size(item) <= _TOOL_RESULT_SSE_BUDGET:
+            return item
+
+    if item.get("details") is not None:
+        if isinstance(item.get("details"), dict):
+            timing = {
+                k: v
+                for k, v in item["details"].items()
+                if k in ("tool_started_at", "tool_ended_at")
+            }
+            item["details"] = timing or None
+            if json_size(item) <= _TOOL_RESULT_SSE_BUDGET:
+                return item
+        item["details"] = None
+        if json_size(item) <= _TOOL_RESULT_SSE_BUDGET:
+            return item
+
+    text = item.get("result", "")
+    if not isinstance(text, str):
+        text = str(text)
+    lo, hi = 0, len(text)
+    best = ""
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = text[:mid] + _TOOL_RESULT_TRUNCATED_SUFFIX
+        item["result"] = candidate
+        if json_size(item) <= _TOOL_RESULT_SSE_BUDGET:
+            best = candidate
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    item["result"] = best if best else _TOOL_RESULT_TRUNCATED_SUFFIX
+    return item
 
 
 _ARTIFACT_PRODUCING_TOOLS = frozenset({"save_artifact", "generate_image"})
@@ -552,26 +604,30 @@ def _convert_terminal_agent_event(evt: AgentEvent) -> list[dict[str, Any]]:
     if isinstance(evt, ToolExecutionUpdateEvent):
         text, details = _stringify_tool_result(evt.partial_result)
         return [
-            {
-                "type": "tool_result",
-                "tool_call_id": evt.tool_call_id,
-                "name": evt.tool_name,
-                "result": text,
-                "details": details,
-                "is_error": False,
-            }
+            _fit_tool_result_event(
+                {
+                    "type": "tool_result",
+                    "tool_call_id": evt.tool_call_id,
+                    "name": evt.tool_name,
+                    "result": text,
+                    "details": details,
+                    "is_error": False,
+                }
+            )
         ]
     if isinstance(evt, ToolExecutionEndEvent):
         text, details = _stringify_tool_result(evt.result)
         out: list[dict[str, Any]] = [
-            {
-                "type": "tool_result",
-                "tool_call_id": evt.tool_call_id,
-                "name": evt.tool_name,
-                "result": text,
-                "details": details,
-                "is_error": evt.is_error,
-            }
+            _fit_tool_result_event(
+                {
+                    "type": "tool_result",
+                    "tool_call_id": evt.tool_call_id,
+                    "name": evt.tool_name,
+                    "result": text,
+                    "details": details,
+                    "is_error": evt.is_error,
+                }
+            )
         ]
         artifact_event = _artifact_event_from_tool_result(evt.tool_name, evt.is_error, text)
         if artifact_event is not None:
