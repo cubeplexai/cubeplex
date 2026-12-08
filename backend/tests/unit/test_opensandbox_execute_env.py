@@ -350,6 +350,24 @@ async def test_upload_chowns_nested_workdir_parents_only() -> None:
 
 
 @pytest.mark.asyncio
+async def test_upload_chowns_relative_nested_parents() -> None:
+    """Relative paths expand intermediate parent dirs without leaving workdir."""
+    backend, _ = _make_backend()
+
+    await backend.upload([("rel/nested/file.txt", b"hi"), ("../escape.txt", b"no")])
+
+    calls = backend._test_run_calls  # type: ignore[attr-defined]
+    assert len(calls) == 1
+    cmd, opts = calls[0]
+    assert (
+        cmd
+        == "chown 1000:1000 rel rel/nested rel/nested/file.txt ../escape.txt 2>/dev/null || true"
+    )
+    assert opts is not None
+    assert opts.uid is None
+
+
+@pytest.mark.asyncio
 async def test_ensure_workspace_owner_chowns_mount_point_only() -> None:
     """Create-time fix: chown the workdir, not a recursive tree walk."""
     backend, _ = _make_backend()
