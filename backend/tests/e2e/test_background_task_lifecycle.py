@@ -529,3 +529,53 @@ async def test_transient_observation_failure_remains_inflight_and_preserves_term
         message="provider unavailable",
     )
     assert item.task.state == "succeeded" and item.command.exit_code == 0
+
+
+async def test_terminal_task_log_retry_stops_after_retry_window(
+    db_session: AsyncSession, reservation_context: ReservationContext
+) -> None:
+    from datetime import timedelta
+
+    item = await reserve(db_session, reservation_context)
+    token = item.task.owner_token
+    await service(db_session).record_observation(
+        task_id=item.task.id,
+        owner_token=token,
+        now=NOW,
+        snapshot=ProcessSnapshot(status="exited", exit_code=0),
+        log_state="retrying",
+    )
+    assert item.task.state == "succeeded" and item.command.log_state == "retrying"
+
+    # Before the retry window elapses, log_state stays retrying.
+    t5 = NOW + timedelta(minutes=5)
+    assert await service(db_session).claim_task(
+        task_id=item.task.id,
+        owner_token="worker-5m",
+        now=t5,
+        owner_until=t5 + timedelta(seconds=30),
+    )
+    await service(db_session).record_observation_failure(
+        task_id=item.task.id,
+        owner_token="worker-5m",
+        now=t5,
+        message="original sandbox instance is transitional",
+    )
+    assert item.command.log_state == "retrying"
+
+    # Once the retry window elapses, log_state transitions to unavailable.
+    t15 = NOW + timedelta(minutes=15)
+    assert await service(db_session).claim_task(
+        task_id=item.task.id,
+        owner_token="worker-15m",
+        now=t15,
+        owner_until=t15 + timedelta(seconds=30),
+    )
+    await service(db_session).record_observation_failure(
+        task_id=item.task.id,
+        owner_token="worker-15m",
+        now=t15,
+        message="original sandbox instance is transitional",
+    )
+    assert item.command.log_state == "unavailable"
+    assert item.task.result_unavailable_reason == "original sandbox instance is transitional"
