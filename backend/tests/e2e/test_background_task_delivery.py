@@ -1907,3 +1907,39 @@ async def test_retry_locks_existing_admission_before_notice(
     retried = await retry_task
     assert retried.admission.id == admitted.admission.id
     assert claim.input_id == event.id
+
+
+@pytest.mark.asyncio
+async def test_delivery_coordinator_skips_unknown_preset_without_crashing_tick(
+    db_session: AsyncSession,
+    reservation_context: ReservationContext,
+) -> None:
+    from cubeplex.llm.errors import UnknownPresetError
+
+    event = await _event(db_session, reservation_context, readiness="ready")
+    session_factory = async_sessionmaker(
+        bind=db_session.bind,
+        class_=AsyncSession,
+        expire_on_commit=False,
+    )
+    redis = fakeredis.aioredis.FakeRedis()
+    fake_rm = MagicMock()
+    fake_rm.start_background_notice = AsyncMock(side_effect=UnknownPresetError("nemotron"))
+
+    coordinator = BackgroundTaskDeliveryCoordinator(
+        session_factory=session_factory,
+        redis=redis,
+        redis_key_prefix="test-unknown-preset",
+        run_manager=fake_rm,
+    )
+
+    routed = await coordinator.deliver_once(
+        now=NOW + timedelta(seconds=5),
+        lease_until=NOW + timedelta(seconds=65),
+    )
+
+    assert routed == []
+    fake_rm.start_background_notice.assert_awaited_once()
+    await db_session.refresh(event)
+    assert event.state == "pending"
+    assert event.owner_token is None
