@@ -392,9 +392,9 @@ class SandboxManager:
     ) -> AsyncIterator[Sandbox]:
         """Attach only to the immutable instance recorded for a managed task."""
         async with self._session_factory() as session:
-            command = (
+            row = (
                 await session.execute(
-                    select(SandboxCommand)
+                    select(SandboxCommand, col(UserSandbox.sandbox_id))
                     .join(BackgroundTask, col(BackgroundTask.id) == col(SandboxCommand.task_id))
                     .join(UserSandbox, col(UserSandbox.id) == col(SandboxCommand.user_sandbox_id))
                     .where(
@@ -407,9 +407,10 @@ class SandboxManager:
                         col(UserSandbox.workspace_id) == workspace_id,
                     )
                 )
-            ).scalar_one_or_none()
-            if command is None:
+            ).one_or_none()
+            if row is None:
                 raise LookupError("command not found")
+            command, current_sandbox_id = row
             instance_id, provider_name = command.sandbox_instance_id, command.provider
         if not instance_id:
             raise SandboxError("original command instance is unknown")
@@ -424,6 +425,7 @@ class SandboxManager:
         try:
             async with asyncio.timeout(10):
                 state = await provider.inspect_state(instance_id)
+                superseded = current_sandbox_id != instance_id
                 if (
                     state is None
                     or state in (ProviderInstanceState.FAILED, ProviderInstanceState.TERMINATED)
@@ -431,6 +433,7 @@ class SandboxManager:
                         state == ProviderInstanceState.PAUSED
                         and self._supports_pause_restart(provider)
                     )
+                    or (superseded and state != ProviderInstanceState.RUNNING)
                 ):
                     raise SandboxInstanceGoneError(instance_id)
                 if state != ProviderInstanceState.RUNNING:

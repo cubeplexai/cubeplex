@@ -188,3 +188,31 @@ async def test_local_driver_does_not_claim_cross_worker_recovery(
             command_id=item.command.id, org_id=DEFAULT_ORG_ID, workspace_id=DEFAULT_WS_ID
         ):
             pytest.fail("local process cannot be recovered on a new worker")
+
+
+async def test_superseded_transitional_instance_proves_environment_gone(
+    db_session: AsyncSession,
+    session_factory: async_sessionmaker[AsyncSession],
+    reservation_context: ReservationContext,
+    mock_encryption_backend: EncryptionBackend,
+    remote: tuple[MagicMock, MagicMock, AsyncMock],
+) -> None:
+    command_id = await remote_command(db_session, reservation_context)
+    sandbox = await db_session.get(UserSandbox, reservation_context.details.user_sandbox_id)
+    assert sandbox is not None
+    sandbox.sandbox_id = "replacement-instance"
+    await db_session.commit()
+    control, _, connection = remote
+    control.get_sandbox_info.return_value = SimpleNamespace(
+        status=SimpleNamespace(state="Creating")
+    )
+    manager = SandboxManager(session_factory, mock_encryption_backend)
+
+    with pytest.raises(SandboxInstanceGoneError):
+        async with manager.connect_command_instance(
+            command_id=command_id, org_id=DEFAULT_ORG_ID, workspace_id=DEFAULT_WS_ID
+        ):
+            pytest.fail("superseded transitional instance cannot be attached")
+
+    connection.assert_not_awaited()
+    control.close.assert_awaited_once()

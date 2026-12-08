@@ -1,7 +1,7 @@
 """Scoped lifecycle transitions; callers commit before any provider I/O."""
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Literal
 
 from sqlalchemy import select
@@ -31,6 +31,7 @@ from cubeplex.repositories.conversation import ConversationRepository
 from cubeplex.sandbox.base import ProcessSnapshot
 
 LogState = Literal["pending", "retrying", "complete", "unavailable"]
+TERMINAL_LOG_RETRY_WINDOW = timedelta(minutes=15)
 USER_STOP_REASONS = frozenset(
     {
         TaskStopReason.user_stop,
@@ -640,13 +641,23 @@ class BackgroundTaskLifecycle:
     async def record_observation_failure(
         self, *, task_id: str, owner_token: str, now: datetime, message: str
     ) -> None:
-        _, _, task, command = await self._lock_command_task(task_id)
+        conversation, _, task, command = await self._lock_command_task(task_id)
         self._require_owner(task, owner_token, now)
         if task.state not in TERMINAL_TASK_STATES:
             task.state = BackgroundTaskState.unknown.value
             if command.monitor_outcome is None:
                 task.result_summary = message[:4000]
             task.revision += 1
+        elif (
+            command.log_state in ("pending", "retrying")
+            and task.finished_at is not None
+            and now - task.finished_at >= TERMINAL_LOG_RETRY_WINDOW
+        ):
+            # Stop polling forever when a finished task's sandbox stays unreachable/transitional.
+            command.log_state = "unavailable"
+            task.result_unavailable_reason = message[:4000]
+            task.revision += 1
+            await self._ensure_completion(conversation, task, command, now)
         await self.session.flush()
 
     async def record_start_failed(
