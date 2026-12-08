@@ -430,6 +430,75 @@ def test_tool_result_prefers_details_original_content_for_sse() -> None:
     assert out[0]["details"]["citations"] == [{"citation_id": 1}]
 
 
+def test_tool_result_omits_duplicate_original_content_from_sse_details() -> None:
+    """SSE tool_result already carries original_content in `result`; duplicating
+    it in `details` wastes event budget without mutating the underlying result."""
+    payload = AgentToolResult(
+        content=[TextContent(text="【1-0】 chunk")],
+        details={
+            "citations": [{"citation_id": 1}],
+            "original_content": "raw text",
+            "tool_started_at": "2026-12-07T00:00:00Z",
+        },
+    )
+    evt = ToolExecutionEndEvent(
+        tool_call_id="tc-dup", tool_name="WebTools__web_fetch", result=payload
+    )
+    out = convert_agent_event_to_sse(evt)
+    assert out[0]["result"] == "raw text"
+    assert "original_content" not in out[0]["details"]
+    assert out[0]["details"]["citations"] == [{"citation_id": 1}]
+    assert out[0]["details"]["tool_started_at"] == "2026-12-07T00:00:00Z"
+    assert payload.details["original_content"] == "raw text"
+
+
+def test_tool_result_compacts_oversized_citation_payload_to_fit_event_budget() -> None:
+    """Large cited tool results (e.g. WebTools__web_fetch) must fit within
+    MAX_EVENT_BYTES by dropping redundant details.citations before truncating."""
+    from cubeplex.streams.execution_adapter import MAX_EVENT_BYTES, ensure_event_fits
+    from cubeplex.streams.run_manager import cubeloop_dict_to_agent_event
+
+    raw = "x" * 600_000
+    payload = AgentToolResult(
+        content=[TextContent(text=raw)],
+        details={
+            "citations": [{"citation_id": 1, "chunks": [{"chunk_index": 0, "content": raw}]}],
+            "original_content": raw,
+            "tool_started_at": "2026-12-07T00:00:00Z",
+        },
+    )
+    evt = ToolExecutionEndEvent(
+        tool_call_id="tc-big", tool_name="WebTools__web_fetch", result=payload
+    )
+    out = convert_agent_event_to_sse(evt)
+    assert out[0]["result"] == raw
+    assert out[0]["details"] == {"tool_started_at": "2026-12-07T00:00:00Z"}
+
+    sse_event = cubeloop_dict_to_agent_event(out[0], "2026-12-07T00:00:00Z")
+    assert sse_event is not None
+    ensure_event_fits(sse_event.model_dump())
+    assert len(sse_event.data["content"]) == 600_000
+    assert MAX_EVENT_BYTES == 1024 * 1024
+
+
+def test_tool_result_truncates_oversized_raw_output_to_fit_event_budget() -> None:
+    """Even without details, a tool result larger than MAX_EVENT_BYTES must be
+    truncated on the SSE projection rather than crashing the run."""
+    from cubeplex.streams.execution_adapter import ensure_event_fits
+    from cubeplex.streams.run_manager import cubeloop_dict_to_agent_event
+
+    huge = "y" * 1_500_000
+    payload = AgentToolResult(content=[TextContent(text=huge)])
+    evt = ToolExecutionEndEvent(
+        tool_call_id="tc-huge", tool_name="WebTools__web_fetch", result=payload
+    )
+    out = convert_agent_event_to_sse(evt)
+    sse_event = cubeloop_dict_to_agent_event(out[0], "2026-12-07T00:00:00Z")
+    assert sse_event is not None
+    ensure_event_fits(sse_event.model_dump())
+    assert "[truncated:" in sse_event.data["content"]
+
+
 # ---------------------------------------------------------------------------
 # convert_agent_event_to_sse — injected steer UserMessage → injected_message
 

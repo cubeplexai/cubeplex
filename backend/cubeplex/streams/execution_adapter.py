@@ -46,7 +46,8 @@ def host_projection_error(result: ExecutionResult) -> EventProjectionError | Non
     return None
 
 
-def _json_size(value: Any) -> int:
+def json_size(value: Any) -> int:
+    """Return the serialized UTF-8 JSON byte size of a projected event."""
     if hasattr(value, "model_dump"):
         value = value.model_dump(mode="json")
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str).encode())
@@ -54,7 +55,7 @@ def _json_size(value: Any) -> int:
 
 def ensure_event_fits(value: Any) -> None:
     """Reject one event before it can exceed the documented queue byte budget."""
-    size = _json_size(value)
+    size = json_size(value)
     if size > MAX_EVENT_BYTES:
         raise EventProjectionError(
             f"event is {size} bytes; maximum projected event size is {MAX_EVENT_BYTES}"
