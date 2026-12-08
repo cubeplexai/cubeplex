@@ -327,6 +327,29 @@ async def test_upload_chowns_by_uid() -> None:
 
 
 @pytest.mark.asyncio
+async def test_upload_chowns_nested_workdir_parents_only() -> None:
+    """Nested uploads under workdir chown intermediate dirs too, not workdir/outside."""
+    backend, _ = _make_backend()
+
+    await backend.upload(
+        [
+            ("/workspace/sub/dir/hello.txt", b"hi"),
+            ("/tmp/outside/other.txt", b"yo"),
+        ]
+    )
+
+    calls = backend._test_run_calls  # type: ignore[attr-defined]
+    assert len(calls) == 1
+    cmd, opts = calls[0]
+    assert (
+        cmd == "chown 1000:1000 /workspace/sub /workspace/sub/dir "
+        "/workspace/sub/dir/hello.txt /tmp/outside/other.txt 2>/dev/null || true"
+    )
+    assert opts is not None
+    assert opts.uid is None
+
+
+@pytest.mark.asyncio
 async def test_ensure_workspace_owner_chowns_mount_point_only() -> None:
     """Create-time fix: chown the workdir, not a recursive tree walk."""
     backend, _ = _make_backend()
