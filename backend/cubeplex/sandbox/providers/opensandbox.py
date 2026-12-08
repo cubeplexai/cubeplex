@@ -158,6 +158,37 @@ def _validate_required_setting(key: str, env_name: str) -> str:
     return validate_required_setting(key, env_name)
 
 
+def _chown_targets_for_upload(workdir: str, paths: list[str]) -> list[str]:
+    """Return *paths* plus any intermediate parent dirs strictly inside *workdir*."""
+    norm_work = posixpath.normpath(workdir)
+    targets: list[str] = []
+    seen: set[str] = set()
+
+    def _add(p: str) -> None:
+        if p not in seen:
+            seen.add(p)
+            targets.append(p)
+
+    for raw in paths:
+        if posixpath.isabs(raw):
+            norm = posixpath.normpath(raw)
+            rel = posixpath.relpath(norm, norm_work)
+            if rel != "." and not rel.startswith(".."):
+                cur = norm_work
+                for part in rel.split("/")[:-1]:
+                    cur = posixpath.join(cur, part)
+                    _add(cur)
+        else:
+            norm = posixpath.normpath(raw)
+            if norm != "." and not norm.startswith(".."):
+                cur = ""
+                for part in norm.split("/")[:-1]:
+                    cur = posixpath.join(cur, part) if cur else part
+                    _add(cur)
+        _add(raw)
+    return targets
+
+
 class OpenSandbox(PosixSandboxMixin):
     """Sandbox backed by a remote OpenSandbox container.
 
@@ -437,11 +468,12 @@ class OpenSandbox(PosixSandboxMixin):
             return result
 
     async def _chown_paths(self, paths: list[str]) -> None:
-        """Best-effort chown of paths to run_uid:run_gid (root only)."""
+        """Best-effort chown of paths (and new workdir subdirs) to run_uid:run_gid."""
         if self._run_uid is None or not paths:
             return
         gid = self._run_gid if self._run_gid is not None else self._run_uid
-        quoted = " ".join(shlex.quote(p) for p in paths)
+        targets = _chown_targets_for_upload(self._workdir, paths)
+        quoted = " ".join(shlex.quote(p) for p in targets)
         try:
             result = await self.execute(
                 f"chown {self._run_uid}:{gid} {quoted} 2>/dev/null || true",
