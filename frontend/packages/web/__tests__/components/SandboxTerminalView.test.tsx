@@ -1,5 +1,5 @@
-import { fireEvent, render, screen } from '@testing-library/react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { act, fireEvent, render, screen } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mockUseSandboxTerminal = vi.hoisted(() => vi.fn())
 const mockToastError = vi.hoisted(() => vi.fn())
@@ -15,7 +15,22 @@ vi.mock('sonner', () => ({ toast: { error: mockToastError } }))
 
 vi.stubGlobal('fetch', vi.fn())
 
-import { SandboxTerminalView } from '@/components/panel/sandbox/SandboxTerminalView'
+import {
+  SandboxTerminalView,
+  parsePanelTokenExpMs,
+} from '@/components/panel/sandbox/SandboxTerminalView'
+
+function makeJwtUrl(expSeconds: number): string {
+  const header = btoa(JSON.stringify({ alg: 'HS256', typ: 'JWT' }))
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '')
+  const payload = btoa(JSON.stringify({ sid: 'sbx-1', port: 7681, exp: expSeconds }))
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '')
+  return `https://panel.example/sandbox-panel/${header}.${payload}.sig/`
+}
 
 describe('SandboxTerminalView', () => {
   beforeEach(() => {
@@ -158,5 +173,102 @@ describe('SandboxTerminalView', () => {
         expect.objectContaining({ method: 'POST' }),
       )
     })
+  })
+})
+
+describe('SandboxTerminalView reconnect & keepalive', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    mockToastError.mockReset()
+    vi.mocked(fetch).mockReset()
+    vi.mocked(fetch).mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ items: [] }),
+    } as Response)
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('passes conversation_id to keepalive and shows Reconnect on 404', async () => {
+    const refresh = vi.fn().mockResolvedValue(undefined)
+    mockUseSandboxTerminal.mockReturnValue({
+      url: 'https://terminal.example/',
+      loading: false,
+      error: undefined,
+      refresh,
+    })
+    vi.mocked(fetch).mockImplementation(async (input) => {
+      const reqUrl =
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (reqUrl.includes('/browser/keepalive')) {
+        return { ok: false, status: 404 } as Response
+      }
+      return { ok: true, status: 200, json: async () => ({ items: [] }) } as Response
+    })
+
+    render(<SandboxTerminalView workspaceId="ws-1" conversationId="conv-1" />)
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000)
+    })
+
+    expect(fetch).toHaveBeenCalledWith(
+      '/api/v1/ws/ws-1/browser/keepalive?conversation_id=conv-1',
+      expect.objectContaining({ method: 'POST' }),
+    )
+    expect(screen.getByText('Terminal session disconnected.')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }))
+    expect(refresh).toHaveBeenCalledTimes(1)
+  })
+
+  it('shows token-expired banner when the panel JWT expires and reconnects on click', async () => {
+    const refresh = vi.fn().mockResolvedValue(undefined)
+    const expSec = Math.floor(Date.now() / 1000) + 10
+    const url = makeJwtUrl(expSec)
+    expect(parsePanelTokenExpMs(url)).toBe(expSec * 1000)
+
+    mockUseSandboxTerminal.mockReturnValue({
+      url,
+      loading: false,
+      error: undefined,
+      refresh,
+    })
+
+    render(<SandboxTerminalView workspaceId="ws-1" />)
+    expect(screen.queryByText(/Terminal token expired/)).not.toBeInTheDocument()
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_500)
+    })
+
+    expect(screen.getByText(/Terminal token expired/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }))
+    expect(refresh).toHaveBeenCalledTimes(1)
+  })
+
+  it('remounts the terminal iframe via refreshRef even when URL is unchanged', async () => {
+    const refresh = vi.fn().mockResolvedValue(undefined)
+    const refreshRef: { current: (() => Promise<unknown>) | null } = { current: null }
+    mockUseSandboxTerminal.mockReturnValue({
+      url: 'https://terminal.example/',
+      loading: false,
+      error: undefined,
+      refresh,
+    })
+
+    render(<SandboxTerminalView workspaceId="ws-1" refreshRef={refreshRef} />)
+    fireEvent.load(screen.getByTitle('Sandbox terminal'))
+    expect(screen.queryByText('Starting terminal…')).not.toBeInTheDocument()
+
+    await act(async () => {
+      await refreshRef.current?.()
+    })
+
+    expect(refresh).toHaveBeenCalledTimes(1)
+    expect(screen.getByText('Starting terminal…')).toBeInTheDocument()
   })
 })
