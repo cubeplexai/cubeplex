@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { RefreshCw } from 'lucide-react'
 import { useTranslations } from 'next-intl'
 import { createApiClient, listBackgroundTasks, stopBackgroundTask } from '@cubeplex/core'
@@ -19,6 +19,24 @@ const INFLIGHT_TASK_STATES = new Set<BackgroundTask['state']>([
   'waiting_input',
   'unknown',
 ])
+
+/** Decode the ``exp`` claim (ms) from a ``/sandbox-panel/<jwt>/`` URL, if present. */
+export function parsePanelTokenExpMs(url: string): number | null {
+  const match = /\/sandbox-panel\/([^/?#]+)/.exec(url)
+  if (!match) return null
+  const parts = match[1].split('.')
+  if (parts.length !== 3) return null
+  try {
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/')
+    const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), '=')
+    const payload = JSON.parse(atob(padded)) as { exp?: unknown }
+    return typeof payload.exp === 'number' && Number.isFinite(payload.exp)
+      ? payload.exp * 1000
+      : null
+  } catch {
+    return null
+  }
+}
 
 interface SandboxTerminalViewProps {
   workspaceId: string
@@ -56,26 +74,78 @@ export function SandboxTerminalView({
   refreshRef,
 }: SandboxTerminalViewProps) {
   const { url, loading, error, refresh } = useSandboxTerminal(workspaceId, true, conversationId)
+  const [frameKey, setFrameKey] = useState(0)
+  const [disconnectedUrl, setDisconnectedUrl] = useState<string | null>(null)
+  const [expiredUrl, setExpiredUrl] = useState<string | null>(null)
+
+  const sandboxGone = Boolean(url && disconnectedUrl === url)
+  const tokenExpired = Boolean(url && expiredUrl === url)
+  const expMs = useMemo(() => (url ? parsePanelTokenExpMs(url) : null), [url])
+
+  const handleRefresh = useCallback(async () => {
+    setDisconnectedUrl(null)
+    setExpiredUrl(null)
+    setFrameKey((k) => k + 1)
+    return refresh()
+  }, [refresh])
 
   useEffect(() => {
-    if (refreshRef) refreshRef.current = () => refresh()
+    if (refreshRef) refreshRef.current = () => handleRefresh()
     return () => {
       if (refreshRef) refreshRef.current = null
     }
-  }, [refreshRef, refresh])
+  }, [refreshRef, handleRefresh])
 
   useEffect(() => {
-    if (!url) return
-    const ping = () => {
-      void fetch(`/api/v1/ws/${workspaceId}/browser/keepalive`, {
-        method: 'POST',
-        credentials: 'include',
-        headers: csrfHeaders(),
-      }).catch(() => {})
+    if (!url || sandboxGone) return
+    let cancelled = false
+    const convQs = conversationId ? `?conversation_id=${encodeURIComponent(conversationId)}` : ''
+    const ping = async () => {
+      try {
+        const res = await fetch(`/api/v1/ws/${workspaceId}/browser/keepalive${convQs}`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: csrfHeaders(),
+        })
+        if (!cancelled && res.status === 404) {
+          setDisconnectedUrl(url)
+        }
+      } catch {
+        // Transient network error — keep trying on next interval.
+      }
     }
-    const id = setInterval(ping, KEEPALIVE_MS)
-    return () => clearInterval(id)
-  }, [workspaceId, url])
+    const id = setInterval(() => void ping(), KEEPALIVE_MS)
+    return () => {
+      cancelled = true
+      clearInterval(id)
+    }
+  }, [workspaceId, url, conversationId, sandboxGone])
+
+  useEffect(() => {
+    if (!url || expMs === null) return
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const checkExpiry = () => {
+      const remaining = expMs - Date.now()
+      if (remaining <= 0) {
+        setExpiredUrl(url)
+        return
+      }
+      // Cap single setTimeout delay to 2^31 - 1 ms (~24.8 days) and re-check on
+      // focus/visibilitychange in case the tab slept past expMs.
+      timer = setTimeout(checkExpiry, Math.min(remaining, 0x7fffffff))
+    }
+    checkExpiry()
+    const onWake = () => {
+      if (Date.now() >= expMs) setExpiredUrl(url)
+    }
+    window.addEventListener('focus', onWake)
+    document.addEventListener('visibilitychange', onWake)
+    return () => {
+      if (timer) clearTimeout(timer)
+      window.removeEventListener('focus', onWake)
+      document.removeEventListener('visibilitychange', onWake)
+    }
+  }, [url, expMs])
 
   let terminal: React.ReactNode = null
   if (loading) {
@@ -94,14 +164,53 @@ export function SandboxTerminalView({
           justify-center gap-3 text-sm"
       >
         <p className="text-destructive">Could not start terminal. {error.message}</p>
-        <Button type="button" onClick={() => refresh()} variant="outline" size="sm">
+        <Button type="button" onClick={() => void handleRefresh()} variant="outline" size="sm">
           <RefreshCw className="size-3" />
           Retry
         </Button>
       </div>
     )
+  } else if (sandboxGone) {
+    terminal = (
+      <div
+        className="flex h-full flex-col items-center justify-center gap-3
+          bg-black text-sm text-white/80"
+      >
+        <p>Terminal session disconnected.</p>
+        <Button
+          type="button"
+          onClick={() => void handleRefresh()}
+          variant="outline"
+          size="sm"
+          autoFocus
+        >
+          <RefreshCw className="size-3" />
+          Reconnect
+        </Button>
+      </div>
+    )
   } else if (url) {
-    terminal = <TerminalFrame url={url} />
+    terminal = (
+      <div className="relative flex h-full flex-col">
+        {tokenExpired && (
+          <div
+            className="flex items-center justify-between gap-2 border-b
+              border-border bg-muted/60 px-3 py-1.5 text-xs"
+          >
+            <span className="text-muted-foreground">
+              Terminal token expired. Reconnect if the session is unresponsive.
+            </span>
+            <Button type="button" onClick={() => void handleRefresh()} variant="outline" size="xs">
+              <RefreshCw className="size-3" />
+              Reconnect
+            </Button>
+          </div>
+        )}
+        <div className="min-h-0 flex-1">
+          <TerminalFrame key={`${url}-${frameKey}`} url={url} />
+        </div>
+      </div>
+    )
   }
 
   return (
