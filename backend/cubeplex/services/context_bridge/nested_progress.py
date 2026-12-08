@@ -236,6 +236,8 @@ def registered_redis_handle(client: Any | None = None) -> RedisHandle | None:
     from cubeplex.cache import RedisHandle as Handle
     from cubeplex.cache import get_redis, get_redis_key_prefix
 
+    if isinstance(client, Handle):
+        return client
     prefix = get_redis_key_prefix()
     if not prefix:
         return None

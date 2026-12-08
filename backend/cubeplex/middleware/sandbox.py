@@ -1853,11 +1853,12 @@ def _make_wait_for_tasks_tool(
             content=[
                 TextContent(
                     text=(
-                        f"Waiting for background task(s): {', '.join(ids)}. "
-                        "This turn is suspended and will resume automatically when a "
-                        "completion notice arrives. Do not call any more tools; reply to "
-                        "the user with a brief status update explaining what is running "
-                        "in the background and that you will continue once it finishes."
+                        f"Wait registered for background task(s): {', '.join(ids)}. "
+                        "This turn is now suspended and will resume automatically when a "
+                        "completion notice arrives. Do NOT call wait_for_tasks or any other "
+                        "tool again; reply to the user with a brief plain-text status "
+                        "update explaining what is running in the background and that you "
+                        "will continue once it finishes."
                     )
                 )
             ],
@@ -2408,6 +2409,8 @@ class SandboxMiddleware(Middleware):
         self._owner_id = f"run:{run_id}" if run_id else "run:local"
         self._lease_task: asyncio.Task[None] | None = None
         self._wait_for_tasks_boundary: tuple[str | None, str] | None = None
+        self._wait_for_tasks_accepted_call_id: str | None = None
+        self._wait_for_tasks_blocked_in_turn: bool = False
         self._wait_for_tasks_blocked_turns: int = 0
         self._wait_task_validations: dict[str, dict[str, Any]] = {}
 
@@ -2522,6 +2525,8 @@ class SandboxMiddleware(Middleware):
         """Hand off work once; task delivery starts a later run when needed."""
         del ctx, signal
         self._wait_for_tasks_boundary = None
+        self._wait_for_tasks_accepted_call_id = None
+        self._wait_for_tasks_blocked_in_turn = False
         self._wait_for_tasks_blocked_turns = 0
         self._wait_task_validations.clear()
         await self._release_managed_commands()
@@ -3236,6 +3241,7 @@ class SandboxMiddleware(Middleware):
     async def _renew_live_leases(self) -> None:
         if not self._live_commands or self._session_factory is None:
             return
+        from cubeplex.services.background_task_lifecycle import TaskOwnerLostError
         from cubeplex.services.background_tasks import BackgroundTaskService
 
         bindings = {
@@ -3253,14 +3259,26 @@ class SandboxMiddleware(Middleware):
                 org_id=org_id,
                 workspace_id=workspace_id,
             )
-            for binding in bindings.values():
-                await service.renew_owner(
-                    task_id=binding.task_id,
-                    owner_token=binding.owner_token,
-                    now=now,
-                    owner_until=now + timedelta(seconds=_TASK_OWNER_LEASE_SECONDS),
-                )
-            await session.commit()
+            renewed_any = False
+            for command_id, binding in bindings.items():
+                try:
+                    await service.renew_owner(
+                        task_id=binding.task_id,
+                        owner_token=binding.owner_token,
+                        now=now,
+                        owner_until=now + timedelta(seconds=_TASK_OWNER_LEASE_SECONDS),
+                    )
+                    renewed_any = True
+                except TaskOwnerLostError:
+                    self._live_commands.pop(command_id, None)
+                    self._task_bindings.pop(command_id, None)
+                    logger.debug(
+                        "sandbox command {} lost task owner lease for {}; stopping renew",
+                        command_id,
+                        binding.task_id,
+                    )
+            if renewed_any:
+                await session.commit()
 
     def _ensure_lease_task(self) -> None:
         if self._lease_task is None or self._lease_task.done():
@@ -3308,15 +3326,18 @@ class SandboxMiddleware(Middleware):
 
             current_boundary = (ctx.context.run_id, _input_boundary(ctx.context))
             if self._wait_for_tasks_boundary == current_boundary:
+                self._wait_for_tasks_blocked_in_turn = True
                 return BeforeToolCallResult(
                     block=True,
                     reason=(
                         "You already called wait_for_tasks to suspend this turn. "
-                        "Do not call any more tools; reply to the user with a brief "
-                        "text update now."
+                        "Do NOT call wait_for_tasks or any other tool again; reply to "
+                        "the user with a brief plain-text update now."
                     ),
                 )
             self._wait_for_tasks_boundary = None
+            self._wait_for_tasks_accepted_call_id = None
+            self._wait_for_tasks_blocked_in_turn = False
             self._wait_for_tasks_blocked_turns = 0
         tool_name = getattr(ctx.tool_call, "name", None)
         if tool_name not in ("execute", "monitor"):
@@ -3411,6 +3432,8 @@ class SandboxMiddleware(Middleware):
 
                 boundary = _input_boundary(ctx.context)
                 self._wait_for_tasks_boundary = (ctx.context.run_id, boundary)
+                self._wait_for_tasks_accepted_call_id = ctx.tool_call.id
+                self._wait_for_tasks_blocked_in_turn = False
                 self._wait_for_tasks_blocked_turns = 0
                 todos = ctx.context.extra.get("todos")
                 details = ctx.result.details if isinstance(ctx.result.details, dict) else {}
@@ -3470,14 +3493,25 @@ class SandboxMiddleware(Middleware):
         current_boundary = (agent_ctx.run_id, _input_boundary(agent_ctx))
         if self._wait_for_tasks_boundary != current_boundary:
             self._wait_for_tasks_boundary = None
+            self._wait_for_tasks_accepted_call_id = None
+            self._wait_for_tasks_blocked_in_turn = False
             self._wait_for_tasks_blocked_turns = 0
             return False
 
         message = ctx.message if isinstance(ctx, ShouldStopAfterTurnContext) else None
-        if message is not None and any(
-            isinstance(block, ToolCall) and block.name != "wait_for_tasks"
-            for block in message.content
-        ):
+        has_blocked_tool_call = self._wait_for_tasks_blocked_in_turn or (
+            message is not None
+            and any(
+                isinstance(block, ToolCall) and block.id != self._wait_for_tasks_accepted_call_id
+                for block in message.content
+            )
+        )
+        self._wait_for_tasks_blocked_in_turn = False
+        if has_blocked_tool_call:
+            if message is not None and any(
+                isinstance(block, TextContent) and block.text.strip() for block in message.content
+            ):
+                return True
             self._wait_for_tasks_blocked_turns += 1
             return self._wait_for_tasks_blocked_turns >= 2
 

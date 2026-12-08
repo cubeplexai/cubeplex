@@ -3712,3 +3712,229 @@ async def test_wait_for_tasks_hard_stops_after_repeated_blocked_tool_turns() -> 
         )
         is False
     )
+
+
+@pytest.mark.asyncio
+async def test_wait_for_tasks_hard_stops_after_repeated_wait_for_tasks_calls() -> None:
+    from cubeloop.agent.types import (
+        AfterToolCallContext,
+        AgentContext,
+        AgentToolResult,
+        BeforeToolCallContext,
+        ShouldStopAfterTurnContext,
+    )
+    from cubeloop.providers.base import AssistantMessage, TextContent, ToolCall
+
+    sandbox = _make_sandbox()
+    mw = SandboxMiddleware(sandbox=sandbox)
+    wait_call_0 = ToolCall(id="tc-wait-0", name="wait_for_tasks", arguments={"task_ids": ["bgt-1"]})
+    wait_call_1 = ToolCall(id="tc-wait-1", name="wait_for_tasks", arguments={"task_ids": ["bgt-1"]})
+    wait_call_2 = ToolCall(id="tc-wait-2", name="wait_for_tasks", arguments={"task_ids": ["bgt-1"]})
+    agent_ctx = AgentContext(system_prompt="", messages=[])
+    ok_res = AgentToolResult(
+        content=[TextContent(text="Wait registered for background task(s): bgt-1.")],
+        details={"status": "waiting", "task_ids": ["bgt-1"]},
+        terminate=False,
+    )
+
+    msg_0 = AssistantMessage(content=[wait_call_0])
+    assert (
+        await mw.after_tool_call(
+            AfterToolCallContext(
+                assistant_message=msg_0,
+                tool_call=wait_call_0,
+                args={"task_ids": ["bgt-1"]},
+                result=ok_res,
+                is_error=False,
+                context=agent_ctx,
+            )
+        )
+        is None
+    )
+    # Initial accepted wait_for_tasks turn is NOT counted as a blocked turn.
+    assert (
+        await mw.should_stop_after_turn(
+            ShouldStopAfterTurnContext(
+                message=msg_0, tool_results=[], context=agent_ctx, new_messages=[]
+            )
+        )
+        is False
+    )
+
+    # First repeated wait_for_tasks call: blocked, allow 1 follow-up turn to reply with text.
+    msg_1 = AssistantMessage(content=[wait_call_1])
+    blocked_1 = await mw.before_tool_call(
+        BeforeToolCallContext(
+            assistant_message=msg_1,
+            tool_call=wait_call_1,
+            args={"task_ids": ["bgt-1"]},
+            context=agent_ctx,
+        )
+    )
+    assert blocked_1 is not None and blocked_1.block is True
+    assert (
+        await mw.should_stop_after_turn(
+            ShouldStopAfterTurnContext(
+                message=msg_1, tool_results=[], context=agent_ctx, new_messages=[]
+            )
+        )
+        is False
+    )
+
+    # Second repeated wait_for_tasks call: hard-stop immediately.
+    msg_2 = AssistantMessage(content=[wait_call_2])
+    blocked_2 = await mw.before_tool_call(
+        BeforeToolCallContext(
+            assistant_message=msg_2,
+            tool_call=wait_call_2,
+            args={"task_ids": ["bgt-1"]},
+            context=agent_ctx,
+        )
+    )
+    assert blocked_2 is not None and blocked_2.block is True
+    assert (
+        await mw.should_stop_after_turn(
+            ShouldStopAfterTurnContext(
+                message=msg_2, tool_results=[], context=agent_ctx, new_messages=[]
+            )
+        )
+        is True
+    )
+
+
+@pytest.mark.asyncio
+async def test_wait_for_tasks_stops_immediately_when_blocked_turn_has_text() -> None:
+    from cubeloop.agent.types import (
+        AfterToolCallContext,
+        AgentContext,
+        AgentToolResult,
+        BeforeToolCallContext,
+        ShouldStopAfterTurnContext,
+    )
+    from cubeloop.providers.base import AssistantMessage, TextContent, ToolCall
+
+    sandbox = _make_sandbox()
+    mw = SandboxMiddleware(sandbox=sandbox)
+    wait_call_0 = ToolCall(id="tc-wait-0", name="wait_for_tasks", arguments={"task_ids": ["bgt-1"]})
+    wait_call_1 = ToolCall(id="tc-wait-1", name="wait_for_tasks", arguments={"task_ids": ["bgt-1"]})
+    agent_ctx = AgentContext(system_prompt="", messages=[])
+    ok_res = AgentToolResult(
+        content=[TextContent(text="Wait registered for background task(s): bgt-1.")],
+        details={"status": "waiting", "task_ids": ["bgt-1"]},
+        terminate=False,
+    )
+
+    await mw.after_tool_call(
+        AfterToolCallContext(
+            assistant_message=AssistantMessage(content=[wait_call_0]),
+            tool_call=wait_call_0,
+            args={"task_ids": ["bgt-1"]},
+            result=ok_res,
+            is_error=False,
+            context=agent_ctx,
+        )
+    )
+
+    msg_with_text = AssistantMessage(
+        content=[TextContent(text="Task is running in background."), wait_call_1]
+    )
+    blocked = await mw.before_tool_call(
+        BeforeToolCallContext(
+            assistant_message=msg_with_text,
+            tool_call=wait_call_1,
+            args={"task_ids": ["bgt-1"]},
+            context=agent_ctx,
+        )
+    )
+    assert blocked is not None and blocked.block is True
+    assert (
+        await mw.should_stop_after_turn(
+            ShouldStopAfterTurnContext(
+                message=msg_with_text, tool_results=[], context=agent_ctx, new_messages=[]
+            )
+        )
+        is True
+    )
+
+
+@pytest.mark.asyncio
+async def test_renew_live_leases_drops_lost_owner_and_continues(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import asynccontextmanager
+
+    from cubeplex.middleware.sandbox import _TaskCommandBinding
+    from cubeplex.services.background_task_lifecycle import TaskOwnerLostError
+
+    sandbox = _make_sandbox()
+    committed = False
+    renewed_ids: list[str] = []
+
+    class _FakeSession:
+        async def commit(self) -> None:
+            nonlocal committed
+            committed = True
+
+    @asynccontextmanager
+    async def _fake_session_factory() -> Any:
+        yield _FakeSession()
+
+    class _FakeService:
+        def __init__(self, session: Any, *, org_id: str, workspace_id: str) -> None:
+            del session, org_id, workspace_id
+
+        async def renew_owner(
+            self,
+            *,
+            task_id: str,
+            owner_token: str,
+            now: Any,
+            owner_until: Any,
+        ) -> None:
+            del owner_token, now, owner_until
+            if task_id == "bgt-lost":
+                raise TaskOwnerLostError("task owner lease is no longer valid")
+            renewed_ids.append(task_id)
+
+    monkeypatch.setattr(
+        "cubeplex.services.background_tasks.BackgroundTaskService",
+        _FakeService,
+    )
+
+    mw = SandboxMiddleware(
+        sandbox=sandbox,
+        session_factory=_fake_session_factory,
+        org_id="org-1",
+        workspace_id="ws-1",
+    )
+    mw._live_commands = {
+        "scmd-lost": (MagicMock(), False),
+        "scmd-ok": (MagicMock(), False),
+    }
+    mw._task_bindings = {
+        "scmd-lost": _TaskCommandBinding(
+            task_id="bgt-lost", owner_token="tok-1", sandbox_instance_id="sbx-1"
+        ),
+        "scmd-ok": _TaskCommandBinding(
+            task_id="bgt-ok", owner_token="tok-2", sandbox_instance_id="sbx-1"
+        ),
+    }
+
+    await mw._renew_live_leases()
+
+    assert "scmd-lost" not in mw._live_commands
+    assert "scmd-lost" not in mw._task_bindings
+    assert "scmd-ok" in mw._live_commands
+    assert renewed_ids == ["bgt-ok"]
+    assert committed is True
+
+
+def test_registered_redis_handle_returns_existing_handle_without_wrapping() -> None:
+    from unittest.mock import MagicMock
+
+    from cubeplex.cache import RedisHandle
+    from cubeplex.services.context_bridge.nested_progress import registered_redis_handle
+
+    raw_client = MagicMock()
+    handle = RedisHandle(client=raw_client, key_prefix="test-prefix")
+    assert registered_redis_handle(handle) is handle

@@ -10,6 +10,7 @@ from cubeloop.checkpointer.exceptions import (
     RunAlreadyCompletedError,
     RunNotClaimedError,
 )
+from loguru import logger
 from redis.asyncio import Redis
 from sqlalchemy import and_, delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -17,6 +18,7 @@ from sqlmodel import col
 from uuid_utils import uuid7
 
 from cubeplex.agents.schemas import BackgroundTaskNotice
+from cubeplex.llm.errors import LLMConfigError
 from cubeplex.models.background_task import (
     BackgroundTask,
     BackgroundTaskEvent,
@@ -774,6 +776,13 @@ class BackgroundTaskDeliveryCoordinator:
                         )
                     except ExecutionRevokedError:
                         revoked = True
+                        started = False
+                    except LLMConfigError as exc:
+                        logger.warning(
+                            "background task notice {} skipped due to LLM config error: {}",
+                            claim.notice.notice_id,
+                            exc,
+                        )
                         started = False
                     except (LookupError, RuntimeError):
                         started = False
