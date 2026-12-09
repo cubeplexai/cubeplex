@@ -20,18 +20,30 @@ if [ -f "$PREFS" ]; then
 fi
 
 # Install the egress MITM CA into Chromium's NSS store so HTTPS interception
-# doesn't show "Not Secure". The egress-ca-trust init container drops the cert
-# here as a real file on the shared trust dir (see the webhook's patch.py).
-# Don't be tempted by /etc/ssl/certs/cubeplex-egress.pem next to it: that one is
-# a symlink into the init container's own filesystem layer, so it dangles here.
+# doesn't show "Not Secure".
+#  - CubePod mounts the per-pod CA at /etc/cubepod/ca/mitm-ca.crt and sets
+#    CUBEPOD_EXTRA_CA_CERT.
+#  - OpenSandbox's egress-ca-trust init container drops a real file at
+#    /etc/ssl/certs/cubeplex-egress-ca.pem (see the webhook's patch.py;
+#    /etc/ssl/certs/cubeplex-egress.pem is a dangling symlink and must be ignored).
 # Absent whenever egress interception is off, hence the -s guard.
 #
 # certutil -N on an *existing* NSS DB can spin forever (busy-wait on a lock /
 # re-init path) and block this launcher so Chromium never starts — supervisord
 # still shows chromium RUNNING (the shell is alive) but CDP :9222 is dead.
-# Only create the DB when missing, skip re-import when present, and bound every
-# certutil with timeout so a bad DB never wedges the browser stack.
-MITM_CA=/etc/ssl/certs/cubeplex-egress-ca.pem
+# Only create the DB when missing, skip re-import when the exact same cert is
+# already present, and bound every certutil with timeout so a bad DB never
+# wedges the browser stack.
+MITM_CA=""
+for candidate in \
+    "${CUBEPOD_EXTRA_CA_CERT:-}" \
+    /etc/cubepod/ca/mitm-ca.crt \
+    /etc/ssl/certs/cubeplex-egress-ca.pem; do
+    if [ -n "$candidate" ] && [ -s "$candidate" ]; then
+        MITM_CA="$candidate"
+        break
+    fi
+done
 
 import_mitm_ca() {
     NSS_DB="$1"
@@ -39,15 +51,22 @@ import_mitm_ca() {
     if [ ! -f "$NSS_DB/cert9.db" ]; then
         timeout 5 certutil -N -d "sql:$NSS_DB" --empty-password 2>/dev/null || true
     fi
-    # Already imported → skip (certutil -A on a duplicate can also hang/prompt).
+    # Already imported with the exact same cert → skip (certutil -A on a
+    # duplicate can also hang/prompt). If a new pod with a different per-pod CA
+    # reuses the same /workspace PVC, replace the stale cert first.
     if timeout 5 certutil -L -d "sql:$NSS_DB" 2>/dev/null | grep -q "cubeplex-egress-ca"; then
-        return 0
+        EXISTING_PEM="$(timeout 5 certutil -L -d "sql:$NSS_DB" -n "cubeplex-egress-ca" -a 2>/dev/null | tr -d '\r\n \t' || true)"
+        WANT_PEM="$(tr -d '\r\n \t' < "$MITM_CA" 2>/dev/null || true)"
+        if [ -n "$EXISTING_PEM" ] && [ "$EXISTING_PEM" = "$WANT_PEM" ]; then
+            return 0
+        fi
+        timeout 5 certutil -D -d "sql:$NSS_DB" -n "cubeplex-egress-ca" 2>/dev/null || true
     fi
     timeout 5 certutil -A -d "sql:$NSS_DB" -n "cubeplex-egress-ca" -t "CT,," -i "$MITM_CA" \
         2>/dev/null || true
 }
 
-if [ -s "$MITM_CA" ]; then
+if [ -n "$MITM_CA" ] && [ -s "$MITM_CA" ]; then
     # Chromium <91 read ~/.pki/nssdb; modern (XDG) Chromium reads
     # ~/.local/share/pki/nssdb. Import into both so a Chromium upgrade in
     # the image doesn't silently break trust on existing profiles.
