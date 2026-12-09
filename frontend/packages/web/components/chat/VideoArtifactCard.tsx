@@ -25,17 +25,6 @@ function VideoArtifactCardImpl({ artifact }: VideoArtifactCardProps) {
     openPreview(artifact.conversation_id, artifact.id)
   }, [openPreview, artifact.conversation_id, artifact.id])
 
-  const handleKeyDown = useCallback(
-    (e: React.KeyboardEvent) => {
-      if (e.target !== e.currentTarget) return
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault()
-        handlePreview()
-      }
-    },
-    [handlePreview],
-  )
-
   if (deleted) return null
 
   const thumbnailUrl = workspaceId ? buildThumbnailUrl(artifact, workspaceId) : null
@@ -49,17 +38,19 @@ function VideoArtifactCardImpl({ artifact }: VideoArtifactCardProps) {
 
   return (
     <div
-      role="button"
-      tabIndex={0}
-      aria-label={`${t('preview')}: ${artifact.name}`}
-      className="group my-2 w-full overflow-hidden rounded-lg border border-border bg-card cursor-pointer
-        transition-colors hover:border-primary/30 focus-visible:outline-none focus-visible:ring-2
-        focus-visible:ring-ring"
-      onClick={handlePreview}
-      onKeyDown={handleKeyDown}
+      className="group my-2 w-full overflow-hidden rounded-lg border border-border bg-card
+        transition-colors hover:border-primary/30"
       data-testid={`video-artifact-card-${artifact.id}`}
     >
-      <div className="relative aspect-video w-full overflow-hidden bg-muted/40">
+      <button
+        type="button"
+        onClick={handlePreview}
+        aria-label={`${t('preview')}: ${artifact.name}`}
+        className="relative block aspect-video w-full cursor-pointer overflow-hidden bg-muted/40
+          focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset
+          focus-visible:ring-ring"
+        data-testid={`video-artifact-preview-${artifact.id}`}
+      >
         {/* eslint-disable-next-line @next/next/no-img-element -- artifact thumbnail is an authed same-origin URL */}
         <img
           src={thumbnailUrl}
@@ -78,29 +69,34 @@ function VideoArtifactCardImpl({ artifact }: VideoArtifactCardProps) {
             className="flex size-11 items-center justify-center rounded-full bg-background/85
               text-foreground shadow-sm backdrop-blur-sm transition-transform group-hover:scale-105"
           >
-            <Play className="ml-0.5 size-5 fill-current" />
+            <Play aria-hidden="true" className="ml-0.5 size-5 fill-current" />
           </span>
         </div>
-      </div>
+      </button>
       <div className="flex items-center justify-between gap-2 border-t border-border px-3 py-2">
-        <div className="flex min-w-0 items-center gap-2">
+        <button
+          type="button"
+          onClick={handlePreview}
+          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left
+            focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm"
+        >
           <span className="truncate text-sm font-medium text-foreground">{artifact.name}</span>
           {artifact.version > 1 && (
             <span className="shrink-0 rounded-full bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
               v{artifact.version}
             </span>
           )}
-        </div>
+        </button>
         <a
           href={downloadUrl}
           download
-          onClick={(e) => e.stopPropagation()}
           title={t('download')}
           aria-label={t('download')}
           className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground
-            transition-colors hover:bg-muted hover:text-foreground"
+            transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none
+            focus-visible:ring-2 focus-visible:ring-ring"
         >
-          <Download className="size-3.5" />
+          <Download aria-hidden="true" className="size-3.5" />
         </a>
       </div>
     </div>
