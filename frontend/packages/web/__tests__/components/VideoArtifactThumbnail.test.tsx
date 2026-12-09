@@ -74,16 +74,16 @@ describe('VideoArtifactCard', () => {
     )
     expect(screen.getByTestId('video-artifact-play-badge')).toBeInTheDocument()
 
-    fireEvent.click(screen.getByTestId('video-artifact-card-art-vid-1'))
+    fireEvent.click(screen.getByTestId('video-artifact-preview-art-vid-1'))
     expect(openArtifact).toHaveBeenCalledWith('conv-1', 'art-vid-1')
   })
 
-  it('activates preview via keyboard Enter and Space', () => {
+  it('uses a native preview button with download link as a sibling (no nested interactive)', () => {
     renderWithIntl(<VideoArtifactCard artifact={videoWithThumb} />)
-    const card = screen.getByTestId('video-artifact-card-art-vid-1')
-    fireEvent.keyDown(card, { key: 'Enter' })
-    fireEvent.keyDown(card, { key: ' ' })
-    expect(openArtifact).toHaveBeenCalledTimes(2)
+    const previewBtn = screen.getByTestId('video-artifact-preview-art-vid-1')
+    const downloadLink = screen.getByRole('link', { name: 'Download' })
+    expect(previewBtn.tagName).toBe('BUTTON')
+    expect(previewBtn.contains(downloadLink)).toBe(false)
   })
 
   it('recovers thumbnail when artifact version bumps after a previous load error', () => {

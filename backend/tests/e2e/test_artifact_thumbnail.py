@@ -57,13 +57,23 @@ def _make_fake_video_sandbox(frame_bytes: bytes | None) -> AsyncMock:
 
 
 @pytest_asyncio.fixture
-async def _seed_conv(client: TestClient) -> AsyncIterator[str]:
+async def _seed_conv(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> AsyncIterator[str]:
+    import importlib
+
+    db_engine_mod = importlib.import_module("cubeplex.db.engine")
+
     me = client.get("/api/v1/auth/me")
     assert me.status_code == 200, me.text
     my_user_id = me.json()["id"]
 
     engine = create_async_engine(_build_database_url(), poolclass=NullPool)
     maker = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    # Route register_artifact_from_sandbox through the test's NullPool maker so
+    # pooled connections on the module-level engine never leak across event loops.
+    monkeypatch.setattr(db_engine_mod, "async_session_maker", maker)
     try:
         async with maker() as s:
             await s.execute(
