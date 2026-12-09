@@ -101,6 +101,119 @@ def test_launch_chrome_bounds_certutil_so_restart_cannot_wedge() -> None:
     assert "timeout 5 certutil" in script
     assert "cert9.db" in script
     assert "cubeplex-egress-ca" in script
+    assert "CUBEPOD_EXTRA_CA_CERT" in script
+    assert "/etc/cubepod/ca/mitm-ca.crt" in script
+
+
+def test_launch_chrome_imports_and_rotates_cubepod_mitm_ca(tmp_path: Path) -> None:
+    """CubePod MITM CA is imported into NSS DBs and replaced when rotated across pods."""
+    import os
+    import subprocess
+
+    script_path = _REPO_ROOT / "deploy" / "images" / "sandbox" / "neko" / "launch-chrome.sh"
+    body = "\n".join(
+        line
+        for line in script_path.read_text(encoding="utf-8").splitlines()
+        if not line.startswith("exec /ms-playwright/chrome")
+        and not line.lstrip().startswith("--")
+        and line.strip() != "about:blank"
+    )
+    test_script = tmp_path / "run_ca.sh"
+    test_script.write_text(body + "\n", encoding="utf-8")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    state_dir = tmp_path / "nss_state"
+    state_dir.mkdir()
+    log_file = tmp_path / "certutil.log"
+
+    # Minimal certutil stub backing each NSS DB directory with a file in state_dir.
+    certutil = bin_dir / "certutil"
+    certutil.write_text(
+        f"""#!/bin/sh
+echo "$*" >> "{log_file}"
+op="$1"
+shift
+db=""
+nick=""
+infile=""
+export_a=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -d) db="$2"; shift 2 ;;
+        -n) nick="$2"; shift 2 ;;
+        -i) infile="$2"; shift 2 ;;
+        -a) export_a=1; shift ;;
+        *) shift ;;
+    esac
+done
+key="$(printf '%s' "$db" | tr '/:' '__')"
+stored="{state_dir}/$key.pem"
+case "$op" in
+    -N) : > "${{db#sql:}}/cert9.db" ;;
+    -L)
+        if [ -s "$stored" ]; then
+            if [ "$export_a" -eq 1 ] && [ "$nick" = "cubeplex-egress-ca" ]; then
+                cat "$stored"
+            else
+                echo "cubeplex-egress-ca CT,,"
+            fi
+        fi
+        ;;
+    -D) rm -f "$stored" ;;
+    -A) cp "$infile" "$stored" ;;
+esac
+""",
+        encoding="utf-8",
+    )
+    certutil.chmod(0o755)
+
+    home = tmp_path / "home"
+    home.mkdir()
+    ca1 = tmp_path / "ca1.crt"
+    ca1.write_text(
+        "-----BEGIN CERTIFICATE-----\nCERT1\n-----END CERTIFICATE-----\n", encoding="utf-8"
+    )
+    ca2 = tmp_path / "ca2.crt"
+    ca2.write_text(
+        "-----BEGIN CERTIFICATE-----\nCERT2\n-----END CERTIFICATE-----\n", encoding="utf-8"
+    )
+
+    env = {
+        **os.environ,
+        "HOME": str(home),
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "CUBEPOD_EXTRA_CA_CERT": str(ca1),
+    }
+
+    # 1) Initial pod: imports ca1 into both NSS DB locations.
+    subprocess.run(["sh", str(test_script)], env=env, check=True)
+    for nss in (home / ".pki/nssdb", home / ".local/share/pki/nssdb"):
+        assert (nss / "cert9.db").exists()
+        key = f"sql:{nss}".replace("/", "_").replace(":", "_")
+        assert (state_dir / f"{key}.pem").read_text(encoding="utf-8") == ca1.read_text(
+            encoding="utf-8"
+        )
+
+    # 2) Same pod restart with identical CA: skips -D and -A.
+    log_file.write_text("", encoding="utf-8")
+    subprocess.run(["sh", str(test_script)], env=env, check=True)
+    ops_same = log_file.read_text(encoding="utf-8")
+    assert "-D " not in ops_same
+    assert "-A " not in ops_same
+
+    # 3) New pod reusing /workspace PVC with rotated CA: deletes old and imports ca2.
+    log_file.write_text("", encoding="utf-8")
+    env["CUBEPOD_EXTRA_CA_CERT"] = str(ca2)
+    subprocess.run(["sh", str(test_script)], env=env, check=True)
+    ops_rotated = log_file.read_text(encoding="utf-8")
+    assert "-D " in ops_rotated
+    assert "-A " in ops_rotated
+    for nss in (home / ".pki/nssdb", home / ".local/share/pki/nssdb"):
+        key = f"sql:{nss}".replace("/", "_").replace(":", "_")
+        assert (state_dir / f"{key}.pem").read_text(encoding="utf-8") == ca2.read_text(
+            encoding="utf-8"
+        )
 
 
 class _RecordingSandbox(PosixSandboxMixin):
