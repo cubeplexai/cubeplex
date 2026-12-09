@@ -38,7 +38,7 @@ from cubeplex.services.presented_files import PresentedFilePathError, PresentedF
 class _SaveArtifactArgs(BaseModel):
     name: str = Field(description="Human-readable artifact name")
     artifact_type: str = Field(
-        description="Type of artifact: file, website, code, document, image, data, or skill"
+        description="Type of artifact: file, website, code, document, image, video, data, or skill"
     )
     path: str = Field(description="Absolute path in sandbox (file or directory)")
     entry_file: str | None = Field(

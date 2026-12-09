@@ -36,6 +36,7 @@ Do NOT call `present_file` after `save_artifact`.
 image file. If you produce multiple images as one deliverable, save them in a directory, \
 number the filenames (`1_*.png`, `2_*.png`, …) so they preview in order, and leave \
 `entry_file` unset — the preview renders them as a navigable gallery.
+- "video" — MP4, WebM, MOV, or other video files. A preview thumbnail is generated automatically.
 - "code" — Source code files or projects
 - "data" — CSV, JSON, Excel data files
 - "skill" — A skill bundle directory with SKILL.md at its root. Use this when the \

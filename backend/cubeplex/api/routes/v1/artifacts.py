@@ -433,6 +433,69 @@ async def create_preview_token(
     return {"download_url": download_url, "viewer_url": viewer_url}
 
 
+@router.get("/{artifact_id}/thumbnail")
+async def get_artifact_thumbnail(
+    conversation_id: str,
+    artifact_id: str,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    ctx: Annotated[RequestContext, Depends(require_member)],
+    version: int | None = Query(default=None),
+) -> Response:
+    """Serve the WebP thumbnail for an artifact version (e.g. video poster frame)."""
+    artifact = await _require_artifact(session, ctx, conversation_id, artifact_id)
+
+    thumbnail_key: str | None
+    if version is not None and version != artifact.version:
+        version_repo = ArtifactVersionRepository(
+            session, org_id=ctx.org_id, workspace_id=ctx.workspace_id
+        )
+        av = await version_repo.get_version(artifact_id, version)
+        if av is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Artifact version {version} not found",
+            )
+        thumbnail_key = av.thumbnail_object_key
+    else:
+        thumbnail_key = artifact.thumbnail_object_key
+
+    if not thumbnail_key:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Thumbnail not available",
+        )
+
+    try:
+        data, _ = await get_objectstore_client().download_file(thumbnail_key)
+    except ClientError as e:
+        error_code = e.response.get("Error", {}).get("Code", "")
+        if error_code in ("NoSuchKey", "404"):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Thumbnail not available",
+            ) from None
+        logger.error("Error serving artifact thumbnail: {}", e)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to serve thumbnail",
+        ) from None
+    except Exception as e:
+        logger.error("Error serving artifact thumbnail: {}", e)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to serve thumbnail",
+        ) from None
+
+    return Response(
+        content=data,
+        media_type="image/webp",
+        headers={
+            "Cache-Control": "public, max-age=31536000, immutable",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
 @router.get("/{artifact_id}/preview/v{version}/{file_path:path}")
 async def preview_artifact_file(
     conversation_id: str,

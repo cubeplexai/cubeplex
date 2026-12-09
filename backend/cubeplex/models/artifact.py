@@ -23,6 +23,7 @@ class Artifact(CubeplexBase, OrgScopedMixin, table=True):
     entry_file: str | None = Field(default=None, max_length=255)
     mime_type: str | None = Field(default=None, max_length=128)
     description: str | None = Field(default=None, max_length=1024)
+    thumbnail_object_key: str | None = Field(default=None, max_length=1024)
     version: int = Field(default=1)
 
     def to_dict(self) -> dict[str, object]:
@@ -36,6 +37,7 @@ class Artifact(CubeplexBase, OrgScopedMixin, table=True):
             "entry_file": self.entry_file,
             "mime_type": self.mime_type,
             "description": self.description,
+            "has_thumbnail": self.thumbnail_object_key is not None,
             "version": self.version,
             "created_at": utc_isoformat(self.created_at),
             "updated_at": utc_isoformat(self.updated_at),

@@ -1,6 +1,6 @@
 import type { ComponentType } from 'react'
 import type { Artifact } from '@cubeplex/core'
-import { Code, Database, File, FileText, Globe, Image, Sparkles } from 'lucide-react'
+import { Code, Database, File, FileText, Film, Globe, Image, Sparkles } from 'lucide-react'
 import { getFileFamily, getFileVisual } from '@/lib/fileIcons'
 
 type ArtifactIcon = ComponentType<{ className?: string }>
@@ -10,6 +10,7 @@ const TYPE_ICONS: Record<string, ArtifactIcon> = {
   document: FileText,
   code: Code,
   image: Image,
+  video: Film,
   data: Database,
   file: File,
 }
@@ -19,6 +20,7 @@ const TYPE_LABELS: Record<string, string> = {
   document: 'Document',
   code: 'Code',
   image: 'Image',
+  video: 'Video',
   data: 'Data',
   skill: 'Skill',
   file: 'File',
