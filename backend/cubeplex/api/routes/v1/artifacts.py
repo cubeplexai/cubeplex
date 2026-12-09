@@ -486,11 +486,14 @@ async def get_artifact_thumbnail(
             detail="Failed to serve thumbnail",
         ) from None
 
+    cache_control = (
+        "private, max-age=31536000, immutable" if version is not None else "private, no-cache"
+    )
     return Response(
         content=data,
         media_type="image/webp",
         headers={
-            "Cache-Control": "public, max-age=31536000, immutable",
+            "Cache-Control": cache_control,
             "X-Content-Type-Options": "nosniff",
         },
     )

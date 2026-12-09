@@ -35,6 +35,7 @@ For `save_artifact`, the agent writes the files (using code execution in the san
 | **Website** | HTML/CSS/JS sites or apps | Live rendered preview in an iframe |
 | **Document** | Markdown, PDF, DOCX, or other text documents | Rendered document preview (Markdown rendered, PDF embedded, Office documents via viewer) |
 | **Image** | PNG, SVG, JPEG, and similar | Inline image preview |
+| **Video** | MP4, WebM, MOV, and other video files | Automatic thumbnail preview in chat and the artifact library; plays in the artifact panel (falls back to a standard card if thumbnail extraction is unavailable) |
 | **Code** | Source code files or projects | Syntax-highlighted code viewer |
 | **Data** | CSV, JSON, Excel spreadsheets | Tabular data preview |
 | **Skill** | A skill bundle with a SKILL.md entry point | Skill preview with option to publish to your workspace |

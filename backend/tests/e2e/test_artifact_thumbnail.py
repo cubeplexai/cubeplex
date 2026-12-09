@@ -80,7 +80,24 @@ async def _seed_conv(client: TestClient) -> AsyncIterator[str]:
             await s.commit()
         yield _CONV_ID
     finally:
+        store = get_objectstore_client()
         async with maker() as s:
+            rows = (
+                (
+                    await s.execute(
+                        text("SELECT id FROM artifacts WHERE conversation_id = :c"),
+                        {"c": _CONV_ID},
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for art_id in rows:
+                try:
+                    for key in await store.list_objects(f"artifacts/{art_id}/"):
+                        await store.delete_file(key)
+                except Exception:
+                    pass
             await s.execute(
                 text(
                     "DELETE FROM artifact_versions WHERE artifact_id IN"
@@ -89,7 +106,8 @@ async def _seed_conv(client: TestClient) -> AsyncIterator[str]:
                 {"c": _CONV_ID},
             )
             await s.execute(
-                text("DELETE FROM artifacts WHERE conversation_id = :c"), {"c": _CONV_ID}
+                text("DELETE FROM artifacts WHERE conversation_id = :c"),
+                {"c": _CONV_ID},
             )
             await s.execute(text("DELETE FROM conversations WHERE id = :c"), {"c": _CONV_ID})
             await s.commit()
@@ -120,15 +138,28 @@ async def test_video_artifact_generates_serves_versions_and_cleans_up_thumbnail(
     assert art_v1.thumbnail_object_key == artifact_thumbnail_key(art_v1.id, 1)
     assert art_v1.to_dict()["has_thumbnail"] is True
 
-    # GET /thumbnail returns valid WebP bytes
+    # GET /thumbnail returns valid WebP bytes with private, no-cache for unversioned URL
     thumb_url = (
         f"/api/v1/ws/{DEFAULT_WS_ID}/conversations/{_CONV_ID}/artifacts/{art_v1.id}/thumbnail"
     )
     res = client.get(thumb_url)
     assert res.status_code == 200
     assert res.headers["content-type"] == "image/webp"
+    assert res.headers["cache-control"] == "private, no-cache"
     with Image.open(io.BytesIO(res.content)) as img:
         assert img.format == "WEBP"
+
+    # Versioned URL is private + immutable
+    res_v1 = client.get(f"{thumb_url}?version=1")
+    assert res_v1.status_code == 200
+    assert res_v1.headers["cache-control"] == "private, max-age=31536000, immutable"
+
+    # Thumbnail is stored outside v{n}/ so /files does not list it
+    files_res = client.get(
+        f"/api/v1/ws/{DEFAULT_WS_ID}/conversations/{_CONV_ID}/artifacts/{art_v1.id}/files"
+    )
+    assert files_res.status_code == 200
+    assert all("thumbnail" not in f for f in files_res.json()["files"])
 
     # Workspace list exposes has_thumbnail=True
     ws_list = client.get(f"/api/v1/ws/{DEFAULT_WS_ID}/artifacts")

@@ -1,4 +1,5 @@
 // frontend/packages/core/src/types/events.ts
+import type { Artifact } from './artifact'
 import type { CitationData } from './citation'
 // Mirrors cubeloop's content-block union (cubeloop/providers/base.py): TextContent,
 // ThinkingContent, ToolCall. `tool_call_streaming` is a frontend-only block used
@@ -238,19 +239,7 @@ export interface ToolResultEvent extends AgentEvent {
 
 export interface ArtifactEventData {
   action: 'created' | 'updated'
-  artifact: {
-    id: string
-    conversation_id: string
-    name: string
-    artifact_type: 'file' | 'website' | 'code' | 'document' | 'image' | 'data'
-    path: string
-    entry_file?: string | null
-    mime_type?: string | null
-    description?: string | null
-    created_at: string
-    updated_at: string
-    version: number
-  }
+  artifact: Artifact
 }
 
 export interface ArtifactEvent extends AgentEvent {

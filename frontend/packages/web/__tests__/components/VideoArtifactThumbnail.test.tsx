@@ -78,6 +78,30 @@ describe('VideoArtifactCard', () => {
     expect(openArtifact).toHaveBeenCalledWith('conv-1', 'art-vid-1')
   })
 
+  it('activates preview via keyboard Enter and Space', () => {
+    renderWithIntl(<VideoArtifactCard artifact={videoWithThumb} />)
+    const card = screen.getByTestId('video-artifact-card-art-vid-1')
+    fireEvent.keyDown(card, { key: 'Enter' })
+    fireEvent.keyDown(card, { key: ' ' })
+    expect(openArtifact).toHaveBeenCalledTimes(2)
+  })
+
+  it('recovers thumbnail when artifact version bumps after a previous load error', () => {
+    const { rerender } = renderWithIntl(<VideoArtifactCard artifact={videoWithThumb} />)
+    fireEvent.error(screen.getByTestId('video-artifact-thumb'))
+    expect(screen.queryByTestId('video-artifact-thumb')).not.toBeInTheDocument()
+
+    rerender(
+      <NextIntlClientProvider locale="en" messages={en}>
+        <VideoArtifactCard artifact={{ ...videoWithThumb, version: 3 }} />
+      </NextIntlClientProvider>,
+    )
+    expect(screen.getByTestId('video-artifact-thumb')).toHaveAttribute(
+      'src',
+      '/api/v1/ws/ws-1/conversations/conv-1/artifacts/art-vid-1/thumbnail?version=3',
+    )
+  })
+
   it('falls back to ArtifactCard when has_thumbnail is false or thumbnail fails to load', () => {
     renderWithIntl(<VideoArtifactCard artifact={videoWithoutThumb} />)
     expect(screen.queryByTestId('video-artifact-thumb')).not.toBeInTheDocument()

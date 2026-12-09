@@ -193,13 +193,15 @@ async def register_artifact_from_sandbox(
         logger.exception("Failed to upload artifact {} to object storage (non-fatal)", artifact.id)
 
     if is_video_artifact(
-        artifact_type=artifact_type,
-        mime_type=mime_type,
-        path=path,
-        entry_file=entry_file,
+        artifact_type=artifact.artifact_type,
+        mime_type=artifact.mime_type,
+        path=artifact.path,
+        entry_file=artifact.entry_file,
     ):
         try:
-            video_path = await _resolve_sandbox_video_path(sandbox, path, entry_file)
+            video_path = await _resolve_sandbox_video_path(
+                sandbox, artifact.path, artifact.entry_file
+            )
             thumb_bytes = await _extract_video_thumbnail_from_sandbox(sandbox, video_path)
             if thumb_bytes:
                 from cubeplex.objectstore import get_objectstore_client
