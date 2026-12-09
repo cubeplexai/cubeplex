@@ -9,7 +9,6 @@ import { useTranslations } from 'next-intl'
 import { ArtifactCard } from './ArtifactCard'
 import { buildDownloadUrl, buildThumbnailUrl } from '@/components/panel/artifact/previewUtils'
 import { useWorkspaceContext } from '@/hooks/useWorkspaceContext'
-import { cn } from '@/lib/utils'
 
 interface VideoArtifactCardProps {
   artifact: Artifact
@@ -20,27 +19,44 @@ function VideoArtifactCardImpl({ artifact }: VideoArtifactCardProps) {
   const { workspaceId } = useWorkspaceContext()
   const openPreview = usePanelStore((s) => s.openArtifact)
   const deleted = useArtifactStore((s) => s.isDeleted(artifact.id))
-  const [imgLoaded, setImgLoaded] = useState(false)
-  const [thumbFailed, setThumbFailed] = useState(false)
+  const [failedUrl, setFailedUrl] = useState<string | null>(null)
 
   const handlePreview = useCallback(() => {
     openPreview(artifact.conversation_id, artifact.id)
   }, [openPreview, artifact.conversation_id, artifact.id])
 
+  const handleKeyDown = useCallback(
+    (e: React.KeyboardEvent) => {
+      if (e.target !== e.currentTarget) return
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault()
+        handlePreview()
+      }
+    },
+    [handlePreview],
+  )
+
   if (deleted) return null
 
-  if (!workspaceId || !artifact.has_thumbnail || thumbFailed) {
+  const thumbnailUrl = workspaceId ? buildThumbnailUrl(artifact, workspaceId) : null
+  const thumbFailed = thumbnailUrl !== null && failedUrl === thumbnailUrl
+
+  if (!workspaceId || !thumbnailUrl || !artifact.has_thumbnail || thumbFailed) {
     return <ArtifactCard artifact={artifact} />
   }
 
-  const thumbnailUrl = buildThumbnailUrl(artifact, workspaceId)
   const downloadUrl = buildDownloadUrl(artifact, workspaceId)
 
   return (
     <div
+      role="button"
+      tabIndex={0}
+      aria-label={`${t('preview')}: ${artifact.name}`}
       className="group my-2 w-full overflow-hidden rounded-lg border border-border bg-card cursor-pointer
-        transition-colors hover:border-primary/30"
+        transition-colors hover:border-primary/30 focus-visible:outline-none focus-visible:ring-2
+        focus-visible:ring-ring"
       onClick={handlePreview}
+      onKeyDown={handleKeyDown}
       data-testid={`video-artifact-card-${artifact.id}`}
     >
       <div className="relative aspect-video w-full overflow-hidden bg-muted/40">
@@ -49,12 +65,8 @@ function VideoArtifactCardImpl({ artifact }: VideoArtifactCardProps) {
           src={thumbnailUrl}
           alt={artifact.name}
           loading="lazy"
-          onLoad={() => setImgLoaded(true)}
-          onError={() => setThumbFailed(true)}
-          className={cn(
-            'size-full object-cover transition-opacity duration-300',
-            imgLoaded ? 'opacity-100' : 'opacity-0',
-          )}
+          onError={() => setFailedUrl(thumbnailUrl)}
+          className="size-full object-cover"
           data-testid="video-artifact-thumb"
         />
         <div
@@ -84,6 +96,7 @@ function VideoArtifactCardImpl({ artifact }: VideoArtifactCardProps) {
           download
           onClick={(e) => e.stopPropagation()}
           title={t('download')}
+          aria-label={t('download')}
           className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground
             transition-colors hover:bg-muted hover:text-foreground"
         >

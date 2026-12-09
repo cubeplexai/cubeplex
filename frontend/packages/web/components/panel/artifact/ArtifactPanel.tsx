@@ -22,7 +22,7 @@ import { FallbackPreview } from './FallbackPreview'
 import { SkillArtifactPreview } from './SkillArtifactPreview'
 import { OfficePreview } from './OfficePreview'
 import { MediaPlayer } from '@/components/shared/previews'
-import { buildDownloadUrl, buildPreviewUrl } from './previewUtils'
+import { buildDownloadUrl, buildPreviewUrl, isVideoArtifact } from './previewUtils'
 import { ArtifactExpandDialog } from './ArtifactExpandDialog'
 
 const PdfPreview = dynamic(() => import('./PdfPreview').then((m) => m.PdfPreview), {
@@ -44,18 +44,12 @@ function isOfficeFile(artifact: Artifact): boolean {
   return OFFICE_EXTENSIONS.has(ext)
 }
 
-const VIDEO_EXTENSIONS = new Set(['.mp4', '.webm', '.mov', '.avi', '.mkv', '.ogv', '.m4v'])
-
 function getArtifactFilename(artifact: Artifact, fallback = 'file'): string {
   return artifact.entry_file || artifact.path.split('/').pop() || fallback
 }
 
 function isVideoFile(artifact: Artifact): boolean {
-  if ((artifact.artifact_type as string) === 'video') return true
-  if (artifact.mime_type?.startsWith('video/')) return true
-  const filename = getArtifactFilename(artifact, '')
-  const dot = filename.lastIndexOf('.')
-  return dot >= 0 && VIDEO_EXTENSIONS.has(filename.slice(dot).toLowerCase())
+  return isVideoArtifact(artifact)
 }
 
 function useFormatRelativeTime(): (dateStr: string) => string {

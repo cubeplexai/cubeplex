@@ -34,7 +34,7 @@ export function hasVideoExt(filename: string): boolean {
 }
 
 export function isVideoArtifact(artifact: Artifact): boolean {
-  if ((artifact.artifact_type as string) === 'video') return true
+  if (artifact.artifact_type === 'video') return true
   if (artifact.mime_type?.startsWith('video/')) return true
   const filename = artifact.entry_file || artifact.path.split('/').pop() || ''
   return hasVideoExt(filename)

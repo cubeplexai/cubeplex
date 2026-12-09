@@ -52,17 +52,22 @@ export function ArtifactLibraryCard({
   const isVideo = isVideoArtifact(artifact)
   const isHtml = isHtmlArtifact(artifact)
   const cover = useArtifactCover(isImage ? artifact : null, workspaceId)
-  const [thumbFailed, setThumbFailed] = useState(false)
-  const showImage = isImage && !thumbFailed && cover.coverUrl !== null
-  const showVideoThumb = !showImage && isVideo && Boolean(artifact.has_thumbnail) && !thumbFailed
-  const showHtml = !showImage && !showVideoThumb && isHtml
+  const [failedUrl, setFailedUrl] = useState<string | null>(null)
   const fallbackFile = isHtml ? 'index.html' : ''
-  // HTML keeps its own thumb URL; video uses the thumbnail endpoint; image uses the cover hook.
-  const thumbUrl = isHtml
-    ? buildPreviewUrl(artifact, artifact.entry_file || fallbackFile, null, workspaceId)
-    : showVideoThumb
-      ? buildThumbnailUrl(artifact, workspaceId)
-      : (cover.coverUrl ?? buildPreviewUrl(artifact, '', null, workspaceId))
+  const videoThumbUrl =
+    isVideo && artifact.has_thumbnail ? buildThumbnailUrl(artifact, workspaceId) : null
+  const imageThumbUrl = isImage ? cover.coverUrl : null
+  const thumbUrl = imageThumbUrl
+    ? imageThumbUrl
+    : videoThumbUrl
+      ? videoThumbUrl
+      : isHtml
+        ? buildPreviewUrl(artifact, artifact.entry_file || fallbackFile, null, workspaceId)
+        : buildPreviewUrl(artifact, '', null, workspaceId)
+  const thumbFailed = failedUrl === thumbUrl
+  const showImage = imageThumbUrl !== null && !thumbFailed
+  const showVideoThumb = !showImage && videoThumbUrl !== null && !thumbFailed
+  const showHtml = !showImage && !showVideoThumb && isHtml
 
   const handlePreview = useCallback(() => {
     openArtifact(artifact.conversation_id, artifact.id)
@@ -102,7 +107,7 @@ export function ArtifactLibraryCard({
               src={thumbUrl}
               alt={artifact.name}
               loading="lazy"
-              onError={() => setThumbFailed(true)}
+              onError={() => setFailedUrl(thumbUrl)}
               className="size-full object-cover"
               data-testid="artifact-card-thumb"
             />
