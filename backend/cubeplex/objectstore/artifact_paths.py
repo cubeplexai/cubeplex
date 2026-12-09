@@ -58,3 +58,8 @@ async def list_artifact_version_objects(
 
 def artifact_staging_prefix(artifact_id: str, nonce: str) -> str:
     return f"{artifact_root_prefix(artifact_id)}staging/{nonce}/"
+
+
+def artifact_thumbnail_key(artifact_id: str, version: int) -> str:
+    """Object-store key for a version's WebP thumbnail (outside v{n}/ file prefix)."""
+    return f"{artifact_root_prefix(artifact_id)}thumbnails/v{version}.webp"

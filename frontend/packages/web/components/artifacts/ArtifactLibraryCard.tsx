@@ -3,11 +3,16 @@
 import { useCallback, useState } from 'react'
 import Link from 'next/link'
 import { useTranslations } from 'next-intl'
-import { MoreVertical, Download, ExternalLink, Trash2 } from 'lucide-react'
+import { MoreVertical, Download, ExternalLink, Trash2, Play } from 'lucide-react'
 import { usePanelStore } from '@cubeplex/core'
 import type { Artifact } from '@cubeplex/core'
 import { getArtifactIcon } from '@/components/panel/artifact/artifactIcons'
-import { buildDownloadUrl, buildPreviewUrl } from '@/components/panel/artifact/previewUtils'
+import {
+  buildDownloadUrl,
+  buildPreviewUrl,
+  buildThumbnailUrl,
+  isVideoArtifact,
+} from '@/components/panel/artifact/previewUtils'
 import { useArtifactCover } from '@/components/panel/artifact/useArtifactCover'
 import { ArtifactHtmlThumb } from './ArtifactHtmlThumb'
 import {
@@ -43,16 +48,21 @@ export function ArtifactLibraryCard({
   // Carry the artifact id so the conversation page auto-opens its preview panel.
   const conversationHref = `/w/${workspaceId}/conversations/${artifact.conversation_id}?artifact=${artifact.id}`
 
-  const cover = useArtifactCover(artifact, workspaceId)
-  const [thumbFailed, setThumbFailed] = useState(false)
+  const isImage = isImageArtifact(artifact)
+  const isVideo = isVideoArtifact(artifact)
   const isHtml = isHtmlArtifact(artifact)
-  const showImage = isImageArtifact(artifact) && !thumbFailed && cover.coverUrl !== null
-  const showHtml = !showImage && isHtml
+  const cover = useArtifactCover(isImage ? artifact : null, workspaceId)
+  const [thumbFailed, setThumbFailed] = useState(false)
+  const showImage = isImage && !thumbFailed && cover.coverUrl !== null
+  const showVideoThumb = !showImage && isVideo && Boolean(artifact.has_thumbnail) && !thumbFailed
+  const showHtml = !showImage && !showVideoThumb && isHtml
   const fallbackFile = isHtml ? 'index.html' : ''
-  // HTML keeps its own thumb URL; image uses the cover hook result.
+  // HTML keeps its own thumb URL; video uses the thumbnail endpoint; image uses the cover hook.
   const thumbUrl = isHtml
     ? buildPreviewUrl(artifact, artifact.entry_file || fallbackFile, null, workspaceId)
-    : (cover.coverUrl ?? buildPreviewUrl(artifact, '', null, workspaceId))
+    : showVideoThumb
+      ? buildThumbnailUrl(artifact, workspaceId)
+      : (cover.coverUrl ?? buildPreviewUrl(artifact, '', null, workspaceId))
 
   const handlePreview = useCallback(() => {
     openArtifact(artifact.conversation_id, artifact.id)
@@ -85,16 +95,28 @@ export function ArtifactLibraryCard({
       data-testid={`artifact-card-${artifact.id}`}
     >
       <div className="relative aspect-video w-full overflow-hidden bg-muted/40">
-        {showImage ? (
-          // eslint-disable-next-line @next/next/no-img-element -- artifact preview is an authed same-origin URL, not a static asset
-          <img
-            src={thumbUrl}
-            alt={artifact.name}
-            loading="lazy"
-            onError={() => setThumbFailed(true)}
-            className="size-full object-cover"
-            data-testid="artifact-card-thumb"
-          />
+        {showImage || showVideoThumb ? (
+          <>
+            {/* eslint-disable-next-line @next/next/no-img-element -- artifact preview is an authed same-origin URL, not a static asset */}
+            <img
+              src={thumbUrl}
+              alt={artifact.name}
+              loading="lazy"
+              onError={() => setThumbFailed(true)}
+              className="size-full object-cover"
+              data-testid="artifact-card-thumb"
+            />
+            {showVideoThumb && (
+              <div
+                className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/15"
+                data-testid="artifact-card-video-badge"
+              >
+                <span className="flex size-9 items-center justify-center rounded-full bg-background/85 text-foreground shadow-sm backdrop-blur-sm">
+                  <Play className="ml-0.5 size-4 fill-current" />
+                </span>
+              </div>
+            )}
+          </>
         ) : showHtml ? (
           <ArtifactHtmlThumb src={thumbUrl} title={artifact.name} />
         ) : (

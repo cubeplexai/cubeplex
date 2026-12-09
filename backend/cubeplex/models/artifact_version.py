@@ -26,6 +26,7 @@ class ArtifactVersion(CubeplexBase, OrgScopedMixin, table=True):
     path: str = Field(max_length=1024)
     entry_file: str | None = Field(default=None, max_length=255)
     mime_type: str | None = Field(default=None, max_length=128)
+    thumbnail_object_key: str | None = Field(default=None, max_length=1024)
 
     def to_dict(self) -> dict[str, object]:
         """Convert to API-friendly dict."""
@@ -38,6 +39,7 @@ class ArtifactVersion(CubeplexBase, OrgScopedMixin, table=True):
             "path": self.path,
             "entry_file": self.entry_file,
             "mime_type": self.mime_type,
+            "has_thumbnail": self.thumbnail_object_key is not None,
             "created_at": utc_isoformat(self.created_at),
             "updated_at": utc_isoformat(self.updated_at),
         }

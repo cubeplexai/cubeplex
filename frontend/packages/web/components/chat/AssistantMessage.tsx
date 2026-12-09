@@ -22,6 +22,8 @@ import { isMarkdownArtifact } from '@cubeplex/core'
 import { ArtifactCard } from './ArtifactCard'
 import { ImageArtifactCard } from './ImageArtifactCard'
 import { MarkdownArtifactCard } from './MarkdownArtifactCard'
+import { VideoArtifactCard } from './VideoArtifactCard'
+import { isVideoArtifact } from '@/components/panel/artifact/previewUtils'
 import { PresentedFileCard, type PresentedFileMeta } from './PresentedFileCard'
 import { SubAgentCard } from './SubAgentCard'
 import { SubAgentCluster } from './SubAgentCluster'
@@ -451,6 +453,9 @@ function ContentBlockRenderer({
     if (artifact) {
       if (artifact.artifact_type === 'image') {
         return <ImageArtifactCard caption={artifact.name} artifact={artifact} />
+      }
+      if (isVideoArtifact(artifact)) {
+        return <VideoArtifactCard artifact={artifact} />
       }
       if (isMarkdownArtifact(artifact)) {
         return <MarkdownArtifactCard artifact={artifact} />

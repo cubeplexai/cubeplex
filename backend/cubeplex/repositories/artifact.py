@@ -25,6 +25,7 @@ class ArtifactRepository(ScopedRepository[Artifact]):
         entry_file: str | None = None,
         mime_type: str | None = None,
         description: str | None = None,
+        thumbnail_object_key: str | None = None,
     ) -> Artifact:
         """Create a new artifact."""
         artifact = Artifact(
@@ -35,6 +36,7 @@ class ArtifactRepository(ScopedRepository[Artifact]):
             entry_file=entry_file,
             mime_type=mime_type,
             description=description,
+            thumbnail_object_key=thumbnail_object_key,
         )
         return await self.add(artifact)
 
@@ -71,11 +73,43 @@ class ArtifactRepository(ScopedRepository[Artifact]):
         if description is not None:
             artifact.description = description
 
+        # Clear any previous version's thumbnail; the new version sets its own if generated.
+        artifact.thumbnail_object_key = None
         artifact.version += 1
         artifact.updated_at = datetime.now(UTC)
         await self.session.commit()
         await self.session.refresh(artifact)
         return artifact
+
+    async def set_thumbnail_key(
+        self,
+        artifact_id: str,
+        *,
+        version: int,
+        thumbnail_object_key: str,
+    ) -> None:
+        """Persist ``thumbnail_object_key`` on the artifact and its matching version row."""
+        await self.session.execute(
+            update(Artifact)
+            .where(
+                cast(Any, Artifact.id) == artifact_id,
+                cast(Any, Artifact.org_id) == self.org_id,
+                cast(Any, Artifact.workspace_id) == self.workspace_id,
+                cast(Any, Artifact.version) == version,
+            )
+            .values(thumbnail_object_key=thumbnail_object_key)
+        )
+        await self.session.execute(
+            update(ArtifactVersion)
+            .where(
+                cast(Any, ArtifactVersion.artifact_id) == artifact_id,
+                cast(Any, ArtifactVersion.org_id) == self.org_id,
+                cast(Any, ArtifactVersion.workspace_id) == self.workspace_id,
+                cast(Any, ArtifactVersion.version) == version,
+            )
+            .values(thumbnail_object_key=thumbnail_object_key)
+        )
+        await self.session.commit()
 
     async def cas_bump_version(
         self,
@@ -218,6 +252,7 @@ class ArtifactVersionRepository(ScopedRepository[ArtifactVersion]):
         path: str,
         entry_file: str | None = None,
         mime_type: str | None = None,
+        thumbnail_object_key: str | None = None,
     ) -> ArtifactVersion:
         """Create a version snapshot."""
         av = ArtifactVersion(
@@ -228,6 +263,7 @@ class ArtifactVersionRepository(ScopedRepository[ArtifactVersion]):
             path=path,
             entry_file=entry_file,
             mime_type=mime_type,
+            thumbnail_object_key=thumbnail_object_key,
         )
         return await self.add(av)
 
