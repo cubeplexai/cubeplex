@@ -16,6 +16,7 @@ from cubeplex.models.background_task import (
     INFLIGHT_TASK_STATES,
     BackgroundTask,
     BackgroundTaskEvent,
+    BackgroundTaskEventState,
     TaskStopReason,
 )
 from cubeplex.models.conversation import Conversation
@@ -120,8 +121,20 @@ class BackgroundTaskService(BackgroundTaskLifecycle):
                     col(BackgroundTaskEvent.task_id) == col(BackgroundTask.id),
                     col(BackgroundTaskEvent.org_id) == self.org_id,
                     col(BackgroundTaskEvent.workspace_id) == self.workspace_id,
-                    col(BackgroundTaskEvent.state) == "pending",
-                    col(BackgroundTaskEvent.delivery_attempt_id).is_(None),
+                    col(BackgroundTaskEvent.state).in_(
+                        (
+                            BackgroundTaskEventState.pending.value,
+                            BackgroundTaskEventState.claimed.value,
+                        )
+                    ),
+                    or_(
+                        and_(
+                            col(BackgroundTaskEvent.state)
+                            == BackgroundTaskEventState.pending.value,
+                            col(BackgroundTaskEvent.delivery_attempt_id).is_(None),
+                        ),
+                        col(BackgroundTask.notifications_cancelled_at).is_(None),
+                    ),
                 )
                 .exists()
             )

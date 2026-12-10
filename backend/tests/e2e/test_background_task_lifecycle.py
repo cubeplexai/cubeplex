@@ -645,6 +645,26 @@ async def test_environment_stop_and_reset_skip_settled_historical_tasks(
         log_state="complete",
     )
 
+    claimed_notice_bg = await reserve(
+        db_session,
+        reservation_context,
+        spec=replace(reservation_context.spec, tool_call_id="call-claimed-notice-bg"),
+    )
+    await service(db_session).handoff_task(
+        task_id=claimed_notice_bg.task.id,
+        owner_token=claimed_notice_bg.task.owner_token,
+        now=NOW,
+    )
+    await service(db_session).record_observation(
+        task_id=claimed_notice_bg.task.id,
+        owner_token=claimed_notice_bg.task.owner_token,
+        now=NOW,
+        snapshot=ProcessSnapshot(status="exited", exit_code=0),
+        log_state="complete",
+    )
+    for notice in await events(db_session, claimed_notice_bg.task.id):
+        notice.state = "claimed"
+
     inflight = await reserve(
         db_session,
         reservation_context,
@@ -664,10 +684,11 @@ async def test_environment_stop_and_reset_skip_settled_historical_tasks(
     )
     await db_session.commit()
 
-    assert set(stopped) == {pending_notice_bg.task.id, inflight.task.id}
+    assert set(stopped) == {pending_notice_bg.task.id, claimed_notice_bg.task.id, inflight.task.id}
     await db_session.refresh(settled_fg.task)
     await db_session.refresh(settled_bg.task)
     await db_session.refresh(pending_notice_bg.task)
+    await db_session.refresh(claimed_notice_bg.task)
     await db_session.refresh(inflight.task)
     assert settled_fg.task.revision == settled_fg_rev
     assert settled_fg.task.stop_requested_at is None
@@ -675,6 +696,9 @@ async def test_environment_stop_and_reset_skip_settled_historical_tasks(
     assert settled_bg.task.stop_requested_at is None
     assert pending_notice_bg.task.stop_requested_at == stop_time
     assert all(n.state == "discarded" for n in await events(db_session, pending_notice_bg.task.id))
+    assert claimed_notice_bg.task.stop_requested_at == stop_time
+    assert claimed_notice_bg.task.notifications_cancelled_at == stop_time
+    assert all(n.state == "claimed" for n in await events(db_session, claimed_notice_bg.task.id))
     assert inflight.task.stop_requested_at == stop_time
 
     reset_time = NOW + timedelta(seconds=10)
