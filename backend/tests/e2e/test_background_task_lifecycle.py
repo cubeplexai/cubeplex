@@ -728,6 +728,46 @@ async def test_environment_stop_and_reset_skip_settled_historical_tasks(
         == []
     )
 
+    # Calling finalize_environment_reset directly on a terminal, log-complete task with a
+    # pending notice cancels the notice without overwriting last_observed_at or owner_token.
+    direct_reset_bg = await reserve(
+        db_session,
+        reservation_context,
+        spec=replace(reservation_context.spec, tool_call_id="call-direct-reset-bg"),
+    )
+    await service(db_session).handoff_task(
+        task_id=direct_reset_bg.task.id,
+        owner_token=direct_reset_bg.task.owner_token,
+        now=NOW,
+    )
+    await service(db_session).record_observation(
+        task_id=direct_reset_bg.task.id,
+        owner_token=direct_reset_bg.task.owner_token,
+        now=NOW,
+        snapshot=ProcessSnapshot(status="exited", exit_code=0),
+        log_state="complete",
+    )
+    await db_session.commit()
+    original_owner_token = direct_reset_bg.task.owner_token
+
+    direct_reset_time = reset_time + timedelta(seconds=10)
+    assert (
+        await service(db_session).finalize_environment_reset(
+            user_sandbox_id=reservation_context.details.user_sandbox_id,
+            sandbox_instance_id=reservation_context.details.sandbox_instance_id,
+            reason=TaskStopReason.user_stop,
+            now=direct_reset_time,
+        )
+        == []
+    )
+    await db_session.commit()
+    await db_session.refresh(direct_reset_bg.task)
+    assert direct_reset_bg.task.stop_requested_at == direct_reset_time
+    assert direct_reset_bg.task.notifications_cancelled_at == direct_reset_time
+    assert direct_reset_bg.task.last_observed_at == NOW
+    assert direct_reset_bg.task.owner_token == original_owner_token
+    assert all(n.state == "discarded" for n in await events(db_session, direct_reset_bg.task.id))
+
 
 async def test_environment_stop_and_reset_do_not_lock_user_sandbox_row(
     db_session: AsyncSession,

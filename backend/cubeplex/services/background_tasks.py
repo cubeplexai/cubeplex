@@ -155,6 +155,7 @@ class BackgroundTaskService(BackgroundTaskLifecycle):
         the task stop state machine in conversation order, so a replacement
         instance can never inherit the old instance's stop request.
         """
+        _require_aware(now)
         if not user_sandbox_id or not sandbox_instance_id:
             return []
         task_ids = list(
@@ -186,19 +187,18 @@ class BackgroundTaskService(BackgroundTaskLifecycle):
         now: datetime,
     ) -> list[str]:
         """Terminalize tasks bound to a sandbox whose guest compute was restarted in place."""
+        _require_aware(now)
         stopped = await self.request_environment_stop(
             user_sandbox_id=user_sandbox_id,
             sandbox_instance_id=sandbox_instance_id,
             reason=reason,
             now=now,
         )
-        for task_id in stopped:
-            await self.finalize_task_environment_reset(
-                task_id=task_id,
-                sandbox_instance_id=sandbox_instance_id,
-                now=now,
-            )
-        return stopped
+        return await self.finalize_tasks_environment_reset(
+            task_ids=stopped,
+            sandbox_instance_id=sandbox_instance_id,
+            now=now,
+        )
 
     async def reserve_task(
         self,

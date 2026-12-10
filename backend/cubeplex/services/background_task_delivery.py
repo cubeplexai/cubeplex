@@ -25,6 +25,7 @@ from cubeplex.models.background_task import (
     BackgroundTaskEventState,
     TaskResultReadiness,
 )
+from cubeplex.models.conversation import Conversation
 from cubeplex.models.conversation_execution import ConversationExecutionAdmission
 from cubeplex.models.steering_message import SteeringMessage
 from cubeplex.repositories.steering_message import (
@@ -86,9 +87,9 @@ class BackgroundTaskDeliveryService:
     ) -> list[ClaimedBackgroundTaskNotice]:
         require_aware(now)
         require_aware(owner_until)
-        candidate_ids = list(
-            await self.session.scalars(
-                select(col(BackgroundTaskEvent.id))
+        candidates = (
+            await self.session.execute(
+                select(col(BackgroundTaskEvent.id), col(BackgroundTaskEvent.conversation_id))
                 .join(
                     BackgroundTask,
                     col(BackgroundTask.id) == col(BackgroundTaskEvent.task_id),
@@ -118,9 +119,23 @@ class BackgroundTaskDeliveryService:
                 )
                 .limit(limit)
             )
-        )
+        ).all()
+        # Pre-lock conversations in deterministic ID order so cross-conversation claims
+        # cannot AB-BA deadlock with environment-level Conversation FOR UPDATE sweeps.
+        conversation_ids = sorted({conversation_id for _, conversation_id in candidates})
+        if conversation_ids:
+            await self.session.execute(
+                select(col(Conversation.id))
+                .where(
+                    col(Conversation.id).in_(conversation_ids),
+                    col(Conversation.org_id) == self.org_id,
+                    col(Conversation.workspace_id) == self.workspace_id,
+                )
+                .order_by(col(Conversation.id))
+                .with_for_update(key_share=True)
+            )
         claimed: list[ClaimedBackgroundTaskNotice] = []
-        for notice_id in candidate_ids:
+        for notice_id, _ in candidates:
             claim = await self._claim_one(
                 notice_id,
                 owner_token=owner_token,

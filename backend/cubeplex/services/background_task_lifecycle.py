@@ -188,6 +188,108 @@ class BackgroundTaskLifecycle:
         )
         return conversation, task, command
 
+    async def _lock_command_tasks_without_sandbox(
+        self, task_ids: list[str]
+    ) -> tuple[dict[str, Conversation], list[BackgroundTask], list[SandboxCommand]]:
+        """Lock multiple command tasks in strict global tier order without UserSandbox."""
+        unique_ids = sorted(dict.fromkeys(task_ids))
+        if not unique_ids:
+            return {}, [], []
+        headers = (
+            await self.session.execute(
+                select(
+                    col(BackgroundTask.id),
+                    col(BackgroundTask.conversation_id),
+                    col(BackgroundTask.admission_id),
+                )
+                .join(SandboxCommand, col(SandboxCommand.task_id) == col(BackgroundTask.id))
+                .where(
+                    col(BackgroundTask.id).in_(unique_ids),
+                    col(BackgroundTask.org_id) == self.org_id,
+                    col(BackgroundTask.workspace_id) == self.workspace_id,
+                    col(SandboxCommand.org_id) == self.org_id,
+                    col(SandboxCommand.workspace_id) == self.workspace_id,
+                )
+            )
+        ).all()
+        if len(headers) != len(unique_ids):
+            raise LookupError("task not found")
+        conversation_ids = sorted({row.conversation_id for row in headers})
+        admission_ids = sorted({row.admission_id for row in headers})
+        conversations = list(
+            (
+                await self.session.execute(
+                    select(Conversation)
+                    .where(
+                        col(Conversation.id).in_(conversation_ids),
+                        col(Conversation.org_id) == self.org_id,
+                        col(Conversation.workspace_id) == self.workspace_id,
+                    )
+                    .order_by(col(Conversation.id))
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            ).scalars()
+        )
+        conversations_by_id = {c.id: c for c in conversations}
+        if len(conversations_by_id) != len(conversation_ids):
+            raise LookupError("task not found")
+        admissions = list(
+            (
+                await self.session.execute(
+                    select(ConversationExecutionAdmission)
+                    .where(
+                        col(ConversationExecutionAdmission.id).in_(admission_ids),
+                        col(ConversationExecutionAdmission.org_id) == self.org_id,
+                        col(ConversationExecutionAdmission.workspace_id) == self.workspace_id,
+                    )
+                    .order_by(col(ConversationExecutionAdmission.id))
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            ).scalars()
+        )
+        admissions_by_id = {a.id: a for a in admissions}
+        if any(
+            row.admission_id not in admissions_by_id
+            or admissions_by_id[row.admission_id].conversation_id != row.conversation_id
+            for row in headers
+        ):
+            raise LookupError("execution admission not found")
+        tasks = list(
+            (
+                await self.session.execute(
+                    select(BackgroundTask)
+                    .where(
+                        col(BackgroundTask.id).in_(unique_ids),
+                        col(BackgroundTask.org_id) == self.org_id,
+                        col(BackgroundTask.workspace_id) == self.workspace_id,
+                    )
+                    .order_by(col(BackgroundTask.id))
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            ).scalars()
+        )
+        commands = list(
+            (
+                await self.session.execute(
+                    select(SandboxCommand)
+                    .where(
+                        col(SandboxCommand.task_id).in_(unique_ids),
+                        col(SandboxCommand.org_id) == self.org_id,
+                        col(SandboxCommand.workspace_id) == self.workspace_id,
+                    )
+                    .order_by(col(SandboxCommand.id))
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            ).scalars()
+        )
+        if len(tasks) != len(unique_ids) or len(commands) != len(unique_ids):
+            raise LookupError("task not found")
+        return conversations_by_id, tasks, commands
+
     @staticmethod
     def _require_owner(task: BackgroundTask, owner_token: str, now: datetime) -> None:
         require_aware(now)
@@ -436,28 +538,59 @@ class BackgroundTaskLifecycle:
         sandbox_instance_id: str,
         now: datetime,
     ) -> None:
+        await self.finalize_tasks_environment_reset(
+            task_ids=[task_id],
+            sandbox_instance_id=sandbox_instance_id,
+            now=now,
+        )
+
+    async def finalize_tasks_environment_reset(
+        self,
+        *,
+        task_ids: list[str],
+        sandbox_instance_id: str,
+        now: datetime,
+    ) -> list[str]:
         require_aware(now)
-        conversation, task, command = await self._lock_command_task_without_sandbox(task_id)
-        if not sandbox_instance_id or command.sandbox_instance_id != sandbox_instance_id:
-            return
-        if task.state not in TERMINAL_TASK_STATES:
-            task.state = "cancelled" if task.stop_requested_at is not None else "failed"
-            task.finished_at = command.finished_at = now
-            command.status = "killed"
-            task.result_ref = command.log_path or None
-            if command.monitor_outcome is None:
-                task.result_summary = "sandbox compute was restarted; process exit code is unknown"
-        if command.log_state != "complete":
-            command.log_state = "unavailable"
-            task.result_unavailable_reason = (
-                "sandbox compute was restarted before final output could be collected"
+        if not task_ids or not sandbox_instance_id:
+            return []
+        conversations_by_id, tasks, commands = await self._lock_command_tasks_without_sandbox(
+            task_ids
+        )
+        by_task = {task.id: task for task in tasks}
+        reset_ids: list[str] = []
+        for command in commands:
+            assert command.task_id is not None
+            task = by_task[command.task_id]
+            if command.sandbox_instance_id != sandbox_instance_id:
+                continue
+            if task.state in TERMINAL_TASK_STATES and command.log_state == "complete":
+                continue
+            if task.state not in TERMINAL_TASK_STATES:
+                task.state = "cancelled" if task.stop_requested_at is not None else "failed"
+                task.finished_at = command.finished_at = now
+                command.status = "killed"
+                task.result_ref = command.log_path or None
+                if command.monitor_outcome is None:
+                    task.result_summary = (
+                        "sandbox compute was restarted; process exit code is unknown"
+                    )
+            if command.log_state != "complete":
+                command.log_state = "unavailable"
+                task.result_unavailable_reason = (
+                    "sandbox compute was restarted before final output could be collected"
+                )
+            task.owner_token = None
+            task.owner_until = None
+            task.last_observed_at = now
+            task.revision += 1
+            await self._ensure_completion(
+                conversations_by_id[task.conversation_id], task, command, now
             )
-        task.owner_token = None
-        task.owner_until = None
-        task.last_observed_at = now
-        task.revision += 1
-        await self._ensure_completion(conversation, task, command, now)
-        await self.session.flush()
+            reset_ids.append(task.id)
+        if reset_ids:
+            await self.session.flush()
+        return sorted(reset_ids)
 
     async def register_start_receipt(
         self,
@@ -533,16 +666,49 @@ class BackgroundTaskLifecycle:
         self, *, task_ids: list[str], reason: TaskStopReason, now: datetime
     ) -> list[str]:
         """Stop only the selected tasks, without crossing an environment boundary."""
-        selected: set[str] = set()
-        for task_id in dict.fromkeys(task_ids):
-            selected.update(
-                await self._request_task_stop(
-                    task_id=task_id,
-                    reason=reason,
-                    now=now,
-                    include_descendants=False,
+        require_aware(now)
+        if not task_ids:
+            return []
+        (
+            conversations_by_id,
+            selected_tasks,
+            commands,
+        ) = await self._lock_command_tasks_without_sandbox(task_ids)
+        selected = {task.id for task in selected_tasks}
+        for task in selected_tasks:
+            task.stop_requested_at = task.stop_requested_at or now
+            if task.stop_reason is None or reason in USER_STOP_REASONS:
+                task.stop_reason = reason.value
+            if reason in USER_STOP_REASONS:
+                task.notifications_cancelled_at = task.notifications_cancelled_at or now
+            task.revision += 1
+        if reason in USER_STOP_REASONS:
+            notices = (
+                await self.session.execute(
+                    select(BackgroundTaskEvent)
+                    .where(
+                        col(BackgroundTaskEvent.org_id) == self.org_id,
+                        col(BackgroundTaskEvent.workspace_id) == self.workspace_id,
+                        col(BackgroundTaskEvent.task_id).in_(selected),
+                        col(BackgroundTaskEvent.state) == "pending",
+                        col(BackgroundTaskEvent.delivery_attempt_id).is_(None),
+                    )
+                    .order_by(col(BackgroundTaskEvent.id))
+                    .with_for_update()
                 )
+            ).scalars()
+            for notice in notices:
+                notice.state = "discarded"
+                notice.discard_reason = reason.value
+                notice.revision += 1
+        by_task = {task.id: task for task in selected_tasks}
+        for command in commands:
+            assert command.task_id is not None
+            task = by_task[command.task_id]
+            await self._ensure_completion(
+                conversations_by_id[task.conversation_id], task, command, now
             )
+        await self.session.flush()
         return sorted(selected)
 
     async def _request_task_stop(
