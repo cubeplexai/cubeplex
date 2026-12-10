@@ -12,7 +12,7 @@ from cubeloop.checkpointer.exceptions import (
 )
 from loguru import logger
 from redis.asyncio import Redis
-from sqlalchemy import and_, delete, or_, select
+from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlmodel import col
 from uuid_utils import uuid7
@@ -86,41 +86,64 @@ class BackgroundTaskDeliveryService:
     ) -> list[ClaimedBackgroundTaskNotice]:
         require_aware(now)
         require_aware(owner_until)
-        candidate_ids = list(
-            await self.session.scalars(
-                select(col(BackgroundTaskEvent.id))
-                .join(
-                    BackgroundTask,
-                    col(BackgroundTask.id) == col(BackgroundTaskEvent.task_id),
-                )
-                .where(
-                    col(BackgroundTaskEvent.org_id) == self.org_id,
-                    col(BackgroundTaskEvent.workspace_id) == self.workspace_id,
-                    col(BackgroundTask.result_readiness) != TaskResultReadiness.pending.value,
-                    or_(
-                        col(BackgroundTaskEvent.state) == BackgroundTaskEventState.pending.value,
-                        (
-                            (
-                                col(BackgroundTaskEvent.state)
-                                == BackgroundTaskEventState.claimed.value
-                            )
-                            & col(BackgroundTaskEvent.delivery_attempt_id).is_(None)
-                            & (
-                                col(BackgroundTaskEvent.owner_until).is_(None)
-                                | (col(BackgroundTaskEvent.owner_until) <= now)
-                            )
-                        ),
-                    ),
-                )
-                .order_by(
-                    col(BackgroundTaskEvent.created_at),
-                    col(BackgroundTaskEvent.id),
-                )
-                .limit(limit)
+        # Select the oldest `limit` ready notices, then order the batch in SQL by
+        # `conversation_id` so cross-conversation Conversation FOR KEY SHARE locks use
+        # the exact same DB collation order as environment-level Conversation FOR UPDATE
+        # sweeps, without altering `_lock_authorized_conversation`'s lock order.
+        candidate_subquery = (
+            select(
+                col(BackgroundTaskEvent.id).label("notice_id"),
+                col(BackgroundTaskEvent.conversation_id).label("conversation_id"),
+                col(BackgroundTaskEvent.created_at).label("created_at"),
             )
+            .join(
+                BackgroundTask,
+                col(BackgroundTask.id) == col(BackgroundTaskEvent.task_id),
+            )
+            .where(
+                col(BackgroundTaskEvent.org_id) == self.org_id,
+                col(BackgroundTaskEvent.workspace_id) == self.workspace_id,
+                col(BackgroundTask.result_readiness) != TaskResultReadiness.pending.value,
+                or_(
+                    col(BackgroundTaskEvent.state) == BackgroundTaskEventState.pending.value,
+                    (
+                        (col(BackgroundTaskEvent.state) == BackgroundTaskEventState.claimed.value)
+                        & col(BackgroundTaskEvent.delivery_attempt_id).is_(None)
+                        & (
+                            col(BackgroundTaskEvent.owner_until).is_(None)
+                            | (col(BackgroundTaskEvent.owner_until) <= now)
+                        )
+                    ),
+                ),
+            )
+            .order_by(
+                col(BackgroundTaskEvent.created_at),
+                col(BackgroundTaskEvent.id),
+            )
+            .limit(limit)
+            .subquery()
         )
-        claimed: list[ClaimedBackgroundTaskNotice] = []
-        for notice_id in candidate_ids:
+        ordered_candidates = (
+            await self.session.execute(
+                select(
+                    candidate_subquery.c.notice_id,
+                    func.row_number()
+                    .over(
+                        order_by=(
+                            candidate_subquery.c.created_at,
+                            candidate_subquery.c.notice_id,
+                        )
+                    )
+                    .label("position"),
+                ).order_by(
+                    candidate_subquery.c.conversation_id,
+                    candidate_subquery.c.created_at,
+                    candidate_subquery.c.notice_id,
+                )
+            )
+        ).all()
+        claimed_by_position: list[tuple[int, ClaimedBackgroundTaskNotice]] = []
+        for notice_id, position in ordered_candidates:
             claim = await self._claim_one(
                 notice_id,
                 owner_token=owner_token,
@@ -128,7 +151,9 @@ class BackgroundTaskDeliveryService:
                 owner_until=owner_until,
             )
             if claim is not None:
-                claimed.append(claim)
+                claimed_by_position.append((int(position), claim))
+        claimed_by_position.sort(key=lambda item: item[0])
+        claimed = [claim for _, claim in claimed_by_position]
         await self.session.flush()
         return claimed
 

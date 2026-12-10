@@ -7,7 +7,7 @@ commits a partial task/command pair or performs provider I/O under database lock
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import ColumnElement, and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col
 
@@ -15,6 +15,8 @@ from cubeplex.config import MAX_COMMAND_TIMEOUT_SECONDS, get_command_default_tim
 from cubeplex.models.background_task import (
     INFLIGHT_TASK_STATES,
     BackgroundTask,
+    BackgroundTaskEvent,
+    BackgroundTaskEventState,
     TaskStopReason,
 )
 from cubeplex.models.conversation import Conversation
@@ -28,7 +30,7 @@ from cubeplex.repositories.background_task import (
 from cubeplex.repositories.conversation import ConversationRepository
 from cubeplex.repositories.sandbox_command import MAX_INFLIGHT_COMMANDS, SandboxCommandCapError
 from cubeplex.sandbox.scope import get_workspace_sandbox_mode, resolve_sandbox_target_pure
-from cubeplex.services.background_task_lifecycle import BackgroundTaskLifecycle
+from cubeplex.services.background_task_lifecycle import USER_STOP_REASONS, BackgroundTaskLifecycle
 
 
 class TaskExecutionRevokedError(ValueError):
@@ -102,6 +104,42 @@ class BackgroundTaskService(BackgroundTaskLifecycle):
             session, org_id=org_id, workspace_id=workspace_id
         )
 
+    def _environment_cleanup_filter(self, *, include_pending_events: bool) -> ColumnElement[bool]:
+        conditions: list[ColumnElement[bool]] = [
+            col(BackgroundTask.state).in_(INFLIGHT_TASK_STATES),
+            col(SandboxCommand.log_state).in_(("pending", "retrying")),
+            and_(
+                col(BackgroundTask.backgrounded_at).is_(None),
+                col(BackgroundTask.foreground_result_delivered_at).is_(None),
+                col(BackgroundTask.notifications_cancelled_at).is_(None),
+            ),
+        ]
+        if include_pending_events:
+            conditions.append(
+                select(col(BackgroundTaskEvent.id))
+                .where(
+                    col(BackgroundTaskEvent.task_id) == col(BackgroundTask.id),
+                    col(BackgroundTaskEvent.org_id) == self.org_id,
+                    col(BackgroundTaskEvent.workspace_id) == self.workspace_id,
+                    col(BackgroundTaskEvent.state).in_(
+                        (
+                            BackgroundTaskEventState.pending.value,
+                            BackgroundTaskEventState.claimed.value,
+                        )
+                    ),
+                    or_(
+                        and_(
+                            col(BackgroundTaskEvent.state)
+                            == BackgroundTaskEventState.pending.value,
+                            col(BackgroundTaskEvent.delivery_attempt_id).is_(None),
+                        ),
+                        col(BackgroundTask.notifications_cancelled_at).is_(None),
+                    ),
+                )
+                .exists()
+            )
+        return or_(*conditions)
+
     async def request_environment_stop(
         self,
         *,
@@ -117,6 +155,7 @@ class BackgroundTaskService(BackgroundTaskLifecycle):
         the task stop state machine in conversation order, so a replacement
         instance can never inherit the old instance's stop request.
         """
+        _require_aware(now)
         if not user_sandbox_id or not sandbox_instance_id:
             return []
         task_ids = list(
@@ -130,6 +169,9 @@ class BackgroundTaskService(BackgroundTaskLifecycle):
                     col(SandboxCommand.workspace_id) == self.workspace_id,
                     col(SandboxCommand.user_sandbox_id) == user_sandbox_id,
                     col(SandboxCommand.sandbox_instance_id) == sandbox_instance_id,
+                    self._environment_cleanup_filter(
+                        include_pending_events=reason in USER_STOP_REASONS
+                    ),
                 )
                 .order_by(col(BackgroundTask.conversation_id), col(BackgroundTask.id))
             )
@@ -145,19 +187,18 @@ class BackgroundTaskService(BackgroundTaskLifecycle):
         now: datetime,
     ) -> list[str]:
         """Terminalize tasks bound to a sandbox whose guest compute was restarted in place."""
+        _require_aware(now)
         stopped = await self.request_environment_stop(
             user_sandbox_id=user_sandbox_id,
             sandbox_instance_id=sandbox_instance_id,
             reason=reason,
             now=now,
         )
-        for task_id in stopped:
-            await self.finalize_task_environment_reset(
-                task_id=task_id,
-                sandbox_instance_id=sandbox_instance_id,
-                now=now,
-            )
-        return stopped
+        return await self.finalize_tasks_environment_reset(
+            task_ids=stopped,
+            sandbox_instance_id=sandbox_instance_id,
+            now=now,
+        )
 
     async def reserve_task(
         self,
