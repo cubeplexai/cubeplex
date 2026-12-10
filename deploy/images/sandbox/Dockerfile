@@ -403,6 +403,6 @@ RUN printf '[install]\nprefix = /workspace/.python-packages\n' > /opt/venv/pip.c
 
 ENV NPM_CONFIG_PREFIX=/workspace/.npm-global \
     NODE_PATH=/workspace/.npm-global/lib/node_modules:/usr/local/lib/node_modules \
-    PATH="/workspace/.npm-global/bin:/workspace/.python-packages/bin:/opt/venv/bin:$PATH"
+    PATH="/workspace/.local/bin:/workspace/.npm-global/bin:/workspace/.python-packages/bin:/opt/venv/bin:$PATH"
 
 WORKDIR /workspace
