@@ -25,7 +25,6 @@ from cubeplex.models.background_task import (
     BackgroundTaskEventState,
     TaskResultReadiness,
 )
-from cubeplex.models.conversation import Conversation
 from cubeplex.models.conversation_execution import ConversationExecutionAdmission
 from cubeplex.models.steering_message import SteeringMessage
 from cubeplex.repositories.steering_message import (
@@ -120,22 +119,15 @@ class BackgroundTaskDeliveryService:
                 .limit(limit)
             )
         ).all()
-        # Pre-lock conversations in deterministic ID order so cross-conversation claims
-        # cannot AB-BA deadlock with environment-level Conversation FOR UPDATE sweeps.
-        conversation_ids = sorted({conversation_id for _, conversation_id in candidates})
-        if conversation_ids:
-            await self.session.execute(
-                select(col(Conversation.id))
-                .where(
-                    col(Conversation.id).in_(conversation_ids),
-                    col(Conversation.org_id) == self.org_id,
-                    col(Conversation.workspace_id) == self.workspace_id,
-                )
-                .order_by(col(Conversation.id))
-                .with_for_update(key_share=True)
-            )
-        claimed: list[ClaimedBackgroundTaskNotice] = []
-        for notice_id, _ in candidates:
+        # Process candidates in deterministic conversation_id order so cross-conversation
+        # Conversation FOR KEY SHARE locks align with environment-level Conversation
+        # FOR UPDATE sweeps without altering _lock_authorized_conversation's lock order.
+        ordered_candidates = sorted(
+            enumerate(candidates),
+            key=lambda item: (item[1][1], item[0]),
+        )
+        claimed_by_position: list[tuple[int, ClaimedBackgroundTaskNotice]] = []
+        for position, (notice_id, _) in ordered_candidates:
             claim = await self._claim_one(
                 notice_id,
                 owner_token=owner_token,
@@ -143,7 +135,9 @@ class BackgroundTaskDeliveryService:
                 owner_until=owner_until,
             )
             if claim is not None:
-                claimed.append(claim)
+                claimed_by_position.append((position, claim))
+        claimed_by_position.sort(key=lambda item: item[0])
+        claimed = [claim for _, claim in claimed_by_position]
         await self.session.flush()
         return claimed
 

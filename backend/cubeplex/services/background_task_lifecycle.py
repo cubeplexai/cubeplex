@@ -695,6 +695,7 @@ class BackgroundTaskLifecycle:
                     )
                     .order_by(col(BackgroundTaskEvent.id))
                     .with_for_update()
+                    .execution_options(populate_existing=True)
                 )
             ).scalars()
             for notice in notices:
@@ -766,7 +767,9 @@ class BackgroundTaskLifecycle:
                         col(BackgroundTaskEvent.state) == "pending",
                         col(BackgroundTaskEvent.delivery_attempt_id).is_(None),
                     )
+                    .order_by(col(BackgroundTaskEvent.id))
                     .with_for_update()
+                    .execution_options(populate_existing=True)
                 )
             ).scalars()
             for notice in notices:
@@ -783,6 +786,7 @@ class BackgroundTaskLifecycle:
                             col(SandboxCommand.workspace_id) == self.workspace_id,
                             col(SandboxCommand.task_id).in_(selected),
                         )
+                        .order_by(col(SandboxCommand.id))
                         .with_for_update()
                         .execution_options(populate_existing=True)
                     )
