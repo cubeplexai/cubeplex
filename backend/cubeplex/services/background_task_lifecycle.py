@@ -87,9 +87,9 @@ class BackgroundTaskLifecycle:
         self.workspace_id = workspace_id
         self.tasks = BackgroundTaskRepository(session, org_id=org_id, workspace_id=workspace_id)
 
-    async def _lock_command_task(
-        self, task_id: str
-    ) -> tuple[Conversation, UserSandbox, BackgroundTask, SandboxCommand]:
+    async def _lock_command_task_core(
+        self, task_id: str, *, lock_sandbox: bool
+    ) -> tuple[Conversation, UserSandbox | None, BackgroundTask, SandboxCommand]:
         header = (
             await self.session.execute(
                 select(
@@ -135,18 +135,20 @@ class BackgroundTaskLifecycle:
         )
         if admission is None:
             raise LookupError("execution admission not found")
-        sandbox = (
-            await self.session.execute(
-                select(UserSandbox)
-                .where(
-                    col(UserSandbox.id) == header.user_sandbox_id,
-                    col(UserSandbox.org_id) == self.org_id,
-                    col(UserSandbox.workspace_id) == self.workspace_id,
+        sandbox: UserSandbox | None = None
+        if lock_sandbox:
+            sandbox = (
+                await self.session.execute(
+                    select(UserSandbox)
+                    .where(
+                        col(UserSandbox.id) == header.user_sandbox_id,
+                        col(UserSandbox.org_id) == self.org_id,
+                        col(UserSandbox.workspace_id) == self.workspace_id,
+                    )
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
                 )
-                .with_for_update()
-                .execution_options(populate_existing=True)
-            )
-        ).scalar_one_or_none()
+            ).scalar_one_or_none()
         task = await self.tasks.get_locked(task_id)
         command = (
             await self.session.execute(
@@ -160,9 +162,31 @@ class BackgroundTaskLifecycle:
                 .execution_options(populate_existing=True)
             )
         ).scalar_one_or_none()
-        if conversation is None or sandbox is None or task is None or command is None:
+        if (
+            conversation is None
+            or (lock_sandbox and sandbox is None)
+            or task is None
+            or command is None
+        ):
             raise LookupError("task not found")
         return conversation, sandbox, task, command
+
+    async def _lock_command_task(
+        self, task_id: str
+    ) -> tuple[Conversation, UserSandbox, BackgroundTask, SandboxCommand]:
+        conversation, sandbox, task, command = await self._lock_command_task_core(
+            task_id, lock_sandbox=True
+        )
+        assert sandbox is not None
+        return conversation, sandbox, task, command
+
+    async def _lock_command_task_without_sandbox(
+        self, task_id: str
+    ) -> tuple[Conversation, BackgroundTask, SandboxCommand]:
+        conversation, _, task, command = await self._lock_command_task_core(
+            task_id, lock_sandbox=False
+        )
+        return conversation, task, command
 
     @staticmethod
     def _require_owner(task: BackgroundTask, owner_token: str, now: datetime) -> None:
@@ -413,7 +437,7 @@ class BackgroundTaskLifecycle:
         now: datetime,
     ) -> None:
         require_aware(now)
-        conversation, _, task, command = await self._lock_command_task(task_id)
+        conversation, task, command = await self._lock_command_task_without_sandbox(task_id)
         if not sandbox_instance_id or command.sandbox_instance_id != sandbox_instance_id:
             return
         if task.state not in TERMINAL_TASK_STATES:
@@ -530,32 +554,35 @@ class BackgroundTaskLifecycle:
         include_descendants: bool,
     ) -> list[str]:
         require_aware(now)
-        conversation, _, _, _ = await self._lock_command_task(task_id)
-        rows = list(
-            (
-                await self.session.execute(
-                    select(BackgroundTask)
-                    .where(
-                        col(BackgroundTask.org_id) == self.org_id,
-                        col(BackgroundTask.workspace_id) == self.workspace_id,
-                        col(BackgroundTask.conversation_id) == conversation.id,
-                    )
-                    .order_by(col(BackgroundTask.id))
-                    .with_for_update()
-                    .execution_options(populate_existing=True)
-                )
-            ).scalars()
+        conversation, locked_task, locked_command = await self._lock_command_task_without_sandbox(
+            task_id
         )
         selected = {task_id}
         if include_descendants:
+            rows = list(
+                (
+                    await self.session.execute(
+                        select(BackgroundTask)
+                        .where(
+                            col(BackgroundTask.org_id) == self.org_id,
+                            col(BackgroundTask.workspace_id) == self.workspace_id,
+                            col(BackgroundTask.conversation_id) == conversation.id,
+                        )
+                        .order_by(col(BackgroundTask.id))
+                        .with_for_update()
+                        .execution_options(populate_existing=True)
+                    )
+                ).scalars()
+            )
             while True:
                 children = {row.id for row in rows if row.parent_task_id in selected}
                 if children <= selected:
                     break
                 selected.update(children)
-        for task in rows:
-            if task.id not in selected:
-                continue
+            selected_tasks = [row for row in rows if row.id in selected]
+        else:
+            selected_tasks = [locked_task]
+        for task in selected_tasks:
             task.stop_requested_at = task.stop_requested_at or now
             if task.stop_reason is None or reason in USER_STOP_REASONS:
                 task.stop_reason = reason.value
@@ -580,19 +607,24 @@ class BackgroundTaskLifecycle:
                 notice.state = "discarded"
                 notice.discard_reason = reason.value
                 notice.revision += 1
-        commands = (
-            await self.session.execute(
-                select(SandboxCommand)
-                .where(
-                    col(SandboxCommand.org_id) == self.org_id,
-                    col(SandboxCommand.workspace_id) == self.workspace_id,
-                    col(SandboxCommand.task_id).in_(selected),
-                )
-                .with_for_update()
-                .execution_options(populate_existing=True)
+        if include_descendants:
+            commands = list(
+                (
+                    await self.session.execute(
+                        select(SandboxCommand)
+                        .where(
+                            col(SandboxCommand.org_id) == self.org_id,
+                            col(SandboxCommand.workspace_id) == self.workspace_id,
+                            col(SandboxCommand.task_id).in_(selected),
+                        )
+                        .with_for_update()
+                        .execution_options(populate_existing=True)
+                    )
+                ).scalars()
             )
-        ).scalars()
-        by_task = {task.id: task for task in rows}
+        else:
+            commands = [locked_command]
+        by_task = {task.id: task for task in selected_tasks}
         for command in commands:
             assert command.task_id is not None
             await self._ensure_completion(conversation, by_task[command.task_id], command, now)

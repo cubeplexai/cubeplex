@@ -579,3 +579,184 @@ async def test_terminal_task_log_retry_stops_after_retry_window(
     )
     assert item.command.log_state == "unavailable"
     assert item.task.result_unavailable_reason == "original sandbox instance is transitional"
+
+
+async def test_environment_stop_and_reset_skip_settled_historical_tasks(
+    db_session: AsyncSession, reservation_context: ReservationContext
+) -> None:
+    settled_fg = await reserve(
+        db_session,
+        reservation_context,
+        spec=replace(reservation_context.spec, tool_call_id="call-settled-fg"),
+    )
+    await service(db_session).record_observation(
+        task_id=settled_fg.task.id,
+        owner_token=settled_fg.task.owner_token,
+        now=NOW,
+        snapshot=ProcessSnapshot(status="exited", exit_code=0),
+        log_state="complete",
+    )
+    await service(db_session).record_foreground_delivery(
+        task_id=settled_fg.task.id,
+        owner_token=settled_fg.task.owner_token,
+        evidence=ForegroundResultEvidence(
+            run_id=settled_fg.task.originating_run_id,
+            tool_call_id=settled_fg.task.tool_call_id,
+            agent_id=settled_fg.task.agent_id,
+        ),
+        now=NOW,
+    )
+
+    settled_bg = await reserve(
+        db_session,
+        reservation_context,
+        spec=replace(reservation_context.spec, tool_call_id="call-settled-bg"),
+    )
+    await service(db_session).handoff_task(
+        task_id=settled_bg.task.id,
+        owner_token=settled_bg.task.owner_token,
+        now=NOW,
+    )
+    await service(db_session).record_observation(
+        task_id=settled_bg.task.id,
+        owner_token=settled_bg.task.owner_token,
+        now=NOW,
+        snapshot=ProcessSnapshot(status="exited", exit_code=0),
+        log_state="complete",
+    )
+    for notice in await events(db_session, settled_bg.task.id):
+        notice.state = "delivered"
+
+    pending_notice_bg = await reserve(
+        db_session,
+        reservation_context,
+        spec=replace(reservation_context.spec, tool_call_id="call-pending-notice-bg"),
+    )
+    await service(db_session).handoff_task(
+        task_id=pending_notice_bg.task.id,
+        owner_token=pending_notice_bg.task.owner_token,
+        now=NOW,
+    )
+    await service(db_session).record_observation(
+        task_id=pending_notice_bg.task.id,
+        owner_token=pending_notice_bg.task.owner_token,
+        now=NOW,
+        snapshot=ProcessSnapshot(status="exited", exit_code=0),
+        log_state="complete",
+    )
+
+    inflight = await reserve(
+        db_session,
+        reservation_context,
+        spec=replace(reservation_context.spec, tool_call_id="call-inflight"),
+    )
+    await db_session.commit()
+
+    settled_fg_rev = settled_fg.task.revision
+    settled_bg_rev = settled_bg.task.revision
+    stop_time = NOW + timedelta(seconds=5)
+
+    stopped = await service(db_session).request_environment_stop(
+        user_sandbox_id=reservation_context.details.user_sandbox_id,
+        sandbox_instance_id=reservation_context.details.sandbox_instance_id,
+        reason=TaskStopReason.user_stop,
+        now=stop_time,
+    )
+    await db_session.commit()
+
+    assert set(stopped) == {pending_notice_bg.task.id, inflight.task.id}
+    await db_session.refresh(settled_fg.task)
+    await db_session.refresh(settled_bg.task)
+    await db_session.refresh(pending_notice_bg.task)
+    await db_session.refresh(inflight.task)
+    assert settled_fg.task.revision == settled_fg_rev
+    assert settled_fg.task.stop_requested_at is None
+    assert settled_bg.task.revision == settled_bg_rev
+    assert settled_bg.task.stop_requested_at is None
+    assert pending_notice_bg.task.stop_requested_at == stop_time
+    assert all(n.state == "discarded" for n in await events(db_session, pending_notice_bg.task.id))
+    assert inflight.task.stop_requested_at == stop_time
+
+    reset_time = NOW + timedelta(seconds=10)
+    reset_ids = await service(db_session).finalize_environment_reset(
+        user_sandbox_id=reservation_context.details.user_sandbox_id,
+        sandbox_instance_id=reservation_context.details.sandbox_instance_id,
+        reason=TaskStopReason.user_stop,
+        now=reset_time,
+    )
+    await db_session.commit()
+
+    assert reset_ids == [inflight.task.id]
+    await db_session.refresh(inflight.task)
+    await db_session.refresh(inflight.command)
+    assert inflight.task.state == "cancelled"
+    assert inflight.command.status == "killed"
+    assert inflight.command.log_state == "unavailable"
+
+    # Second pass after reset is a no-op because all tasks are now settled.
+    assert (
+        await service(db_session).finalize_environment_reset(
+            user_sandbox_id=reservation_context.details.user_sandbox_id,
+            sandbox_instance_id=reservation_context.details.sandbox_instance_id,
+            reason=TaskStopReason.user_stop,
+            now=reset_time + timedelta(seconds=5),
+        )
+        == []
+    )
+
+
+async def test_environment_stop_and_reset_do_not_lock_user_sandbox_row(
+    db_session: AsyncSession,
+    session_factory: async_sessionmaker[AsyncSession],
+    reservation_context: ReservationContext,
+) -> None:
+    from sqlalchemy import text, update
+
+    from cubeplex.models.user_sandbox import UserSandbox
+
+    inflight = await reserve(
+        db_session,
+        reservation_context,
+        spec=replace(reservation_context.spec, tool_call_id="call-nonblocking-stop"),
+    )
+    await db_session.commit()
+
+    sandbox_id = reservation_context.details.user_sandbox_id
+    instance_id = reservation_context.details.sandbox_instance_id
+
+    async with session_factory() as stop_session:
+        stopped = await service(stop_session).request_environment_stop(
+            user_sandbox_id=sandbox_id,
+            sandbox_instance_id=instance_id,
+            reason=TaskStopReason.user_stop,
+            now=NOW + timedelta(seconds=5),
+        )
+        assert stopped == [inflight.task.id]
+        # While stop_session is still uncommitted, updating user_sandboxes must not block.
+        async with session_factory() as other_session:
+            await other_session.execute(text("SET LOCAL lock_timeout = '1s'"))
+            await other_session.execute(
+                update(UserSandbox)
+                .where(col(UserSandbox.id) == sandbox_id)
+                .values(last_activity_at=NOW + timedelta(seconds=6))
+            )
+            await other_session.commit()
+        await stop_session.commit()
+
+    async with session_factory() as reset_session:
+        reset_ids = await service(reset_session).finalize_environment_reset(
+            user_sandbox_id=sandbox_id,
+            sandbox_instance_id=instance_id,
+            reason=TaskStopReason.user_stop,
+            now=NOW + timedelta(seconds=10),
+        )
+        assert reset_ids == [inflight.task.id]
+        async with session_factory() as other_session:
+            await other_session.execute(text("SET LOCAL lock_timeout = '1s'"))
+            await other_session.execute(
+                update(UserSandbox)
+                .where(col(UserSandbox.id) == sandbox_id)
+                .values(last_activity_at=NOW + timedelta(seconds=11))
+            )
+            await other_session.commit()
+        await reset_session.commit()
