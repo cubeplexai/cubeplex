@@ -29,12 +29,12 @@ export function MemoryPanel({ wsId }: MemoryPanelProps): React.ReactElement {
 
   useEffect(() => {
     let cancelled = false
-    setLoadingSettings(true)
-    setLoadError(false)
-    setMemoryEnabled(true)
     getMemorySettings(client)
       .then((res) => {
-        if (!cancelled) setMemoryEnabled(res.memory_enabled)
+        if (!cancelled) {
+          setMemoryEnabled(res.memory_enabled)
+          setLoadError(false)
+        }
       })
       .catch(() => {
         if (!cancelled) {
@@ -87,7 +87,7 @@ export function MemoryPanel({ wsId }: MemoryPanelProps): React.ReactElement {
             <Switch
               id="workspace-memory-toggle"
               aria-label={t('toggleLabel')}
-              checked={memoryEnabled}
+              checked={loadError ? false : memoryEnabled}
               disabled={loadingSettings || savingSettings || loadError}
               onCheckedChange={handleToggle}
             />

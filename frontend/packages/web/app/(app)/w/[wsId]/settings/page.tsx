@@ -26,7 +26,7 @@ export default function WorkspaceSettingsPage({
       <div className="flex flex-1 flex-col overflow-hidden">
         {tab === 'workspace' && <PersonaEditor wsId={wsId} />}
         {tab === 'im' && <ImPanel wsId={wsId} />}
-        {tab === 'memory' && <MemoryPanel wsId={wsId} />}
+        {tab === 'memory' && <MemoryPanel key={wsId} wsId={wsId} />}
         {tab === 'sandboxEnv' && <SandboxEnvPanel wsId={wsId} />}
         {tab === 'members' && <MembersPanel wsId={wsId} />}
         {tab === 'shares' && <SharesPanel wsId={wsId} />}

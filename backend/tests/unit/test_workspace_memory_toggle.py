@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from cubeplex.api.routes.internal_context import _is_workspace_memory_enabled, _native_tools
+from cubeplex.llm.config import ProviderConfig
+from cubeplex.llm.snapshot import LLMSnapshot, ModelPreset
+from cubeplex.middleware.memory import MemoryMiddleware
 from cubeplex.prompts.persona import PERSONA_AUTHORING_BLOCK, PERSONA_AUTHORING_BLOCK_NO_MEMORY
+from cubeplex.prompts.system import BASE_SYSTEM_PROMPT
 from cubeplex.streams.run_manager import RunContext, RunManager
 from cubeplex.tools.builtin.persona import create_persona_tools
 
@@ -80,3 +85,138 @@ def test_persona_prompt_and_tool_omit_memory_guidance_when_disabled() -> None:
     }
     assert "memory_save" in tools_on["persona_update"].description
     assert "memory_save" not in tools_off["persona_update"].description
+
+
+@pytest.mark.asyncio
+async def test_load_agent_config_for_run_propagates_flag_and_fails_closed() -> None:
+    rm = RunManager(
+        app=MagicMock(),
+        redis=AsyncMock(),
+        key_prefix="test",
+        run_event_ttl_seconds=60,
+    )
+    ctx = RunContext(
+        org_id="org-1",
+        workspace_id="ws-1",
+        user_id="usr-1",
+        conversation_id="conv-1",
+    )
+
+    disabled_cfg = SimpleNamespace(memory_enabled=False, system_prompt="Custom persona")
+    ok_result = MagicMock()
+    ok_result.scalar_one_or_none.return_value = disabled_cfg
+    ok_session = AsyncMock()
+    ok_session.execute.return_value = ok_result
+
+    prompt, enabled = await rm._load_agent_config_for_run(ctx, catalog_session=ok_session)
+    assert enabled is False
+    assert prompt == BASE_SYSTEM_PROMPT + "\n\nCustom persona"
+
+    broken_session = AsyncMock()
+    broken_session.execute.side_effect = RuntimeError("db unavailable")
+    prompt_err, enabled_err = await rm._load_agent_config_for_run(
+        ctx, catalog_session=broken_session
+    )
+    assert enabled_err is False
+    assert prompt_err == BASE_SYSTEM_PROMPT
+
+
+@pytest.mark.asyncio
+async def test_build_agent_for_conversation_omits_memory_when_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_middleware: list[Any] = []
+
+    def _fake_create_agent(*, middleware: list[Any], **_kw: Any) -> MagicMock:
+        captured_middleware.extend(middleware)
+        agent = MagicMock()
+        agent._extra = {}
+        return agent
+
+    snap = LLMSnapshot(
+        providers={
+            "anthropic": ProviderConfig.model_validate(
+                {
+                    "base_url": "https://example.invalid",
+                    "api_key": "k",
+                    "api": "openai-completions",
+                    "models": [
+                        {
+                            "id": "claude-stub",
+                            "name": "claude-stub",
+                            "contextWindow": 128000,
+                            "maxTokens": 32000,
+                        }
+                    ],
+                }
+            ),
+        },
+        model_presets=(
+            ModelPreset(
+                key="default",
+                primary="anthropic/claude-stub",
+                fallbacks=(),
+                kind="tier",
+                is_default=True,
+            ),
+        ),
+        task_routing={},
+    )
+
+    async def _fake_load(*_a: Any, **_kw: Any) -> LLMSnapshot:
+        return snap
+
+    mock_bound_model = MagicMock()
+    mock_bound_model.spec.provider_id = "anthropic"
+    mock_bound_model.spec.id = "claude-stub"
+    mock_bound_model.provider = MagicMock()
+
+    monkeypatch.setattr("cubeplex.agents.graph.create_cubeplex_agent", _fake_create_agent)
+    monkeypatch.setattr("cubeplex.llm.snapshot.load_llm_snapshot", _fake_load)
+    monkeypatch.setattr(
+        "cubeplex.llm.builder.build_chain_model", MagicMock(return_value=mock_bound_model)
+    )
+
+    app = MagicMock()
+    app.state.encryption_backend = MagicMock()
+    app.state.mcp_user_token_signer = MagicMock()
+    app.state.tracer = None
+
+    cp = MagicMock()
+    cp.load = AsyncMock(return_value=None)
+    cp.save_pending_request = AsyncMock(return_value=None)
+
+    rm = RunManager(
+        app=app,
+        redis=MagicMock(),
+        key_prefix="test_mem_toggle",
+        run_event_ttl_seconds=60,
+    )
+    extra_ref_holder: dict[str, Any] = {"extra": None}
+    _, all_tools, _ = await rm._build_agent_for_conversation(
+        ctx=RunContext(
+            user_id="u1",
+            org_id="o1",
+            workspace_id="w1",
+            conversation_id="conv-1",
+        ),
+        conversation_id="conv-1",
+        run_id="run-1",
+        cp=cp,
+        sandbox=None,
+        skill_catalog=None,
+        catalog_session=None,
+        effective_system_prompt="base",
+        extra_ref_holder=extra_ref_holder,
+        publish_stream_event=MagicMock(),
+        memory_enabled=False,
+    )
+
+    tool_map = {t.name: t for t in all_tools}
+    assert "memory_save" not in tool_map
+    assert "memory_search" not in tool_map
+    assert "memory_update" not in tool_map
+    assert "memory_save" not in tool_map["persona_update"].description
+    assert not any(isinstance(mw, MemoryMiddleware) for mw in captured_middleware)
+    assert extra_ref_holder["mem_repo_factory"] is None
+    assert extra_ref_holder["memory_service_factory"] is None

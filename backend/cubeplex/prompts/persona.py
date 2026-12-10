@@ -38,7 +38,7 @@ engineer for this repo", "never deploy without asking", 人设 / system
 instructions).
 
 Workspace memory is currently disabled, so do not attempt to save or recall
-personal/workspace memories.
+memories.
 
 Persona is **workspace-wide** — updates affect all members. Overwriting a
 non-empty persona requires user confirmation. Never put secrets in the persona.
