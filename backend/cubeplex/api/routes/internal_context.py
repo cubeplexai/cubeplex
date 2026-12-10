@@ -161,13 +161,31 @@ async def _tools_for_command(
     ``sandbox`` is the command's reconnected instance, held open by the caller
     for the whole call so ``read`` is not bound to a handle that already closed.
     """
+    memory_enabled = await _is_workspace_memory_enabled(command)
     tools: list[Any] = []
-    tools.extend(_native_tools(command, sandbox=sandbox))
+    tools.extend(_native_tools(command, sandbox=sandbox, memory_enabled=memory_enabled))
     tools.extend(await _mcp_tools(request, command))
     return tools
 
 
-def _native_tools(command: Any, sandbox: Any | None = None) -> list[Any]:
+async def _is_workspace_memory_enabled(command: Any) -> bool:
+    """Return True if workspace memory is enabled (default True on missing/error)."""
+    try:
+        from cubeplex.db import async_session_maker
+        from cubeplex.services.agent_config import get_memory_enabled
+
+        async with async_session_maker() as session:
+            return await get_memory_enabled(session, command.org_id, command.workspace_id)
+    except Exception:
+        return True
+
+
+def _native_tools(
+    command: Any,
+    sandbox: Any | None = None,
+    *,
+    memory_enabled: bool = True,
+) -> list[Any]:
     """calculator, datetime, read, and memory_search. Writes are not built.
 
     ``read`` is the same file tool an agent run registers, bound to the command's
@@ -186,31 +204,33 @@ def _native_tools(command: Any, sandbox: Any | None = None) -> list[Any]:
 
     tools = [tool for tool in list_builtin_tools() if tool.name in {"calculator", "datetime"}]
 
-    @asynccontextmanager
-    async def _memory_service() -> AsyncIterator[MemoryService]:
-        async with async_session_maker() as session:
-            repo = MemoryRepository(
-                session,
-                user_id=command.user_id,
-                org_id=command.org_id,
-                workspace_id=command.workspace_id,
-            )
-            yield MemoryService(
-                repo,
-                user_id=command.user_id,
-                org_id=command.org_id,
-                workspace_id=command.workspace_id,
-            )
+    if memory_enabled:
 
-    tools.extend(
-        tool
-        for tool in create_memory_tools(
-            service_factory=_memory_service,
-            conversation_id=command.conversation_id,
-            run_id=command.run_id,
+        @asynccontextmanager
+        async def _memory_service() -> AsyncIterator[MemoryService]:
+            async with async_session_maker() as session:
+                repo = MemoryRepository(
+                    session,
+                    user_id=command.user_id,
+                    org_id=command.org_id,
+                    workspace_id=command.workspace_id,
+                )
+                yield MemoryService(
+                    repo,
+                    user_id=command.user_id,
+                    org_id=command.org_id,
+                    workspace_id=command.workspace_id,
+                )
+
+        tools.extend(
+            tool
+            for tool in create_memory_tools(
+                service_factory=_memory_service,
+                conversation_id=command.conversation_id,
+                run_id=command.run_id,
+            )
+            if tool.name == "memory_search"
         )
-        if tool.name == "memory_search"
-    )
     if sandbox is not None:
         tools.append(_make_file_read_tool(sandbox, command.conversation_id))
     return tools

@@ -1,5 +1,5 @@
 import type { MCPEffectiveConnector } from '../types/mcp'
-import type { AgentConfig, WorkspaceSkills } from '../types/workspace-settings'
+import type { AgentConfig, MemorySettings, WorkspaceSkills } from '../types/workspace-settings'
 import { toApiError, type ApiClient } from './client'
 import { wsListEffectiveConnectors } from './mcp'
 
@@ -16,6 +16,21 @@ export async function updateAgentConfig(
   const res = await client.put('/api/v1/settings/agent', patch)
   if (!res.ok) throw await toApiError(res)
   return (await res.json()) as AgentConfig
+}
+
+export async function getMemorySettings(client: ApiClient): Promise<MemorySettings> {
+  const res = await client.get('/api/v1/settings/memory')
+  if (!res.ok) throw await toApiError(res)
+  return (await res.json()) as MemorySettings
+}
+
+export async function updateMemorySettings(
+  client: ApiClient,
+  patch: MemorySettings,
+): Promise<MemorySettings> {
+  const res = await client.patch('/api/v1/settings/memory', patch)
+  if (!res.ok) throw await toApiError(res)
+  return (await res.json()) as MemorySettings
 }
 
 export async function listWorkspaceSkills(client: ApiClient): Promise<WorkspaceSkills> {

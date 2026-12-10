@@ -8,7 +8,7 @@ four-layer ``MCPConnector`` + ``MCPWorkspaceConnectorState`` rows.
 
 from typing import ClassVar
 
-from sqlalchemy import Column, Index, Text, UniqueConstraint
+from sqlalchemy import Column, Index, Text, UniqueConstraint, text
 from sqlmodel import Field
 
 from cubeplex.models.mixins import CubeplexBase, OrgScopedMixin
@@ -26,3 +26,7 @@ class AgentConfig(CubeplexBase, OrgScopedMixin, table=True):
 
     system_prompt: str = Field(default="", sa_column=Column(Text, nullable=False))
     model_id: str = Field(default="", max_length=128)
+    memory_enabled: bool = Field(
+        default=True,
+        sa_column_kwargs={"server_default": text("true")},
+    )

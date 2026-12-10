@@ -3280,6 +3280,7 @@ class RunManager:
         model_key: str | None = None,
         reasoning: ReasoningControl | None = None,
         input_metadata: dict[str, Any] | None = None,
+        memory_enabled: bool = True,
     ) -> str:
         """Execute a single user turn through the cubeloop runtime.
 
@@ -3340,6 +3341,7 @@ class RunManager:
                 trigger=trigger,
                 model_key=model_key,
                 reasoning=reasoning,
+                memory_enabled=memory_enabled,
             )
             extra_ref_holder["steering_agent"] = agent
             # Register as soon as the Agent exists so steers received during
@@ -3464,13 +3466,14 @@ class RunManager:
             from cubeplex.middleware.memory import compute_relevance_snapshot as _compute_snap
 
             _user_msg_metadata: dict[str, Any] = dict(input_metadata or {})
-            if not ctx.is_group_chat:
+            if memory_enabled and not ctx.is_group_chat:
                 try:
-                    _mem_repo_factory = extra_ref_holder["mem_repo_factory"]
-                    async with _mem_repo_factory() as _snap_repo:
-                        _snapshot = await _compute_snap(_snap_repo)
-                    if _snapshot is not None:
-                        _user_msg_metadata["memory_snapshot"] = _snapshot
+                    _mem_repo_factory = extra_ref_holder.get("mem_repo_factory")
+                    if _mem_repo_factory is not None:
+                        async with _mem_repo_factory() as _snap_repo:
+                            _snapshot = await _compute_snap(_snap_repo)
+                        if _snapshot is not None:
+                            _user_msg_metadata["memory_snapshot"] = _snapshot
                 except Exception as _snap_exc:
                     logger.warning("Failed to compute relevance snapshot: {}", _snap_exc)
 
@@ -3683,7 +3686,12 @@ class RunManager:
                     _memory_service_factory = extra_ref_holder.get("memory_service_factory")
                     _provider_ref = extra_ref_holder.get("provider")
                     _snap_ref = extra_ref_holder.get("llm_snapshot")
-                    if (
+                    if not memory_enabled:
+                        logger.debug(
+                            "skipping reflection for run_id={}: workspace memory disabled",
+                            run_id,
+                        )
+                    elif (
                         _memory_service_factory is None
                         or _provider_ref is None
                         or _snap_ref is None
@@ -3932,6 +3940,7 @@ class RunManager:
         extra_ref_holder: dict[str, Any] | None = None,
         before_terminal_commit: Callable[[], Awaitable[None]] | None = None,
         emit_done_before_terminal_commit: Callable[[str], Awaitable[None]] | None = None,
+        memory_enabled: bool = True,
     ) -> str:
         """Resume a paused HITL conversation by delivering ``answer`` to a
         cubeloop agent via a public Session respond request.
@@ -3981,6 +3990,7 @@ class RunManager:
                 # Preserve original run trigger so resume does not re-enable
                 # interactive/IM-only writes (e.g. persona_update) for scheduled runs.
                 trigger=ctx.trigger,
+                memory_enabled=memory_enabled,
             )
             extra_ref_holder["steering_agent"] = agent
             try:
@@ -4255,6 +4265,7 @@ class RunManager:
         trigger: str = "interactive",
         model_key: str | None = None,
         reasoning: ReasoningControl | None = None,
+        memory_enabled: bool = True,
     ) -> tuple[Any, list[Any], Any]:
         """Build provider + middleware + tools + channel + agent for a conversation.
 
@@ -4383,45 +4394,46 @@ class RunManager:
         # tool order: calculator → datetime → memory_save → memory_search
         # → memory_update → load_skill → view_images → mcp_tools
         _memory_service_factory: Any = None
-        try:
-            from cubeplex.db.engine import async_session_maker as _mem_session_maker
-            from cubeplex.repositories.memory import MemoryRepository as _MemoryRepository
-            from cubeplex.services.memory import MemoryService as _MemoryService
-            from cubeplex.tools.builtin.memory import create_memory_tools
+        if memory_enabled:
+            try:
+                from cubeplex.db.engine import async_session_maker as _mem_session_maker
+                from cubeplex.repositories.memory import MemoryRepository as _MemoryRepository
+                from cubeplex.services.memory import MemoryService as _MemoryService
+                from cubeplex.tools.builtin.memory import create_memory_tools
 
-            @_asynccontextmanager
-            async def _memory_service_factory(
-                *,
-                authorize_transaction: Callable[[AsyncSession], Awaitable[None]] | None = None,
-            ) -> _AsyncIterator[_MemoryService]:
-                async with _mem_session_maker() as _session:
-                    if authorize_transaction is not None:
-                        await authorize_transaction(_session)
-                    _repo = _MemoryRepository(
-                        _session,
-                        user_id=ctx.user_id,
-                        org_id=ctx.org_id,
-                        workspace_id=ctx.workspace_id,
-                        auto_commit=authorize_transaction is None,
-                    )
-                    yield _MemoryService(
-                        _repo,
-                        user_id=ctx.user_id,
-                        org_id=ctx.org_id,
-                        workspace_id=ctx.workspace_id,
-                    )
-                    if authorize_transaction is not None:
-                        await _session.commit()
+                @_asynccontextmanager
+                async def _memory_service_factory(
+                    *,
+                    authorize_transaction: Callable[[AsyncSession], Awaitable[None]] | None = None,
+                ) -> _AsyncIterator[_MemoryService]:
+                    async with _mem_session_maker() as _session:
+                        if authorize_transaction is not None:
+                            await authorize_transaction(_session)
+                        _repo = _MemoryRepository(
+                            _session,
+                            user_id=ctx.user_id,
+                            org_id=ctx.org_id,
+                            workspace_id=ctx.workspace_id,
+                            auto_commit=authorize_transaction is None,
+                        )
+                        yield _MemoryService(
+                            _repo,
+                            user_id=ctx.user_id,
+                            org_id=ctx.org_id,
+                            workspace_id=ctx.workspace_id,
+                        )
+                        if authorize_transaction is not None:
+                            await _session.commit()
 
-            _builtin_tools.extend(
-                create_memory_tools(
-                    service_factory=_memory_service_factory,
-                    conversation_id=conversation_id,
-                    run_id=run_id,
+                _builtin_tools.extend(
+                    create_memory_tools(
+                        service_factory=_memory_service_factory,
+                        conversation_id=conversation_id,
+                        run_id=run_id,
+                    )
                 )
-            )
-        except Exception as _exc:
-            logger.warning("memory tools unavailable for cubeloop run: {}", _exc)
+            except Exception as _exc:
+                logger.warning("memory tools unavailable for cubeloop run: {}", _exc)
 
         # load_skill — requires a non-None catalog (may be absent if DB is down)
         if skill_catalog is not None:
@@ -4922,37 +4934,39 @@ class RunManager:
         # if the MemoryMiddleware build below fails. It is also stashed on
         # ``extra_ref_holder`` for the caller to pick up after the factory
         # returns — the agent doesn't expose it.
-        from collections.abc import AsyncIterator as _AsyncIterator2
-        from contextlib import asynccontextmanager as _asynccontextmanager2
+        _mem_repo_factory: Any = None
+        if memory_enabled:
+            from collections.abc import AsyncIterator as _AsyncIterator2
+            from contextlib import asynccontextmanager as _asynccontextmanager2
 
-        from cubeplex.db.engine import async_session_maker as _mem2_session_maker
-        from cubeplex.repositories.memory import MemoryRepository as _MemRepo2
+            from cubeplex.db.engine import async_session_maker as _mem2_session_maker
+            from cubeplex.repositories.memory import MemoryRepository as _MemRepo2
 
-        @_asynccontextmanager2
-        async def _mem_repo_factory() -> _AsyncIterator2[_MemRepo2]:
-            async with _mem2_session_maker() as _s:
-                yield _MemRepo2(
-                    _s,
-                    user_id=ctx.user_id,
-                    org_id=ctx.org_id,
-                    workspace_id=ctx.workspace_id,
+            @_asynccontextmanager2
+            async def _mem_repo_factory() -> _AsyncIterator2[_MemRepo2]:
+                async with _mem2_session_maker() as _s:
+                    yield _MemRepo2(
+                        _s,
+                        user_id=ctx.user_id,
+                        org_id=ctx.org_id,
+                        workspace_id=ctx.workspace_id,
+                    )
+
+            try:
+                from cubeplex.middleware.memory import MemoryMiddleware
+
+                # Group chat: skip personal pinned injection (shared conversation
+                # must not see the sender's private preferences). Relevance
+                # snapshot is already gated earlier via ``not ctx.is_group_chat``.
+                cubeloop_middleware.append(
+                    MemoryMiddleware(
+                        repo_factory=_mem_repo_factory,
+                        extra_ref=_extra_ref,
+                        include_personal=not ctx.is_group_chat,
+                    )
                 )
-
-        try:
-            from cubeplex.middleware.memory import MemoryMiddleware
-
-            # Group chat: skip personal pinned injection (shared conversation
-            # must not see the sender's private preferences). Relevance
-            # snapshot is already gated earlier via ``not ctx.is_group_chat``.
-            cubeloop_middleware.append(
-                MemoryMiddleware(
-                    repo_factory=_mem_repo_factory,
-                    extra_ref=_extra_ref,
-                    include_personal=not ctx.is_group_chat,
-                )
-            )
-        except Exception as _exc:
-            logger.warning("MemoryMiddleware unavailable: {}", _exc)
+            except Exception as _exc:
+                logger.warning("MemoryMiddleware unavailable: {}", _exc)
 
         # 5. CompactionMiddleware — cubeloop built-in; state persists in ctx.extra.
         try:
@@ -5366,6 +5380,7 @@ class RunManager:
         run_id: str,
         ctx: RunContext,
         cached_snapshot: Any | None = None,
+        memory_enabled: bool = True,
     ) -> None:
         """Cheap per-run gate; spawn a tracked background consolidation task when
         due. Never raises into the run path.
@@ -5374,6 +5389,8 @@ class RunManager:
         loaded for the same run (Fix-8) so we avoid reissuing
         _load_providers + credential lookups just to pick the compaction model.
         """
+        if not memory_enabled:
+            return
         try:
             from cubeplex.config import config as _cfg
             from cubeplex.services import memory_consolidation as mc
@@ -5882,6 +5899,7 @@ class RunManager:
             from cubeplex.prompts.system import BASE_SYSTEM_PROMPT
 
             effective_system_prompt = BASE_SYSTEM_PROMPT
+            memory_enabled = True
             try:
                 if catalog_session is not None:
                     result = await catalog_session.execute(
@@ -5900,6 +5918,8 @@ class RunManager:
                             )
                         )
                         agent_cfg = result.scalar_one_or_none()
+                if agent_cfg is not None:
+                    memory_enabled = bool(agent_cfg.memory_enabled)
                 if agent_cfg and agent_cfg.system_prompt:
                     effective_system_prompt = BASE_SYSTEM_PROMPT + "\n\n" + agent_cfg.system_prompt
             except Exception as exc:
@@ -5956,6 +5976,7 @@ class RunManager:
                 model_key=model_key,
                 reasoning=reasoning,
                 input_metadata=input_metadata,
+                memory_enabled=memory_enabled,
             )
             # Kick the session-usage aggregate NOW so it overlaps the queue
             # drain below — both must finish before DoneEvent, so running
@@ -6066,6 +6087,7 @@ class RunManager:
                 run_id=run_id,
                 ctx=ctx,
                 cached_snapshot=extra_ref_holder.get("llm_snapshot"),
+                memory_enabled=memory_enabled,
             )
         except asyncio.CancelledError:
             # Defense in depth: cubeloop backfills tool_results for tool_calls
@@ -6582,6 +6604,7 @@ class RunManager:
             from cubeplex.prompts.system import BASE_SYSTEM_PROMPT
 
             effective_system_prompt = BASE_SYSTEM_PROMPT
+            memory_enabled = True
             try:
                 if catalog_session is not None:
                     result = await catalog_session.execute(
@@ -6600,6 +6623,8 @@ class RunManager:
                             )
                         )
                         agent_cfg = result.scalar_one_or_none()
+                if agent_cfg is not None:
+                    memory_enabled = bool(agent_cfg.memory_enabled)
                 if agent_cfg and agent_cfg.system_prompt:
                     effective_system_prompt = BASE_SYSTEM_PROMPT + "\n\n" + agent_cfg.system_prompt
             except Exception as exc:
@@ -6695,6 +6720,7 @@ class RunManager:
                 extra_ref_holder=extra_ref_holder,
                 before_terminal_commit=drain_projection_before_terminal_commit,
                 emit_done_before_terminal_commit=emit_done_before_terminal_commit,
+                memory_enabled=memory_enabled,
             )
             durable_final_status = final_status
             if not done_emitted:
@@ -6730,6 +6756,7 @@ class RunManager:
                 run_id=run_id,
                 ctx=ctx,
                 cached_snapshot=extra_ref_holder.get("llm_snapshot"),
+                memory_enabled=memory_enabled,
             )
         except asyncio.CancelledError:
             # Mirror prompt-path cancel handling. We bypass the CAS guard
