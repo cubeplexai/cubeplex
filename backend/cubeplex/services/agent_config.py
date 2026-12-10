@@ -97,6 +97,7 @@ async def set_system_prompt(
             AgentConfig.workspace_id == workspace_id,
         )
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     cfg = result.scalar_one()
     current = cfg.system_prompt or ""
@@ -146,6 +147,7 @@ async def set_memory_enabled(
             AgentConfig.workspace_id == workspace_id,
         )
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     cfg = result.scalar_one()
     cfg.memory_enabled = enabled

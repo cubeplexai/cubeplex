@@ -5374,6 +5374,55 @@ class RunManager:
 
         return agent, all_tools, sandbox_hitl_channel
 
+    async def _load_agent_config_for_run(
+        self,
+        ctx: RunContext,
+        catalog_session: Any | None = None,
+    ) -> tuple[str, bool]:
+        """Load workspace AgentConfig -> (effective_system_prompt, memory_enabled).
+
+        Defaults ``memory_enabled`` to True when no AgentConfig row exists yet,
+        but fails closed (False) on DB error so a disabled workspace cannot
+        unexpectedly leak or save memories.
+        """
+        from sqlmodel import select as sqlmodel_select
+
+        from cubeplex.db.engine import async_session_maker
+        from cubeplex.models.agent_config import AgentConfig
+        from cubeplex.prompts.system import BASE_SYSTEM_PROMPT
+
+        effective_system_prompt = BASE_SYSTEM_PROMPT
+        memory_enabled = True
+        try:
+            if catalog_session is not None:
+                result = await catalog_session.execute(
+                    sqlmodel_select(AgentConfig).where(
+                        AgentConfig.org_id == ctx.org_id,
+                        AgentConfig.workspace_id == ctx.workspace_id,
+                    )
+                )
+                agent_cfg = result.scalar_one_or_none()
+            else:
+                async with async_session_maker() as _cfg_session:
+                    result = await _cfg_session.execute(
+                        sqlmodel_select(AgentConfig).where(
+                            AgentConfig.org_id == ctx.org_id,
+                            AgentConfig.workspace_id == ctx.workspace_id,
+                        )
+                    )
+                    agent_cfg = result.scalar_one_or_none()
+            if agent_cfg is not None:
+                memory_enabled = bool(agent_cfg.memory_enabled)
+            if agent_cfg and agent_cfg.system_prompt:
+                effective_system_prompt = BASE_SYSTEM_PROMPT + "\n\n" + agent_cfg.system_prompt
+        except Exception as exc:
+            logger.warning(
+                "Failed to load AgentConfig, using base prompt with memory disabled: {}",
+                exc,
+            )
+            memory_enabled = False
+        return effective_system_prompt, memory_enabled
+
     async def _maybe_consolidate_memory(
         self,
         *,
@@ -5894,37 +5943,9 @@ class RunManager:
             except Exception as exc:
                 logger.debug("Could not resolve context_window for DoneEvent: {}", exc)
 
-            from sqlmodel import select as sqlmodel_select
-
-            from cubeplex.models.agent_config import AgentConfig
-            from cubeplex.prompts.system import BASE_SYSTEM_PROMPT
-
-            effective_system_prompt = BASE_SYSTEM_PROMPT
-            memory_enabled = True
-            try:
-                if catalog_session is not None:
-                    result = await catalog_session.execute(
-                        sqlmodel_select(AgentConfig).where(
-                            AgentConfig.org_id == ctx.org_id,
-                            AgentConfig.workspace_id == ctx.workspace_id,
-                        )
-                    )
-                    agent_cfg = result.scalar_one_or_none()
-                else:
-                    async with async_session_maker() as _cfg_session:
-                        result = await _cfg_session.execute(
-                            sqlmodel_select(AgentConfig).where(
-                                AgentConfig.org_id == ctx.org_id,
-                                AgentConfig.workspace_id == ctx.workspace_id,
-                            )
-                        )
-                        agent_cfg = result.scalar_one_or_none()
-                if agent_cfg is not None:
-                    memory_enabled = bool(agent_cfg.memory_enabled)
-                if agent_cfg and agent_cfg.system_prompt:
-                    effective_system_prompt = BASE_SYSTEM_PROMPT + "\n\n" + agent_cfg.system_prompt
-            except Exception as exc:
-                logger.warning("Failed to load AgentConfig, using base prompt: {}", exc)
+            effective_system_prompt, memory_enabled = await self._load_agent_config_for_run(
+                ctx, catalog_session
+            )
 
             # Inject the available-skills list so the model knows what it can
             # load via load_skill. Without this the load_skill tool exists but
@@ -6604,37 +6625,9 @@ class RunManager:
             except Exception as exc:
                 logger.debug("Could not resolve context_window for respond DoneEvent: {}", exc)
 
-            from sqlmodel import select as sqlmodel_select
-
-            from cubeplex.models.agent_config import AgentConfig
-            from cubeplex.prompts.system import BASE_SYSTEM_PROMPT
-
-            effective_system_prompt = BASE_SYSTEM_PROMPT
-            memory_enabled = True
-            try:
-                if catalog_session is not None:
-                    result = await catalog_session.execute(
-                        sqlmodel_select(AgentConfig).where(
-                            AgentConfig.org_id == ctx.org_id,
-                            AgentConfig.workspace_id == ctx.workspace_id,
-                        )
-                    )
-                    agent_cfg = result.scalar_one_or_none()
-                else:
-                    async with async_session_maker() as _cfg_session:
-                        result = await _cfg_session.execute(
-                            sqlmodel_select(AgentConfig).where(
-                                AgentConfig.org_id == ctx.org_id,
-                                AgentConfig.workspace_id == ctx.workspace_id,
-                            )
-                        )
-                        agent_cfg = result.scalar_one_or_none()
-                if agent_cfg is not None:
-                    memory_enabled = bool(agent_cfg.memory_enabled)
-                if agent_cfg and agent_cfg.system_prompt:
-                    effective_system_prompt = BASE_SYSTEM_PROMPT + "\n\n" + agent_cfg.system_prompt
-            except Exception as exc:
-                logger.warning("Failed to load AgentConfig (respond), using base prompt: {}", exc)
+            effective_system_prompt, memory_enabled = await self._load_agent_config_for_run(
+                ctx, catalog_session
+            )
 
             try:
                 if skill_catalog is not None:
