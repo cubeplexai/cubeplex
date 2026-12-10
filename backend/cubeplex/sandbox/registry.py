@@ -8,6 +8,7 @@ from cubeplex.config import config
 from cubeplex.sandbox.base import SandboxError
 from cubeplex.sandbox.provider import SandboxProvider
 from cubeplex.sandbox.providers.cubepod import CubePodProvider
+from cubeplex.sandbox.providers.floo import FlooProvider
 from cubeplex.sandbox.providers.local import LocalSandboxProvider
 from cubeplex.sandbox.providers.opensandbox import OpenSandboxProvider
 
@@ -30,6 +31,7 @@ class ProviderRegistry:
                 OpenSandboxProvider(),
                 CubePodProvider(),
                 LocalSandboxProvider(),
+                FlooProvider(),
             ]
             self._providers: dict[str, SandboxProvider] = {p.name: p for p in builtin}
         else:
