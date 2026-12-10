@@ -5061,6 +5061,7 @@ class RunManager:
                     workspace_id=ctx.workspace_id,
                     channel=sandbox_hitl_channel,
                     allow_write=(trigger in ("interactive", "im")),
+                    memory_enabled=memory_enabled,
                 )
             )
         except Exception as _exc:
@@ -5952,10 +5953,15 @@ class RunManager:
             # prefix stays deterministic (tool is always registered). Full
             # playbook is the preinstalled `show-widget` skill. See
             # backend/docs/prompt-cache-discipline.md and prompts/widget.py.
-            from cubeplex.prompts.persona import PERSONA_AUTHORING_BLOCK
+            from cubeplex.prompts.persona import (
+                PERSONA_AUTHORING_BLOCK,
+                PERSONA_AUTHORING_BLOCK_NO_MEMORY,
+            )
             from cubeplex.prompts.widget import WIDGET_GUIDELINES
 
-            effective_system_prompt += "\n\n" + PERSONA_AUTHORING_BLOCK
+            effective_system_prompt += "\n\n" + (
+                PERSONA_AUTHORING_BLOCK if memory_enabled else PERSONA_AUTHORING_BLOCK_NO_MEMORY
+            )
             effective_system_prompt += "\n\n" + WIDGET_GUIDELINES
 
             final_status = await self._run_cubeloop_path(
@@ -6648,10 +6654,15 @@ class RunManager:
             except Exception as exc:
                 logger.warning("Failed to inject available-skills list (respond): {}", exc)
 
-            from cubeplex.prompts.persona import PERSONA_AUTHORING_BLOCK
+            from cubeplex.prompts.persona import (
+                PERSONA_AUTHORING_BLOCK,
+                PERSONA_AUTHORING_BLOCK_NO_MEMORY,
+            )
             from cubeplex.prompts.widget import WIDGET_GUIDELINES
 
-            effective_system_prompt += "\n\n" + PERSONA_AUTHORING_BLOCK
+            effective_system_prompt += "\n\n" + (
+                PERSONA_AUTHORING_BLOCK if memory_enabled else PERSONA_AUTHORING_BLOCK_NO_MEMORY
+            )
             effective_system_prompt += "\n\n" + WIDGET_GUIDELINES
 
             done_emitted = False

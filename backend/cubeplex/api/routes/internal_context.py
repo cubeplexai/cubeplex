@@ -150,7 +150,11 @@ def _tool_registry(request: Request) -> Any:
 
 
 async def _tools_for_command(
-    request: Request, command: Any, *, sandbox: Any | None = None
+    request: Request,
+    command: Any,
+    *,
+    sandbox: Any | None = None,
+    session: AsyncSession | None = None,
 ) -> list[Any]:
     """The four read-only native tools plus the workspace's MCP tools.
 
@@ -161,23 +165,35 @@ async def _tools_for_command(
     ``sandbox`` is the command's reconnected instance, held open by the caller
     for the whole call so ``read`` is not bound to a handle that already closed.
     """
-    memory_enabled = await _is_workspace_memory_enabled(command)
+    memory_enabled = await _is_workspace_memory_enabled(command, session=session)
     tools: list[Any] = []
     tools.extend(_native_tools(command, sandbox=sandbox, memory_enabled=memory_enabled))
     tools.extend(await _mcp_tools(request, command))
     return tools
 
 
-async def _is_workspace_memory_enabled(command: Any) -> bool:
-    """Return True if workspace memory is enabled (default True on missing/error)."""
+async def _is_workspace_memory_enabled(
+    command: Any,
+    *,
+    session: AsyncSession | None = None,
+) -> bool:
+    """Read-only workspace memory check; fails closed on DB error."""
     try:
-        from cubeplex.db import async_session_maker
-        from cubeplex.services.agent_config import get_memory_enabled
+        from cubeplex.services.agent_config import is_memory_enabled
 
-        async with async_session_maker() as session:
-            return await get_memory_enabled(session, command.org_id, command.workspace_id)
+        if session is not None:
+            return await is_memory_enabled(session, command.org_id, command.workspace_id)
+
+        from cubeplex.db import async_session_maker
+
+        async with async_session_maker() as own_session:
+            return await is_memory_enabled(own_session, command.org_id, command.workspace_id)
     except Exception:
-        return True
+        logger.opt(exception=True).warning(
+            "Failed to read workspace memory_enabled for ws={}; failing closed",
+            getattr(command, "workspace_id", None),
+        )
+        return False
 
 
 def _native_tools(
@@ -398,7 +414,7 @@ async def context_dispatch(
         raise HTTPException(status.HTTP_403_FORBIDDEN, "command is not live")
 
     if body.action in {"tool_list", "tool_describe", "tool_call"}:
-        return await _tools(request, command, body, redis, row)
+        return await _tools(request, command, body, redis, row, session=session)
     return await _llm(request, session, redis, command, body, row)
 
 
@@ -408,6 +424,8 @@ async def _tools(
     body: ContextDispatchRequest,
     redis: RedisHandle,
     row: Any | None = None,
+    *,
+    session: AsyncSession | None = None,
 ) -> ContextDispatchResponse:
     # Code mode runs as the caller, never above them. A membership lookup
     # failure must not widen the role, so an unknown member stays a member.
@@ -415,10 +433,16 @@ async def _tools(
     sandbox_cm = None if registry is not None else await _command_sandbox(command)
     if sandbox_cm is None:
         if registry is None:
-            registry = await _tools_for_command(request, command)
+            if session is not None:
+                registry = await _tools_for_command(request, command, session=session)
+            else:
+                registry = await _tools_for_command(request, command)
         return await _dispatch_tool(registry, body, command, redis, row)
     async with sandbox_cm() as sandbox:
-        registry = await _tools_for_command(request, command, sandbox=sandbox)
+        if session is not None:
+            registry = await _tools_for_command(request, command, sandbox=sandbox, session=session)
+        else:
+            registry = await _tools_for_command(request, command, sandbox=sandbox)
         return await _dispatch_tool(registry, body, command, redis, row)
 
 

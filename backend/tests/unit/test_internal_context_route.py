@@ -427,9 +427,17 @@ async def test_tools_for_command_combines_native_and_mcp(monkeypatch) -> None:
     native = SimpleNamespace(name="calculator")
     mcp = SimpleNamespace(name="linear__list_issues")
 
+    async def fake_mem_enabled(command: Any, *, session: Any = None) -> bool:
+        del command, session
+        return True
+
+    monkeypatch.setattr(
+        "cubeplex.api.routes.internal_context._is_workspace_memory_enabled",
+        fake_mem_enabled,
+    )
     monkeypatch.setattr(
         "cubeplex.api.routes.internal_context._native_tools",
-        lambda command, sandbox=None: [native],
+        lambda command, sandbox=None, *, memory_enabled=True: [native],
     )
 
     async def fake_mcp(request: Any, command: Any) -> list[Any]:
@@ -439,6 +447,34 @@ async def test_tools_for_command_combines_native_and_mcp(monkeypatch) -> None:
     monkeypatch.setattr("cubeplex.api.routes.internal_context._mcp_tools", fake_mcp)
     combined = await _tools_for_command(_request(), _command(), sandbox=object())
     assert combined == [native, mcp]
+
+
+@pytest.mark.asyncio
+async def test_tools_for_command_propagates_memory_enabled_false(monkeypatch) -> None:
+    seen: list[bool] = []
+
+    async def fake_mem_enabled(command: Any, *, session: Any = None) -> bool:
+        del command, session
+        return False
+
+    def fake_native(command: Any, sandbox: Any = None, *, memory_enabled: bool = True) -> list[Any]:
+        del command, sandbox
+        seen.append(memory_enabled)
+        return []
+
+    async def fake_mcp(request: Any, command: Any) -> list[Any]:
+        del request, command
+        return []
+
+    monkeypatch.setattr(
+        "cubeplex.api.routes.internal_context._is_workspace_memory_enabled",
+        fake_mem_enabled,
+    )
+    monkeypatch.setattr("cubeplex.api.routes.internal_context._native_tools", fake_native)
+    monkeypatch.setattr("cubeplex.api.routes.internal_context._mcp_tools", fake_mcp)
+
+    await _tools_for_command(_request(), _command(), sandbox=object())
+    assert seen == [False]
 
 
 @pytest.mark.asyncio

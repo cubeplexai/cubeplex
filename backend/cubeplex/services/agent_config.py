@@ -113,6 +113,18 @@ async def set_system_prompt(
     return cfg
 
 
+async def is_memory_enabled(session: AsyncSession, org_id: str, workspace_id: str) -> bool:
+    """Read-only check for workspace memory_enabled (defaults to True when unset)."""
+    result = await session.execute(
+        select(AgentConfig.memory_enabled).where(
+            AgentConfig.org_id == org_id,
+            AgentConfig.workspace_id == workspace_id,
+        )
+    )
+    enabled = result.scalar_one_or_none()
+    return True if enabled is None else bool(enabled)
+
+
 async def get_memory_enabled(session: AsyncSession, org_id: str, workspace_id: str) -> bool:
     """Return whether workspace memory is enabled (defaults to True)."""
     cfg = await get_or_create_agent_config(session, org_id, workspace_id)
