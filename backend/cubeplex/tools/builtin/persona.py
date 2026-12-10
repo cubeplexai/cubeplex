@@ -72,6 +72,7 @@ def create_persona_tools(
     workspace_id: str,
     channel: HitlChannel | None = None,
     allow_write: bool = True,
+    memory_enabled: bool = True,
 ) -> list[AgentTool]:  # type: ignore[type-arg]
     """Build persona_get and persona_update tools.
 
@@ -270,13 +271,18 @@ def create_persona_tools(
         checkpointed=checkpointed,
         run_id=getattr(channel, "_run_id", None) if checkpointed else None,
     )
+    memory_guidance = (
+        "Prefer memory_save for small personal preferences; use this when "
+        if memory_enabled
+        else "Use this when "
+    )
     persona_update = AgentTool(
         name="persona_update",
         description=(
             "Replace the workspace Agent Persona (Settings → Agent Persona — "
             "standing system instructions for every conversation in this "
             "workspace). Full document replace only. Affects ALL members. "
-            "Prefer memory_save for small personal preferences; use this when "
+            f"{memory_guidance}"
             "the user asks to change persona / system instructions / 人设 / "
             "workspace-wide standing behavior. Call persona_get first for "
             "incremental edits. Overwriting a non-empty persona requires user "

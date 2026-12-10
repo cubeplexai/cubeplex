@@ -5,7 +5,7 @@ title: Using Memory
 
 # Using Memory
 
-You do not need to configure anything to start using memory. The agent automatically recalls relevant memories and stores new ones as you chat. This page covers how to actively shape what the agent remembers.
+Memory is **enabled by default** for every workspace. The agent automatically recalls relevant memories and stores new ones as you chat. You can turn memory on or off for a workspace under **Settings → Memory → Enable memory**. When disabled, conversations skip memory recall, saving, post-turn reflection, and background consolidation (existing memories remain viewable and archivable in Settings). This page covers how to actively shape what the agent remembers when memory is enabled.
 
 ## Teaching the agent
 

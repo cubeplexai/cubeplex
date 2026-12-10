@@ -1653,6 +1653,7 @@
       "toggleLabel": "Enable memory",
       "toggleDescription": "When off, conversations skip memory recall, saving, reflection, and background consolidation.",
       "toggleError": "Failed to update memory setting",
+      "loadError": "Failed to load memory setting",
       "tabPersonal": "Personal",
       "tabWorkspace": "Workspace",
       "tabOrg": "Organization",

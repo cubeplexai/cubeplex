@@ -49,27 +49,34 @@ class TestMemorySettings:
         assert get_resp.status_code == 200
         assert get_resp.json() == {"memory_enabled": True}
 
-        off_resp = client.patch(
-            f"/api/v1/ws/{DEFAULT_WS_ID}/settings/memory",
-            json={"memory_enabled": False},
-        )
-        assert off_resp.status_code == 200
-        assert off_resp.json() == {"memory_enabled": False}
+        try:
+            off_resp = client.patch(
+                f"/api/v1/ws/{DEFAULT_WS_ID}/settings/memory",
+                json={"memory_enabled": False},
+            )
+            assert off_resp.status_code == 200
+            assert off_resp.json() == {"memory_enabled": False}
 
-        assert client.get(f"/api/v1/ws/{DEFAULT_WS_ID}/settings/memory").json() == {
-            "memory_enabled": False
-        }
-        assert (
-            client.get(f"/api/v1/ws/{DEFAULT_WS_ID}/settings/agent").json()["memory_enabled"]
-            is False
-        )
+            assert client.get(f"/api/v1/ws/{DEFAULT_WS_ID}/settings/memory").json() == {
+                "memory_enabled": False
+            }
+            agent_resp = client.get(f"/api/v1/ws/{DEFAULT_WS_ID}/settings/agent")
+            assert agent_resp.json()["memory_enabled"] is False
 
-        on_resp = client.patch(
-            f"/api/v1/ws/{DEFAULT_WS_ID}/settings/memory",
-            json={"memory_enabled": True},
-        )
-        assert on_resp.status_code == 200
-        assert on_resp.json() == {"memory_enabled": True}
+            # Updating persona via PUT /settings/agent must preserve memory_enabled=False
+            put_resp = client.put(
+                f"/api/v1/ws/{DEFAULT_WS_ID}/settings/agent",
+                json={"system_prompt": agent_resp.json()["system_prompt"]},
+            )
+            assert put_resp.status_code == 200
+            assert put_resp.json()["memory_enabled"] is False
+        finally:
+            on_resp = client.patch(
+                f"/api/v1/ws/{DEFAULT_WS_ID}/settings/memory",
+                json={"memory_enabled": True},
+            )
+            assert on_resp.status_code == 200
+            assert on_resp.json() == {"memory_enabled": True}
 
 
 class TestSkillsSettings:

@@ -18,6 +18,7 @@ export function MemoryPanel({ wsId }: MemoryPanelProps): React.ReactElement {
   const t = useTranslations('wsSettings.memory')
   const [memoryEnabled, setMemoryEnabled] = useState<boolean>(true)
   const [loadingSettings, setLoadingSettings] = useState<boolean>(true)
+  const [loadError, setLoadError] = useState<boolean>(false)
   const [savingSettings, setSavingSettings] = useState<boolean>(false)
 
   const client = useMemo(() => {
@@ -29,12 +30,17 @@ export function MemoryPanel({ wsId }: MemoryPanelProps): React.ReactElement {
   useEffect(() => {
     let cancelled = false
     setLoadingSettings(true)
+    setLoadError(false)
+    setMemoryEnabled(true)
     getMemorySettings(client)
       .then((res) => {
         if (!cancelled) setMemoryEnabled(res.memory_enabled)
       })
       .catch(() => {
-        // Default to true if settings fail to load
+        if (!cancelled) {
+          setLoadError(true)
+          toast.error(t('loadError'))
+        }
       })
       .finally(() => {
         if (!cancelled) setLoadingSettings(false)
@@ -42,7 +48,7 @@ export function MemoryPanel({ wsId }: MemoryPanelProps): React.ReactElement {
     return () => {
       cancelled = true
     }
-  }, [client])
+  }, [client, t])
 
   const handleToggle = useCallback(
     async (checked: boolean) => {
@@ -82,7 +88,7 @@ export function MemoryPanel({ wsId }: MemoryPanelProps): React.ReactElement {
               id="workspace-memory-toggle"
               aria-label={t('toggleLabel')}
               checked={memoryEnabled}
-              disabled={loadingSettings || savingSettings}
+              disabled={loadingSettings || savingSettings || loadError}
               onCheckedChange={handleToggle}
             />
           </div>

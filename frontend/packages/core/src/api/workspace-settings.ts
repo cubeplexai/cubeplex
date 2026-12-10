@@ -11,7 +11,7 @@ export async function getAgentConfig(client: ApiClient): Promise<AgentConfig> {
 
 export async function updateAgentConfig(
   client: ApiClient,
-  patch: Partial<AgentConfig>,
+  patch: Pick<AgentConfig, 'system_prompt'>,
 ): Promise<AgentConfig> {
   const res = await client.put('/api/v1/settings/agent', patch)
   if (!res.ok) throw await toApiError(res)

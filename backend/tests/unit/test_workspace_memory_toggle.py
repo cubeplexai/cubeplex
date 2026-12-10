@@ -7,8 +7,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from cubeplex.api.routes.internal_context import _native_tools
+from cubeplex.api.routes.internal_context import _is_workspace_memory_enabled, _native_tools
+from cubeplex.prompts.persona import PERSONA_AUTHORING_BLOCK, PERSONA_AUTHORING_BLOCK_NO_MEMORY
 from cubeplex.streams.run_manager import RunContext, RunManager
+from cubeplex.tools.builtin.persona import create_persona_tools
 
 
 def _dummy_command() -> SimpleNamespace:
@@ -53,3 +55,28 @@ async def test_maybe_consolidate_memory_skips_when_disabled() -> None:
             memory_enabled=False,
         )
         note.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_is_workspace_memory_enabled_fails_closed_on_error() -> None:
+    session = AsyncMock()
+    session.execute.side_effect = RuntimeError("db unavailable")
+    assert await _is_workspace_memory_enabled(_dummy_command(), session=session) is False
+
+
+def test_persona_prompt_and_tool_omit_memory_guidance_when_disabled() -> None:
+    assert "memory_save" in PERSONA_AUTHORING_BLOCK
+    assert "memory_save" not in PERSONA_AUTHORING_BLOCK_NO_MEMORY
+    assert "memory_update" not in PERSONA_AUTHORING_BLOCK_NO_MEMORY
+
+    tools_on = {
+        t.name: t for t in create_persona_tools(org_id="o", workspace_id="w", allow_write=False)
+    }
+    tools_off = {
+        t.name: t
+        for t in create_persona_tools(
+            org_id="o", workspace_id="w", allow_write=False, memory_enabled=False
+        )
+    }
+    assert "memory_save" in tools_on["persona_update"].description
+    assert "memory_save" not in tools_off["persona_update"].description
