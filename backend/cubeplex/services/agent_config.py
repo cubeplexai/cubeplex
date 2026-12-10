@@ -111,3 +111,33 @@ async def set_system_prompt(
     await session.commit()
     await session.refresh(cfg)
     return cfg
+
+
+async def get_memory_enabled(session: AsyncSession, org_id: str, workspace_id: str) -> bool:
+    """Return whether workspace memory is enabled (defaults to True)."""
+    cfg = await get_or_create_agent_config(session, org_id, workspace_id)
+    return bool(cfg.memory_enabled)
+
+
+async def set_memory_enabled(
+    session: AsyncSession,
+    org_id: str,
+    workspace_id: str,
+    enabled: bool,
+) -> AgentConfig:
+    """Toggle workspace memory_enabled with row lock to avoid stale writes."""
+    await get_or_create_agent_config(session, org_id, workspace_id)
+    result = await session.execute(
+        select(AgentConfig)
+        .where(
+            AgentConfig.org_id == org_id,
+            AgentConfig.workspace_id == workspace_id,
+        )
+        .with_for_update()
+    )
+    cfg = result.scalar_one()
+    cfg.memory_enabled = enabled
+    session.add(cfg)
+    await session.commit()
+    await session.refresh(cfg)
+    return cfg

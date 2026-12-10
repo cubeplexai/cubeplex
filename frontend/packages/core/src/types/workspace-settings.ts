@@ -1,5 +1,10 @@
 export interface AgentConfig {
   system_prompt: string
+  memory_enabled?: boolean
+}
+
+export interface MemorySettings {
+  memory_enabled: boolean
 }
 
 export interface SkillInstall {

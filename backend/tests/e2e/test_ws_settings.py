@@ -41,6 +41,37 @@ class TestPersonaRuntime:
         assert resp.status_code == 422
 
 
+class TestMemorySettings:
+    """Workspace memory toggle defaults on and persists across reads."""
+
+    def test_memory_settings_default_and_toggle(self, client: TestClient) -> None:
+        get_resp = client.get(f"/api/v1/ws/{DEFAULT_WS_ID}/settings/memory")
+        assert get_resp.status_code == 200
+        assert get_resp.json() == {"memory_enabled": True}
+
+        off_resp = client.patch(
+            f"/api/v1/ws/{DEFAULT_WS_ID}/settings/memory",
+            json={"memory_enabled": False},
+        )
+        assert off_resp.status_code == 200
+        assert off_resp.json() == {"memory_enabled": False}
+
+        assert client.get(f"/api/v1/ws/{DEFAULT_WS_ID}/settings/memory").json() == {
+            "memory_enabled": False
+        }
+        assert (
+            client.get(f"/api/v1/ws/{DEFAULT_WS_ID}/settings/agent").json()["memory_enabled"]
+            is False
+        )
+
+        on_resp = client.patch(
+            f"/api/v1/ws/{DEFAULT_WS_ID}/settings/memory",
+            json={"memory_enabled": True},
+        )
+        assert on_resp.status_code == 200
+        assert on_resp.json() == {"memory_enabled": True}
+
+
 class TestSkillsSettings:
     """Workspace skill binding and private skill management."""
 

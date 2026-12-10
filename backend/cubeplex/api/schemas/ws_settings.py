@@ -5,10 +5,19 @@ from pydantic import BaseModel, Field
 
 class AgentConfigOut(BaseModel):
     system_prompt: str
+    memory_enabled: bool = True
 
 
 class AgentConfigPatch(BaseModel):
     system_prompt: str = Field(max_length=8000)
+
+
+class MemorySettingsOut(BaseModel):
+    memory_enabled: bool
+
+
+class MemorySettingsPatch(BaseModel):
+    memory_enabled: bool
 
 
 class SkillInstallOut(BaseModel):

@@ -16,6 +16,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from cubeplex.api.schemas.ws_settings import (
     AgentConfigOut,
     AgentConfigPatch,
+    MemorySettingsOut,
+    MemorySettingsPatch,
     SkillBindingPatch,
     SkillInstallCreate,
     SkillInstallOut,
@@ -33,6 +35,7 @@ from cubeplex.repositories.skill import (
 )
 from cubeplex.services.agent_config import (
     get_or_create_agent_config,
+    set_memory_enabled,
     set_system_prompt,
 )
 from cubeplex.skills.cache import SkillCache
@@ -54,7 +57,10 @@ async def get_agent_config(
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> AgentConfigOut:
     cfg = await get_or_create_agent_config(session, ctx.org_id, ctx.workspace_id)
-    return AgentConfigOut(system_prompt=cfg.system_prompt)
+    return AgentConfigOut(
+        system_prompt=cfg.system_prompt,
+        memory_enabled=cfg.memory_enabled,
+    )
 
 
 @router.put("/agent", response_model=AgentConfigOut)
@@ -64,7 +70,29 @@ async def update_agent_config(
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> AgentConfigOut:
     cfg = await set_system_prompt(session, ctx.org_id, ctx.workspace_id, body.system_prompt)
-    return AgentConfigOut(system_prompt=cfg.system_prompt)
+    return AgentConfigOut(
+        system_prompt=cfg.system_prompt,
+        memory_enabled=cfg.memory_enabled,
+    )
+
+
+@router.get("/memory", response_model=MemorySettingsOut)
+async def get_memory_settings(
+    ctx: Annotated[RequestContext, Depends(require_member)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> MemorySettingsOut:
+    cfg = await get_or_create_agent_config(session, ctx.org_id, ctx.workspace_id)
+    return MemorySettingsOut(memory_enabled=cfg.memory_enabled)
+
+
+@router.patch("/memory", response_model=MemorySettingsOut)
+async def update_memory_settings(
+    body: MemorySettingsPatch,
+    ctx: Annotated[RequestContext, Depends(require_member)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> MemorySettingsOut:
+    cfg = await set_memory_enabled(session, ctx.org_id, ctx.workspace_id, body.memory_enabled)
+    return MemorySettingsOut(memory_enabled=cfg.memory_enabled)
 
 
 @router.get("/skills", response_model=WorkspaceSkillsOut)
