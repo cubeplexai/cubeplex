@@ -126,12 +126,6 @@ async def is_memory_enabled(session: AsyncSession, org_id: str, workspace_id: st
     return True if enabled is None else bool(enabled)
 
 
-async def get_memory_enabled(session: AsyncSession, org_id: str, workspace_id: str) -> bool:
-    """Return whether workspace memory is enabled (defaults to True)."""
-    cfg = await get_or_create_agent_config(session, org_id, workspace_id)
-    return bool(cfg.memory_enabled)
-
-
 async def set_memory_enabled(
     session: AsyncSession,
     org_id: str,

@@ -2,18 +2,25 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from cubeplex.api.routes.internal_context import _is_workspace_memory_enabled, _native_tools
+from cubeplex.api.routes.internal_context import (
+    ContextDispatchRequest,
+    _is_workspace_memory_enabled,
+    _native_tools,
+    _tools,
+)
 from cubeplex.llm.config import ProviderConfig
 from cubeplex.llm.snapshot import LLMSnapshot, ModelPreset
 from cubeplex.middleware.memory import MemoryMiddleware
 from cubeplex.prompts.persona import PERSONA_AUTHORING_BLOCK, PERSONA_AUTHORING_BLOCK_NO_MEMORY
 from cubeplex.prompts.system import BASE_SYSTEM_PROMPT
+from cubeplex.services.agent_config import is_memory_enabled
 from cubeplex.streams.run_manager import RunContext, RunManager
 from cubeplex.tools.builtin.persona import create_persona_tools
 
@@ -220,3 +227,109 @@ async def test_build_agent_for_conversation_omits_memory_when_disabled(
     assert not any(isinstance(mw, MemoryMiddleware) for mw in captured_middleware)
     assert extra_ref_holder["mem_repo_factory"] is None
     assert extra_ref_holder["memory_service_factory"] is None
+
+
+@pytest.mark.asyncio
+async def test_is_memory_enabled_service_defaults_and_reads_flag() -> None:
+    session = AsyncMock()
+    for db_val, expected in [(None, True), (True, True), (False, False)]:
+        res = MagicMock()
+        res.scalar_one_or_none.return_value = db_val
+        session.execute.return_value = res
+        assert await is_memory_enabled(session, "org-1", "ws-1") is expected
+
+
+@pytest.mark.asyncio
+async def test_is_workspace_memory_enabled_with_and_without_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    res = MagicMock()
+    res.scalar_one_or_none.return_value = False
+    session = AsyncMock()
+    session.execute.return_value = res
+
+    assert await _is_workspace_memory_enabled(_dummy_command(), session=session) is False
+
+    @asynccontextmanager
+    async def _fake_maker():
+        yield session
+
+    monkeypatch.setattr("cubeplex.db.async_session_maker", _fake_maker)
+    assert await _is_workspace_memory_enabled(_dummy_command(), session=None) is False
+
+
+@pytest.mark.asyncio
+async def test_tools_forwards_session_to_tools_for_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_sessions: list[Any] = []
+    session = AsyncMock()
+
+    async def _fake_no_sandbox(command: Any) -> None:
+        del command
+        return None
+
+    async def _fake_tools_for_command(
+        request: Any,
+        command: Any,
+        *,
+        sandbox: Any = None,
+        session: Any = None,
+    ) -> list[Any]:
+        del request, command, sandbox
+        seen_sessions.append(session)
+        return []
+
+    async def _fake_dispatch(*_a: Any, **_kw: Any) -> SimpleNamespace:
+        return SimpleNamespace(ok=True, result={})
+
+    monkeypatch.setattr("cubeplex.api.routes.internal_context._command_sandbox", _fake_no_sandbox)
+    monkeypatch.setattr(
+        "cubeplex.api.routes.internal_context._tools_for_command", _fake_tools_for_command
+    )
+    monkeypatch.setattr("cubeplex.api.routes.internal_context._dispatch_tool", _fake_dispatch)
+
+    req = MagicMock()
+    req.app.state = SimpleNamespace(context_tool_registry=None)
+    await _tools(
+        req,
+        _dummy_command(),
+        ContextDispatchRequest(action="tool_list"),
+        MagicMock(),
+        session=session,
+    )
+    assert seen_sessions == [session]
+
+
+@pytest.mark.asyncio
+async def test_load_agent_config_for_run_without_catalog_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rm = RunManager(
+        app=MagicMock(),
+        redis=AsyncMock(),
+        key_prefix="test",
+        run_event_ttl_seconds=60,
+    )
+    ctx = RunContext(
+        org_id="org-1",
+        workspace_id="ws-1",
+        user_id="usr-1",
+        conversation_id="conv-1",
+    )
+    res = MagicMock()
+    res.scalar_one_or_none.return_value = SimpleNamespace(memory_enabled=False, system_prompt="")
+    session = AsyncMock()
+    session.execute.return_value = res
+
+    @asynccontextmanager
+    async def _fake_maker():
+        yield session
+
+    import importlib
+
+    db_engine = importlib.import_module("cubeplex.db.engine")
+    monkeypatch.setattr(db_engine, "async_session_maker", _fake_maker)
+    prompt, enabled = await rm._load_agent_config_for_run(ctx, catalog_session=None)
+    assert enabled is False
+    assert prompt == BASE_SYSTEM_PROMPT
