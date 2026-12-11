@@ -1,71 +1,70 @@
-# Cubeplex Desktop Client (macOS & Windows)
+# CubePlex Desktop Client (macOS & Windows)
 
 - **Status:** Draft
 - **Date:** 2026-12-10
 - **Companion plan:** [docs/dev/plans/2026-12-10-desktop-client.md](../plans/2026-12-10-desktop-client.md)
+- **Visual reference (Stitch):** `https://stitch.withgoogle.com/projects/3451164300774010022` (6 desktop screens aligned with [`frontend/design.md`](../../../frontend/design.md))
 
 ## Goal
 
-构建一个跨平台桌面客户端工作台（macOS `arm64`/`x64` 首发，架构原生支持 Windows `x64`/`arm64`），连接云端或自托管 Cubeplex 服务端，并通过出站加密 WebSocket 反向通道（Local Bridge）让远端 Agent 在安全可控的前提下直接操作用户本机的文件、Shell、日常已登录浏览器和桌面软件 GUI。
+Build a cross-platform desktop workbench for CubePlex (macOS `arm64`/`x64` first, Windows `x64`/`arm64` next) that connects to CubePlex Cloud or self-hosted servers and gives remote agents first-class, policy-gated access to the user's local files, shell, logged-in browser, and desktop GUI over an outbound encrypted WebSocket reverse channel (Local Bridge).
 
 ## Context
 
-当前 Cubeplex 仅提供 Web 端（Next.js `frontend/packages/web`）和 IM 接入，所有 Agent 工具执行（文件读写、Shell、浏览器）均发生在远端云沙箱（`OpenSandbox` / `CubePod`）内。这种形态存在三个无法在纯浏览器内解决的限制：
+Today CubePlex ships a Next.js web app (`frontend/packages/web`) and IM connectors; all agent tool execution (files, shell, browser) runs inside remote cloud sandboxes (`OpenSandbox` or `CubePod`). A browser-only client has three structural limits:
 
-1. **无法直接协作处理本机文件与本地环境**：用户必须手动上传/下载文件，无法让 Agent 直接在本地项目目录、文档目录中编辑文件或运行本机工具链。
-2. **无法复用用户日常浏览器的已登录态**：云端沙箱内的浏览器是空白隔离环境，访问企业内网、已登录 SaaS、OA 或本地站点时每次都需重新认证甚至受内网限制。
-3. **无法操作本机桌面软件与原生工作流**：浏览器沙箱无法调用 macOS/Windows 桌面软件（Finder/Explorer、Office、微信/飞书、IDE、设计工具），也无法提供系统托盘、全局急停快捷键、原生通知等桌面交互。
+1. **No direct local file or toolchain collaboration.** Users must upload/download files manually and cannot let agents inspect or edit local repositories, documents, or native toolchains in place.
+2. **No access to the user's logged-in browser sessions.** Cloud sandbox browsers start from isolated profiles and cannot reach corporate intranets or already-authenticated SaaS tabs without re-entering credentials and MFA.
+3. **No native desktop software control or OS ergonomics.** Web apps cannot automate native macOS/Windows applications (Finder/Explorer, Office, WeCom/Feishu, IDEs) or provide menu-bar presence, native notifications, and a global emergency kill switch.
 
-同时，Cubeplex 后端已经具备三层沙箱抽象（`SandboxManager` / `SandboxProvider` / `Sandbox` ABC 与 `SandboxCapabilities`）、HITL 审批流与多租户/单租户鉴权体系；前端已将 API、Store、SSE、类型沉淀在 `@cubeplex/core` 中。桌面客户端可以直接复用这些基础能力，无需另起炉灶。
+Meanwhile, the backend already provides the three-layer sandbox contract (`SandboxManager`, `SandboxProvider`, `Sandbox` ABC with 9-field `SandboxCapabilities`), HITL approvals, and single/multi-tenant auth; the frontend already isolates API, stores, SSE parsers, and types in `@cubeplex/core`, and locks its visual language in [`frontend/design.md`](../../../frontend/design.md). The desktop client builds directly on these foundations.
 
 ## Approaches considered
 
-以下 5 个关键架构分叉决定了整体形态：
-
-| 决策点 | 备选方案 | 结论与原因 |
+| Decision | Options considered | Chosen & why |
 |---|---|---|
-| **1. 桌面框架** | A. **Electron + TypeScript**（选定）<br>B. Tauri v2（Rust + WKWebView/WebView2）<br>C. Electron + 独立 Rust/Go 守护进程 | **选 A**。现有前端大量依赖 SSE 长流、PDF.js、Mermaid、Tiptap、Diff Viewer；Electron 保证 macOS 与 Windows 使用同一套 Chromium 内核，避免 WKWebView/WebView2 渲染与网络差异，并与现有 TS monorepo 统一（Claude Desktop、Codex App、WorkBuddy 均采用 Electron）。 |
-| **2. UI 交付方式** | A. 远程加载 `packages/web` + Preload 注入<br>B. Electron 内嵌 Next.js standalone<br>C. **独立 React + Vite 桌面 UI，复用 `@cubeplex/core` 并渐进抽离 `@cubeplex/ui`**（选定） | **选 C**。桌面工作台聚焦「本地目录 + 浏览器标签页 + GUI 操控与审批」，与 Web 端偏综合/管理后台的形态不同；独立 UI 可摆脱 `next/*` 服务端耦合，低频管理页（Admin、计费、复杂配置）外链跳转 Web 即可。 |
-| **3. 远端-本地通信** | A. **桌面端内置 Local Bridge 出站 WSS 反向连接，对接 `Sandbox` ABC + 独立桌面工具组**（选定）<br>B. 本地跑 MCP Server + 反向隧道<br>C. 本地跑完整 Agent 循环 | **选 A**。出站 WSS 无需内网穿透；文件与 Shell 复用现有 `Sandbox` 契约与 `read_file`/`edit_file` 工具，避免重复维护两套文件工具；Agent 运行时、记忆、审计与多设备路由继续由服务端统一掌控。 |
-| **4. 操控用户现有浏览器** | A. 从零手搓 MV3 扩展 + 自研 DOM/AX 快照与点击引擎<br>B. **复用 `microsoft/playwright-mcp`（Apache-2.0）引擎 + 基于其开源扩展做轻量品牌化中继（并支持 Chrome 原生 `--cdp-endpoint=chrome` 备选）**（选定）<br>C. 独立托管 Playwright Chromium Profile | **选 B**。不重复造轮子：直接复用 Playwright 成熟的 Accessibility Snapshot (`ref`)、跨域 `iframe`/Shadow DOM 穿透、受控输入框事件和自动等待能力；扩展端仅做最薄的标签页/Tab Group 显式授权与 CDP 中继（兼容 Chrome/Edge/Arc/Brave，无需重启日常浏览器）。 |
-| **5. 本地 GUI 自动化引擎** | A. 从零手写 macOS Swift + Windows C# Helper<br>B. 集成 `trycua/cua`（`cua-driver`）<br>C. **优先集成 `vercel-labs/agent-desktop`（Apache-2.0，Rust 单二进制）+ 视觉截图/`--headed` 兜底**（选定） | **选 C**。`agent-desktop` 默认走 OS 无障碍树后台无侵入执行（不抢物理鼠标与窗口焦点），同时原生提供 macOS 与 Windows 静态单文件二进制且全量 Apache-2.0（`cua-driver` 的 Windows UIA 深度模式需要 UIAccess 签名且 `cua-perception` 扩展为 AGPL-3.0）。内部仍抽象 `GuiAutomationAdapter` 保留替换空间。 |
+| **1. Desktop shell framework** | A. **Electron + TypeScript** (chosen)<br>B. Tauri v2 (Rust + WKWebView/WebView2)<br>C. Electron + standalone Rust/Go daemon | **A.** CubePlex's UI relies heavily on long-lived SSE streams, PDF.js, Mermaid, Tiptap, and diff views. Electron guarantees one identical Chromium engine across macOS and Windows (avoiding WKWebView vs. WebView2 quirks) and shares the existing TypeScript monorepo stack (matching Claude Desktop, OpenAI Codex App, and Tencent WorkBuddy). |
+| **2. UI delivery strategy** | A. Load remote `packages/web` URL + preload bridge<br>B. Bundle Next.js standalone inside Electron<br>C. **Standalone React 19 + Vite desktop workbench reusing `@cubeplex/core` and incrementally extracted `@cubeplex/ui`** (chosen) | **C.** The desktop workbench centers on local folders, logged-in browser tabs, GUI automation status, and HITL approvals — a different primary job from the full web admin/workspace suite. A standalone Vite renderer drops `next/*` server coupling while low-frequency admin pages open in the system browser. |
+| **3. Remote-to-local execution bridge** | A. **Built-in Local Bridge over outbound WSS integrating with `Sandbox` ABC + dedicated desktop toolsets** (chosen)<br>B. Local MCP servers + reverse tunnel<br>C. Full local agent loop | **A.** Outbound WSS requires no port forwarding or public IP. Local FS and Shell plug straight into the existing `Sandbox` contract (`DesktopBridgeSandbox`) so existing file/edit tools work unchanged, while conversation history, memory, RBAC, and multi-device routing stay centralized on the backend. |
+| **4. Logged-in browser control** | A. Hand-roll MV3 extension + custom DOM/AX snapshot and click engine<br>B. **Embed `microsoft/playwright-mcp` (Apache-2.0) + thin branded MV3 extension relay (with Chrome native `--cdp-endpoint=chrome` fallback)** (chosen)<br>C. Separate managed Playwright Chromium profile | **B.** Reuses Playwright's battle-tested accessibility snapshots (`ref`), cross-origin `iframe`/Shadow DOM piercing, controlled-input handling, and auto-waiting. The thin extension handles only tab/Tab Group authorization and CDP relay (works on Chrome, Edge, Arc, Brave without restarting the browser). |
+| **5. Local GUI automation engine** | A. Hand-write macOS Swift + Windows C# helpers from scratch<br>B. Integrate `trycua/cua` (`cua-driver`)<br>C. **Bundle `vercel-labs/agent-desktop` (Apache-2.0, Rust single binary) behind `GuiAutomationAdapter` + screenshot/`--headed` fallback** (chosen) | **C.** `agent-desktop` runs headless via native accessibility trees by default (**no physical cursor hijack or focus stealing**), ships zero-dependency static binaries for macOS and Windows (`x64`/`ARM64`), and is pure Apache-2.0 (`cua-driver`'s Windows UIA worker requires UIAccess Authenticode signing and its `cua-perception` add-on is AGPL-3.0). `GuiAutomationAdapter` keeps the backing engine swappable. |
 
 ---
 
 ## Design
 
-### 1. 系统拓扑与仓库布局
+### 1. System topology & monorepo layout
 
 ```mermaid
 flowchart TB
-    subgraph LocalMachine["用户本机（macOS / Windows）"]
-        subgraph ElectronApp["Cubeplex Desktop (Electron)"]
-            Renderer["Renderer 进程<br/>(React + Vite 独立工作台 UI<br/>+ 悬浮急停条窗口)"]
-            Preload["Preload Bridge<br/>(contextIsolation + IPC 白名单)"]
-            subgraph MainProc["Electron Main 进程 (Node.js / TS)"]
+    subgraph LocalMachine["User Machine (macOS / Windows)"]
+        subgraph ElectronApp["CubePlex Desktop (Electron)"]
+            Renderer["Renderer Process<br/>(React 19 + Vite Workbench UI<br/>+ Floating Kill-Switch Bar)"]
+            Preload["Preload Bridge<br/>(contextIsolation + typed IPC)"]
+            subgraph MainProc["Electron Main Process (Node.js / TS)"]
                 AuthMgr["Auth & Server Profiles<br/>(PKCE + safeStorage)"]
-                BridgeClient["Local Bridge Client<br/>(出站 WSS + 心跳 + 任务调度)"]
-                PolicyEngine["本地安全策略引擎<br/>(目录白名单 / 审批态 / 急停锁)"]
+                BridgeClient["Local Bridge Client<br/>(Outbound WSS + Heartbeat + RPC)"]
+                PolicyEngine["Local Policy Engine<br/>(Root Allowlist / Approvals / Kill Lock)"]
                 FsShell["Local FS & Shell Runner"]
-                ExtHost["BrowserAdapter<br/>(@playwright/mcp 引擎)"]
+                BrowserAdapter["BrowserAdapter<br/>(@playwright/mcp engine)"]
                 GuiAdapter["GuiAutomationAdapter"]
             end
         end
 
-        AgentDesktop["agent-desktop (Apache-2.0, Rust)<br/>macOS AX / Windows UIA<br/>默认后台不抢鼠标 + --headed 兜底"]
-        BrowserExt["Cubeplex Browser Bridge 扩展<br/>(基于 playwright-mcp 开源 MV3 扩展)<br/>按标签页授权 + CDP 中继"]
+        AgentDesktop["agent-desktop (Apache-2.0, Rust)<br/>macOS AX / Windows UIA<br/>Background by default + --headed fallback"]
+        BrowserExt["CubePlex Browser Bridge Extension<br/>(Thin MV3 relay based on playwright-mcp)<br/>Tab-level auth + CDP relay"]
 
         Renderer <-->|"Electron IPC"| Preload
         Preload <--> MainProc
         BridgeClient --> PolicyEngine
         PolicyEngine --> FsShell
-        PolicyEngine --> ExtHost
+        PolicyEngine --> BrowserAdapter
         PolicyEngine --> GuiAdapter
         GuiAdapter <-->|"CLI / C-ABI"| AgentDesktop
-        ExtHost <-->|"Playwright Extension Bridge / Chrome CDP"| BrowserExt
+        BrowserAdapter <-->|"Playwright Extension Bridge / Chrome CDP"| BrowserExt
     end
 
-    subgraph Server["Cubeplex Backend (FastAPI + Redis + Postgres)"]
+    subgraph Server["CubePlex Backend (FastAPI + Redis + Postgres)"]
         AuthAPI["Desktop OAuth (PKCE) & Token API"]
         RestSSE["Workspace REST & SSE API<br/>(/api/v1/ws/{wsId}/...)"]
         BridgeGateway["Desktop Bridge WS Gateway<br/>(/api/v1/desktop/bridge/ws)"]
@@ -85,162 +84,183 @@ flowchart TB
 
     Renderer -->|"HTTPS REST + SSE (Bearer)"| RestSSE
     AuthMgr <-->|"HTTPS"| AuthAPI
-    BridgeClient <==>|"出站 WSS (设备心跳 / RPC / 流式回传)"| BridgeGateway
+    BridgeClient <==>|"Outbound WSS (Heartbeat / RPC / Chunks)"| BridgeGateway
 ```
 
-所有新增代码落在当前 Monorepo 中：
+All code lives in the existing monorepo:
+- `backend/cubeplex/desktop/` — device registry, WSS protocol schemas, gateway, Redis cross-replica router.
+- `backend/cubeplex/sandbox/providers/desktop_bridge.py` — `DesktopBridgeSandbox(Sandbox)`.
+- `backend/cubeplex/tools/builtin/desktop_browser.py` & `desktop_gui.py` — local browser and GUI toolsets.
+- `backend/cubeplex/api/routes/v1/auth_desktop.py` & `desktop_devices.py` — desktop PKCE auth and device management routes.
+- `frontend/packages/core/` — configurable `baseUrl`, `authMode: 'bearer'`, and desktop device APIs.
+- `frontend/packages/ui/` — incrementally extracted, `next/*`-free shared components (message stream, Markdown/KaTeX/Mermaid, code/diff viewer, artifact previewer, HITL approval card).
+- `frontend/packages/desktop/` — Electron main/preload/bridge/policy engine, React+Vite renderer, bundled `agent-desktop` binaries, signing/notarization scripts.
+- `frontend/packages/browser-extension/` — thin CubePlex-branded MV3 relay extension adapted from `microsoft/playwright-mcp`'s Apache-2.0 `extension/`.
 
-- `backend/cubeplex/desktop/`：设备注册、WSS 协议 Schema、Gateway 与 Redis 跨副本路由。
-- `backend/cubeplex/sandbox/providers/desktop_bridge.py`：实现 `Sandbox` ABC 的 `DesktopBridgeSandbox`。
-- `backend/cubeplex/tools/builtin/desktop_browser.py`、`desktop_gui.py`：本地浏览器与 GUI 自动化工具集。
-- `backend/cubeplex/api/routes/v1/auth_desktop.py`、`desktop_devices.py`：桌面端 PKCE 鉴权与设备管理路由。
-- `frontend/packages/core/`：扩展 `ApiClient` 支持自定义 `baseUrl`、`authMode: 'bearer'` 与桌面设备 API。
-- `frontend/packages/ui/`：渐进抽离与 `packages/web` 共享的纯展示/交互组件（不依赖 `next/*`）。
-- `frontend/packages/desktop/`：Electron 主进程、Preload、Local Bridge、策略引擎、React+Vite 渲染进程与打包配置。
-- `frontend/packages/browser-extension/`：基于 `microsoft/playwright-mcp`（Apache-2.0）开源扩展轻量定制的 Cubeplex 浏览器授权与中继扩展。
+### 2. Data model & migrations
 
-### 2. 数据模型与迁移
+All new tables register short prefixed public IDs in `backend/cubeplex/models/public_id.py`, use tz-aware UTC timestamps (`datetime.now(UTC)`, serialized via `utc_isoformat()`), and generate migrations via `alembic revision --autogenerate`:
 
-所有新表遵循 `backend/cubeplex/models/public_id.py` 短前缀 ID 与 tz-aware 时间（`datetime.now(UTC)` / `utc_isoformat()`）规范，迁移全部由 `alembic revision --autogenerate` 生成：
-
-| 表名 | Public ID 前缀 | 作用域 | 核心列 |
+| Table | Public ID prefix | Scope | Key columns |
 |---|---|---|---|
-| `desktop_devices` | `ddev` | `(org_id, user_id)` | `id`, `org_id`, `user_id`, `name`, `platform` (`macos`\|`windows`), `arch`, `app_version`, `capabilities_json`, `authorized_roots_json`（仅脱敏展示名与目录 ID）, `status` (`online`\|`offline`\|`revoked`), `last_seen_at`, `created_at`, `updated_at` |
+| `desktop_devices` | `ddev` | `(org_id, user_id)` | `id`, `org_id`, `user_id`, `name`, `platform` (`macos`\|`windows`), `arch`, `app_version`, `capabilities_json`, `authorized_roots_json` (sanitized labels & opaque root IDs only), `status` (`online`\|`offline`\|`revoked`), `last_seen_at`, `created_at`, `updated_at` |
 | `desktop_sessions` | `dsess` | `(org_id, user_id)` | `id`, `device_id` (FK), `org_id`, `user_id`, `refresh_token_hash`, `expires_at`, `revoked_at`, `last_refreshed_at`, `created_at` |
 | `desktop_oauth_codes` | `doac` | `user_id` | `id`, `code_hash`, `user_id`, `org_id`, `code_challenge`, `redirect_uri`, `expires_at`, `consumed_at`, `created_at` |
 
-既有 `conversations` 表新增可空/带默认列（保持现有会话向后兼容）：
-- `execution_target_type`: `str`, default `"cloud_sandbox"`（枚举：`"cloud_sandbox" | "desktop_device"`）
+Existing `conversations` table gains two columns (backwards-compatible defaults):
+- `execution_target_type`: `str`, default `"cloud_sandbox"` (`"cloud_sandbox" | "desktop_device"`)
 - `execution_device_id`: `str | None`, FK → `desktop_devices.id` (`ON DELETE SET NULL`)
 
-### 3. API 表面、Scope 与 RBAC
+### 3. API surface, scope & RBAC
 
-严格遵守 Scope-Isolated APIs 规范，不引入 `?scope=` 混合路由：
+Routes stay strictly scope-isolated (no `?scope=` parameters):
 
-#### 3.1 桌面端 OAuth (PKCE) 与 Token（Auth 作用域）
+#### 3.1 Desktop PKCE OAuth & Bearer auth (`/api/v1/auth/desktop/...`)
+- `POST /api/v1/auth/desktop/authorize` (authenticated via browser cookie + CSRF): accepts `{ code_challenge, code_challenge_method: "S256", redirect_uri, state }`. Validates `redirect_uri` against exact allowlist (`cubeplex://auth/callback` or `http://127.0.0.1:<port>/callback`). Issues a 60s single-use code (stored SHA-256 hashed) and returns `{ redirect_url }`.
+- `POST /api/v1/auth/desktop/token` (public, PKCE-verified): atomically consumes `code`, verifies `S256(code_verifier) == code_challenge`, upserts `DesktopDevice`, creates `DesktopSession` (`SHA256(refresh_token)`), and returns `{ access_token, expires_in, refresh_token, device_id, session_id }`.
+- `POST /api/v1/auth/desktop/refresh`: enforces **Refresh Token Rotation**. Reusing an already-rotated token revokes the entire `DesktopSession` and returns `401`.
+- `POST /api/v1/auth/desktop/logout` (Bearer): revokes current `DesktopSession` and closes its WS connection.
+- **Bearer middleware**: accepts `Authorization: Bearer <desktop_access_token>` (`typ="desktop"`, `sid`, `did`), rejects revoked sessions/devices, and bypasses browser Double-Submit CSRF checks.
+- `GET /api/v1/system/info`: adds `desktop_bridge_enabled: bool` and `min_desktop_version: str | None`.
 
-- `POST /api/v1/auth/desktop/authorize`（需浏览器已有 Cookie + CSRF 会话）
-  - Request: `{ code_challenge: str, code_challenge_method: "S256", redirect_uri: str, state: str }`
-  - 校验 `redirect_uri` 仅允许 `cubeplex://auth/callback` 或 `http://127.0.0.1:<port>/callback`。
-  - Response: `{ redirect_url: str }`（附带 60s 一次性 `code` 与原 `state`）。
-- `POST /api/v1/auth/desktop/token`（公开，通过 PKCE `code_verifier` 校验）
-  - Request: `{ grant_type: "authorization_code", code: str, code_verifier: str, redirect_uri: str, device_name: str, platform: "macos"|"windows", arch: str, app_version: str, device_id?: str }`
-  - Response: `{ access_token: str, expires_in: int, refresh_token: str, device_id: str, session_id: str }`
-- `POST /api/v1/auth/desktop/refresh`
-  - Request: `{ refresh_token: str }`
-  - 强制执行 **Refresh Token Rotation**：签发新 `refresh_token` 并立即作废旧值；若检测到已作废 Token 被重放，吊销整条 `desktop_session` 并返回 `401`。
-- `POST /api/v1/auth/desktop/logout`（Bearer 鉴权）：吊销当前 `desktop_session` 并断开设备在线态。
-- **Bearer 鉴权兼容**：后端鉴权中间件支持 `Authorization: Bearer <desktop_access_token>`（JWT 含 `typ="desktop"`, `sid`, `did`）；该通道跳过 `CSRFMiddleware` 的浏览器 Double-Submit Cookie 校验。
+#### 3.2 User device management (`/api/v1/me/desktop/...`)
+- `GET /api/v1/me/desktop/devices` — list caller's devices, online status, capabilities, and `last_seen_at`.
+- `PATCH /api/v1/me/desktop/devices/{device_id}` — rename device.
+- `DELETE /api/v1/me/desktop/devices/{device_id}` — revoke device, revoke all its sessions, and close active WS.
+- `WS /api/v1/desktop/bridge/ws` — outbound reverse channel (headers: `Authorization: Bearer <token>`, `X-Desktop-Device-Id: <ddev-...>`; verifies `device.user_id == token.user_id` and not revoked).
 
-#### 3.2 用户桌面设备管理（`/api/v1/me/...` 用户作用域）
+#### 3.3 Workspace conversation target (`/api/v1/ws/{wsId}/...`)
+- `POST /api/v1/ws/{wsId}/conversations` and `PATCH /api/v1/ws/{wsId}/conversations/{id}` accept `execution_target_type` and `execution_device_id`.
+- **RBAC**: callers may bind only their **own** non-revoked `desktop_device` (`404` if missing in org, `403` if owned by another user).
 
-设备归属于当前登录用户在当前组织下的个人工作环境，路由置于用户作用域：
-- `GET /api/v1/me/desktop/devices`：列出当前用户的所有设备、在线状态、能力摘要与最近活跃时间。
-- `PATCH /api/v1/me/desktop/devices/{device_id}`：重命名设备。
-- `DELETE /api/v1/me/desktop/devices/{device_id}`：解绑并吊销该设备所有 `desktop_sessions`，同时关闭其在线 WS 连接。
-- `WS /api/v1/desktop/bridge/ws`：出站反向通道入口（握手头 `Authorization: Bearer <token>` + `X-Desktop-Device-Id: <ddev-...>`，校验 `device.user_id == token.user_id` 且设备未吊销）。
+### 4. Local Bridge protocol, Redis routing & runtime integration
 
-#### 3.3 会话执行目标（`/api/v1/ws/{wsId}/...` Workspace 作用域）
+#### 4.1 WebSocket frame envelope
 
-- `POST /api/v1/ws/{wsId}/conversations` 与 `PATCH /api/v1/ws/{wsId}/conversations/{id}`：支持设置 `execution_target_type` 与 `execution_device_id`。
-- **RBAC 校验**：仅允许绑定归属**当前操作用户本人**且处于未吊销状态的 `desktop_device`（不可跨用户抢占他人本机设备；不存在返回 `404`，非本人设备返回 `403`）。
-
-### 4. Local Bridge 协议、跨副本路由与执行集成
-
-#### 4.1 WebSocket 帧协议
-
-| 方向 | `type` | 载荷摘要 |
+| Direction | `type` | Payload summary |
 |---|---|---|
 | Client → Server | `hello` | `{ app_version, platform, arch, capabilities, authorized_roots }` |
-| Client → Server | `capabilities.update` | 权限、目录或浏览器扩展在线态变更时增量上报 |
-| 双向 | `ping` / `pong` | 20s 心跳；连续 2 次超时断连并指数退避重连（1s → 30s） |
+| Client → Server | `capabilities.update` | Incremental update when permissions, authorized folders, or browser bridge state change |
+| Bidirectional | `ping` / `pong` | 20s heartbeat; 2 missed pongs trigger disconnect + exponential backoff reconnect (1s → 30s) |
 | Server → Client | `rpc.request` | `{ id, run_id, conversation_id, namespace: "fs"\|"shell"\|"browser"\|"gui", method, params, approval_token?, timeout_ms }` |
 | Client → Server | `rpc.chunk` | `{ id, stream: "stdout"\|"stderr", data }` |
-| Client → Server | `rpc.response` | `{ id, ok: true, result }` 或 `{ id, ok: false, error: { code, message, retryable } }` |
+| Client → Server | `rpc.response` | `{ id, ok: true, result }` or `{ id, ok: false, error: { code, message, retryable } }` |
 | Server → Client | `rpc.cancel` | `{ id, reason }` |
 | Client → Server | `emergency.stop` | `{ timestamp, active_run_ids }` |
 
-#### 4.2 多副本 Redis 路由
+#### 4.2 Multi-replica Redis routing
+- The gateway holding a device's WS sets `desktop:device:{device_id}:online` (TTL 60s, renewed on heartbeat) and subscribes to `desktop:device:{device_id}:req`.
+- Any backend replica invokes `DesktopDeviceRouter.call_rpc(...)`, publishing to `desktop:device:{device_id}:req` and awaiting chunks/response on `desktop:rpc:{request_id}:resp`.
+- If the WS drops mid-RPC, the gateway immediately emits `DEVICE_OFFLINE` to all pending request channels so runs fail fast.
 
-- 持有设备 `WSS` 连接的网关实例写入 `desktop:device:{device_id}:online`（TTL 60s，心跳续期）并订阅 `desktop:device:{device_id}:req`。
-- 任意后端副本上的 Agent Run 通过 `DeviceRouter.call(device_id, request)` 发布到 `desktop:device:{device_id}:req`，并监听 `desktop:rpc:{request_id}:resp` 接收 `rpc.chunk` 与最终 `rpc.response`。
+#### 4.3 `Sandbox` integration & prompt-cache discipline
+- `DesktopBridgeSandbox(Sandbox)` implements `execute`, `start`, `poll`, `kill`, `list_dir`, `read_text`, `read_bytes`, and `write_bytes` over `DesktopDeviceRouter`, declaring `SandboxCapabilities(background=True, persistent_volume=True, reconnect=False, pause=False, reset_rootfs=False, terminal=False, browser=False, egress_proxy=False, network_policy=False)`.
+- For `desktop_device` conversations, `desktop_browser_*` and `desktop_gui_*` tool schemas are attached statically for the lifetime of the conversation. Per [`backend/docs/prompt-cache-discipline.md`](../../../backend/docs/prompt-cache-discipline.md), tool definitions are **never** dynamically added/removed mid-session when permissions or browser extension state fluctuate; transient unavailability returns structured tool errors (`EXTENSION_OFFLINE`, `PERMISSION_DENIED`) and dynamic device state lives in runtime message context, never the static system prompt prefix.
 
-#### 4.3 `Sandbox` 契约对接与 Prompt Cache 纪律
+### 5. Local capabilities
 
-- `DesktopBridgeSandbox(Sandbox)` 实现 `execute`、`start`、`poll`、`kill`、`list_dir`、`read_text`、`read_bytes`、`write_bytes`，并声明 `SandboxCapabilities(background=True, persistent_volume=True, reconnect=False, pause=False, reset_rootfs=False, terminal=False, browser=False, egress_proxy=False, network_policy=False)`。
-- 当会话为 `desktop_device` 时，静态挂载 `desktop_browser_*` 与 `desktop_gui_*` 工具组。遵循 `backend/docs/prompt-cache-discipline.md`：**不在单轮执行中因权限/扩展离线动态增删工具定义**，工具列表在整个会话生命周期保持稳定；动态状态（授权目录、扩展在线态、权限状态）放入动态运行上下文或工具结构化错误中，不污染 System Prompt 静态前缀。
+1. **Local Filesystem & Shell**:
+   - Users add `authorizedRoots` via native OS folder dialogs. Every `fs.*` path resolves symlinks via `fs.realpath()` and enforces case-normalized containment inside an authorized root.
+   - A hardcoded sensitive-path denylist (`~/.ssh`, `~/.aws`, `~/.gnupg`, macOS Keychains, browser cookie databases) is always blocked, even under `full_auto` or if the user selects `$HOME`.
+   - Shell commands execute only with `cwd` inside an authorized root, stream `stdout`/`stderr` via `rpc.chunk`, and kill the entire process tree on timeout/cancel/kill switch (`kill(-pgid)` on macOS; Job Object / `taskkill /T /F` on Windows).
+2. **Local Browser Control (`microsoft/playwright-mcp` + thin MV3 relay)**:
+   - Electron main embeds `@playwright/mcp` (Apache-2.0) behind `BrowserAdapter`, delegating page snapshots (`ref`), cross-origin `iframe`/Shadow DOM piercing, form input, uploads, and auto-waiting to Playwright.
+   - **Default mode (`--extension`)**: thin CubePlex-branded MV3 extension adapted from `playwright-mcp`'s `extension/` (supports Chrome, Edge, Arc, Brave without restarting; enforces explicit tab or `Cubeplex` Tab Group authorization; detaches `chrome.debugger` immediately on stop).
+   - **Developer fallback**: Chrome native remote-debugging authorization (`chrome://inspect/#remote-debugging`, `--cdp-endpoint=chrome`).
+3. **Local Computer GUI Automation (`vercel-labs/agent-desktop` + dual-channel)**:
+   - Bundles `vercel-labs/agent-desktop` (Apache-2.0, Rust single binary for macOS `arm64`/`x64` and static zero-dependency Windows `x64`/`ARM64`) behind `GuiAutomationAdapter`.
+   - **Primary channel (headless background)**: `ui.snapshot` (with Skeleton Mode) → `ui.act(@ref)` via macOS `AXUIElement` / Windows `UI Automation`, **without moving the user's physical cursor or stealing window focus**; optional `cursor-overlay` toggle for visibility.
+   - **Fallback channel (`--headed` + visual)**: when accessibility trees are missing (canvas, custom-drawn widgets), `screen.capture` returns image + logical dimensions + HiDPI scale factor, and `headed: true` explicitly focuses the target window for physical input while showing the floating emergency-stop bar.
 
-### 5. 三大本地能力设计
+### 6. Security, HITL approvals & global kill switch
 
-1. **本地文件与 Shell**：
-   - 用户通过原生文件选择器添加 `authorizedRoots`。每次 `fs.*` 调用均经 `fs.realpath()` 解析软链接并严格校验前缀，杜绝 `../` 与软链逃逸。
-   - 默认内置敏感路径黑名单（`~/.ssh`、`~/.aws`、`~/.gnupg`、系统钥匙串、浏览器 Cookie 数据库目录），全自动模式下亦不可读取。
-   - Shell 工作目录必须在授权目录内；输出流式回传；取消/超时强杀整棵进程树（macOS `kill(-pgid)`，Windows Job Object / `taskkill /T /F`）。
-2. **本地浏览器控制（`microsoft/playwright-mcp` 引擎 + 轻量扩展中继）**：
-   - Electron 主进程内嵌 `@playwright/mcp`（Apache-2.0）核心能力作为 `BrowserAdapter`，**不从零手搓**页面 DOM/AX 快照与操作引擎，直接复用 Playwright 成熟的 Accessibility Snapshot（`ref`）、跨域 `iframe`/Shadow DOM 穿透、表单输入、文件上传、弹窗与自动等待能力。
-   - **连接用户日常浏览器的双模式**：
-     - **默认扩展模式（`--extension`）**：基于 `microsoft/playwright-mcp` 开源 MV3 扩展做极轻的 Cubeplex 品牌化定制（或首版直接兼容官方 Playwright MCP Bridge 扩展），支持 Chrome / Edge / Arc / Brave，无需重启日常浏览器；采用**显式标签页 / Tab Group 授权**，用户随时可在浏览器调试条一键断开。
-     - **开发者免扩展备选**：支持新版 Chrome 内置远程调试授权通道（`chrome://inspect/#remote-debugging`，对应 `--cdp-endpoint=chrome`）。
-   - 工具原语：`browser_list_tabs`、`browser_open_tab`、`browser_navigate`、`browser_snapshot`、`browser_screenshot`、`browser_click`、`browser_type`、`browser_scroll`、`browser_press_key`、`browser_select`（全部通过 `BrowserAdapter` 映射到 Playwright 能力）。
-3. **本地电脑 GUI 自动化（`agent-desktop` + 双通道）**：
-   - 随应用打包 `vercel-labs/agent-desktop`（Apache-2.0，Rust 单二进制，支持 macOS `arm64`/`x64` 与 Windows `x64`/`ARM64` 静态链接零依赖）。
-   - **主通道**：`ui.snapshot`（含 Skeleton Mode）→ `ui.act(@ref)`，默认后台无侵入执行，**不移动物理鼠标也不抢占活动窗口焦点**。
-   - **兜底通道**：无障碍树缺失时调用 `screen.capture`（返回逻辑宽高与下采样比例，统一逻辑坐标映射）并显式传 `headed: true`（`--headed`）执行物理键鼠输入，同时自动唤出置顶悬浮急停条。
-   - Electron 主进程通过 `GuiAutomationAdapter` 封装调用，保持与上层协议解耦。
+Defense in depth: **server-side HITL approval + desktop-side `PolicyEngine` hard enforcement** (the desktop client retains final veto even against prompt injection or malformed remote calls).
 
-### 6. 安全、HITL 审批与全局急停
-
-采用**服务端 HITL 审批 + 桌面端本地策略引擎强制校验**双保险：
-
-| 级别 | 操作 | 每次询问（Ask） | 会话内信任（Trust Session） | 全自动（Full Auto） |
+| Risk tier | Examples | Ask Every Time | Trust for Session | Full Auto |
 |---|---|---|---|---|
-| **L0 只读** | 读授权目录文件、列目录、无障碍树快照、截屏、浏览器读快照 | 自动放行 | 自动放行 | 自动放行 |
-| **L1 本地变更** | 写/改授权目录文件、浏览器常规点击/输入、GUI 常规操作 | 弹审批 | 同会话首次授权后放行 | 自动放行 |
-| **L2 高危** | 执行 Shell、删文件、浏览器提交表单/下载/敏感域、GUI 系统级快捷键 | 弹审批 | 弹审批（可按命令前缀/域名加白） | 自动放行（仍受目录白名单与敏感黑名单硬约束） |
+| **L0 Read-only** | Read authorized file, list dir, AX snapshot, screenshot, browser snapshot | Auto | Auto | Auto |
+| **L1 Local mutation** | Create/edit authorized file, routine browser click/type, routine GUI action | Ask | Auto after first approval in session | Auto |
+| **L2 High risk** | Shell execution, delete file, browser form submit/download/sensitive domain, system hotkeys | Ask | Ask (optional per-command-prefix/domain allowlist) | Auto (hard root allowlist & sensitive denylist still enforced) |
 
-- **全局急停快捷键**：默认 `Cmd+Shift+.`（macOS）/ `Ctrl+Shift+.`（Windows），毫秒级置位 `aborted` 锁、杀 Shell 进程树、终止 GUI 操作、断开浏览器 `debugger` 并向服务端发送 `emergency.stop`。
-- **置顶悬浮状态条**：Agent 执行 GUI 或浏览器操作时，显示半透明、不抢焦点悬浮条（`alwaysOnTop: true, focusable: false`），展示当前动作与急停按钮。
+- **Global emergency kill switch**: `Cmd+Shift+.` (macOS) / `Ctrl+Shift+.` (Windows, configurable), registered via Electron `globalShortcut`. Within 500ms it sets the device-wide `aborted` lock, kills all active shell process trees, aborts GUI actions, detaches browser `chrome.debugger`, and sends `emergency.stop` over WSS.
+- **Always-on-top floating control bar**: shown whenever the agent is actively driving the browser or desktop GUI (`alwaysOnTop: true`, `focusable: false`), displaying the current action and a solid danger `Stop ⌘⇧.` button.
 
-### 7. 桌面 UI 与打包分发
+### 7. Desktop UI & interaction specification
 
-- **独立工作台 UI**：
-  - 左侧栏：Workspace 切换、服务器与本机在线状态、会话列表（标明本机/云端）、目录授权与设置入口、低频管理页外链 Web（Admin、计费、复杂 Skills/MCP 配置）。
-  - 中间对话区：执行环境切换器（本机 / 云端沙箱）、审批档位切换、模型选择、复用 `@cubeplex/ui` 的流式消息与 HITL 审批卡片、支持拖拽本地文件/文件夹。
-  - 右侧抽屉：Artifact 预览、本地授权目录文件树与变更列表、浏览器扩展标签页与本机实时操作日志。
-  - 原生集成：托盘/菜单栏常驻、后台任务完成/待审批系统原生通知、macOS 录屏与辅助功能权限引导向导。
-- **签名、公证与自动更新**：
-  - macOS：构建 `arm64` 与 `x64` 独立 DMG；使用同一 **Apple Developer ID Application** 证书签名主应用与随附的 `agent-desktop` 二进制，开启 Hardened Runtime 并提交 Apple Notarization + `staple`（确保自动更新后 macOS TCC 录屏/辅助功能权限不重置）。
-  - Windows（Phase 5）：每用户 NSIS 安装包（`x64`/`arm64`）+ Authenticode 代码签名。
-  - 自动更新：`electron-updater` 后台下载差分包；若有本地任务运行中则延后重启提示。
+Visual language strictly follows [`frontend/design.md`](../../../frontend/design.md): default light/dark/system family (Vercel-Mono grayscale `#ffffff` / `#fafafa` / `#f5f5f5` light, `#0a0a0a` / `#141414` / `#181818` dark; crisp 1px `#eaeaea` / `#262626` borders instead of elevation shadows; single `#0070f3` blue accent; Geist Sans & Geist Mono; 4/6/10px radii; no decorative gradients or neon glows).
 
-### 8. 边界情况（Edge Cases）
+#### 7.1 Dual-layer right panel architecture (aligned with Web `AppShell` & `SandboxPanel`)
 
-- **任务执行中设备断网或合盖休眠**：Redis 路由在超时或收到网关断连事件后立即向 Agent 返回 `DEVICE_OFFLINE` 错误，Agent 向用户说明设备离线并安全结束当前步骤，不无限挂起。
-- **多标签/多窗口并发触发急停**：桌面端急停锁按设备级生效，立即清空所有在途 RPC 队列并向所有活跃 `run_id` 上报 `emergency.stop`，用户需点击「恢复执行」或发起新一轮消息后解除锁。
-- **Refresh Token 并发刷新**：Electron 主进程对刷新请求做单飞（single-flight）互斥锁，防止多个并行 API 请求同时用同一个 `refresh_token` 刷新误触发重放吊销保护。
-- **自托管服务器版本过旧**：添加或切换服务器时通过 `GET /api/v1/system/info` 校验后端能力标记；若后端不支持 Desktop Bridge，仍允许普通云端对话，但明确提示并禁用本机执行开关。
-- **macOS 更新后或权限被用户手动撤销**：`GuiAutomationAdapter` 每次执行前检查权限状态，若失效则返回结构化错误 `PERMISSION_DENIED` 并在桌面端弹出权限向导，不崩溃、不死循环重试。
-- **符号链接与大小写不敏感文件系统**：路径校验统一先 `fs.realpath()` 再按平台规则（macOS/Windows 大小写归一化）比对 `authorizedRoots`，防止通过大小写或软链绕过白名单。
+The desktop workbench mirrors CubePlex Web's `usePanelStore` mental model rather than stuffing unrelated views into a static drawer. The right panel is **collapsible and resizable**, closed by default when idle, and switches cleanly between two layers:
+
+1. **Contextual detail views (shared across Local & Cloud sessions — never occupy Environment tabs):**
+   - Clicking an **Artifact card** in chat → opens `ArtifactPanel` (Markdown, HTML, PDF, Mermaid, code, image, video) with a `← This Mac` / `← Sandbox` back link when an environment panel was previously open, plus `×` close.
+   - Clicking any **tool-call row** in chat → opens `ToolDetailPanel` (diff viewer for `fs.edit_file`, file reader, streaming shell output, search results) with `Reveal in Finder` / `Open in Explorer` for local files.
+   - Clicking an **attachment** → opens `AttachmentPreviewView`.
+   - Clicking the top-right **Background Tasks** icon (with active count badge) → opens `BackgroundTaskPanel` (unified view for both cloud and local background commands).
+2. **Symmetrical 3-tab Environment Panel (toggled from the top-right header icon; adapts to the active conversation's execution target):**
+
+| Tab slot | Cloud Sandbox session (`SandboxPanel`) | Local Device session (`LocalEnvironmentPanel`) |
+|---|---|---|
+| **Tab 1** | **`Files`** — Remote `/workspace` tree & preview | **`Files`** — Authorized local folder tree, recently modified files with `+N -M` mono diff badges, `+ Add Folder`, and footer actions `Reveal in Finder` + `Open in Terminal` |
+| **Tab 2** | **`Browser`** — Remote Neko live browser view | **`Browser`** — Playwright Bridge connection status (Chrome/Edge/Arc), list of explicitly authorized tabs with per-tab `Disconnect`, and Chrome native CDP fallback toggle |
+| **Tab 3** | **`Terminal`** — Remote `ttyd` interactive terminal | **`Computer`** — `agent-desktop` status (`Background Mode · No Cursor Hijack`), macOS AX / Screen Recording permission badges, `Cursor Overlay` toggle, connected browser summary pill, and live monospace audit log (`tail -f`) |
+
+> Local shell output is already first-class inside `ToolDetailPanel` and `BackgroundTaskPanel`, while `Open in Terminal` launches the user's native terminal at the authorized folder — keeping both modes symmetrically at 3 restrained tabs.
+
+#### 7.2 Core screens & reachable states
+
+| Screen | Layout & primary controls | Required reachable states |
+|---|---|---|
+| **1. Server Connection & Sign-In** | Centered 420px container, CubePlex mark, server profile list (`Cubeplex Cloud` default + saved self-hosted profiles with version/bridge readiness), `+ Add Self-Hosted Server` inline URL verifier, solid `#0070f3` `Continue in Browser` CTA. | `idle`, `verifying_server`, `invalid_url_or_unreachable`, `legacy_server_no_bridge` (allows cloud chat, disables local mode), `awaiting_browser_callback` (with Cancel & manual loopback fallback). |
+| **2. Local Capabilities Onboarding** | Centered 680px single-column checklist: (1) Authorized Local Folders, (2) Browser Control pairing, (3) macOS Accessibility & Screen Recording permissions. Footer: `Skip for now` + `Enter Workbench`. | Per-card `not_configured` / `partial` / `ready`; live polling when returning from macOS System Settings; one-click `Restart to Apply Permission` when macOS TCC requires relaunch. |
+| **3. Main Workbench** | 3-pane macOS chrome (traffic lights integrated into 240px `#fafafa` left sidebar): Workspace switcher, Server & Device online pill, `+ New Task`, conversation list (2px `#0070f3` left bar on selection, Local vs. Cloud icon), bottom links (`Local Folders`, `Settings`, `Web Admin ↗`). Center `#ffffff` chat column: compact header (title, `This Mac` / `Cloud Sandbox` segmented toggle, Approval Mode dropdown, Model picker, top-right Background Tasks & Environment Panel icon buttons), message stream (`@cubeplex/ui`), bottom `#f5f5f5` composer with drag-and-drop local folder/file chips. Right `#fafafa` resizable panel (dual-layer above). | `empty_new_chat`, `streaming`, `awaiting_hitl_approval`, `device_offline_banner`, `kill_switch_locked_banner` (with `Resume` CTA), `cloud_sandbox_mode`, `panel_closed` vs `panel_open`. |
+| **4. HITL Approval & Floating Kill-Switch Bar** | Inline amber-bordered (`#ffe1a6` / `#fff7e6`) approval card in chat showing risk tier (`L1`/`L2`), exact command/path/URL, `Approve Once` (primary), `Trust for Session` (secondary), `Deny` (danger-tinted). Native OS notification fires when window is backgrounded. Floating bottom-center dark pill (`#171717`, `shadow-lg`, `rounded-[10px]`) with live action text and solid `#e5484d` `Stop ⌘⇧.` button. | `pending_approval`, `executing_background_gui`, `executing_headed_gui`, `aborted_by_kill_switch`. |
+| **5. Desktop Settings** | Two-pane modal/view: 200px `#fafafa` nav rail (`General`, `Security & Approvals`, `Local Folders`, `Browser & GUI`, `Servers & Account`, `Shortcuts`, `Updates`) + `#ffffff` detail pane. Includes 3-mode approval matrix, global shortcut recorder, read-only protected paths list, tray close behavior, theme (`light`/`dark`/`system`), and `electron-updater` status bar. | `up_to_date`, `checking_update`, `downloading_update`, `ready_to_restart`, `restart_deferred_active_run`. |
+
+#### 7.3 Keyboard shortcuts
+
+| Action | macOS | Windows | Scope |
+|---|---|---|---|
+| Emergency Kill Switch (abort all local ops & active runs) | `⌘ ⇧ .` | `Ctrl + Shift + .` | Global (OS-wide) |
+| New Task | `⌘ N` | `Ctrl + N` | App |
+| Toggle Environment Panel | `⌘ \` | `Ctrl + \` | App |
+| Open Settings | `⌘ ,` | `Ctrl + ,` | App |
+| Switch Server / Workspace | `⌘ K` | `Ctrl + K` | App |
+
+#### 7.4 Packaging, signing, notarization & auto-update
+- **macOS (`arm64` & `x64` separate DMGs)**: Sign both the Electron `.app` and bundled `resources/bin/agent-desktop` with the **same Apple Developer ID Application certificate**, enable Hardened Runtime (`entitlements.mac.plist`), and run Apple Notarization + `stapler staple` so macOS TCC permissions (Accessibility, Screen Recording) persist across auto-updates.
+- **Windows (Phase 5, `x64` / `arm64`)**: Per-user NSIS installer (no UAC required for install/update) + Authenticode signing across app and bundled `agent-desktop.exe`.
+- **Auto-update**: `electron-updater` downloads differential `.blockmap` updates in the background and defers restart prompts while any local agent task is running.
+
+### 8. Edge cases
+
+- **Network drop or laptop sleep mid-task**: Gateway detects heartbeat loss or socket close and immediately emits `DEVICE_OFFLINE` to pending Redis RPC channels; the agent reports the interruption cleanly instead of hanging until timeout.
+- **Concurrent refresh-token rotation**: Electron Main wraps `/auth/desktop/refresh` in a single-flight Promise lock so parallel `401` responses never send duplicate refresh tokens and trip reuse revocation.
+- **Self-hosted server without Desktop Bridge**: `GET /api/v1/system/info` reports `desktop_bridge_enabled: false` (or omits the field on older versions); the client still allows Cloud Sandbox chat and clearly disables the `This Mac` toggle with an upgrade hint.
+- **Revoked macOS TCC permissions at runtime**: `GuiAutomationAdapter` checks permission status before execution; if revoked externally, it returns structured `PERMISSION_DENIED` and surfaces the permissions onboarding prompt without crashing or retry-looping.
+- **Symlink & case-insensitivity bypasses**: `PolicyEngine` resolves `fs.realpath()` and applies platform case normalization (macOS/Windows) before checking `authorizedRoots` and the sensitive denylist.
+- **Global kill switch during multi-tab or multi-run activity**: The device-wide `aborted` lock immediately cancels all queued/active RPCs across all runs on that device and remains engaged until the user clicks `Resume` or sends a new message.
 
 ---
 
 ## Out of scope
 
-- 内嵌本地 FastAPI/Postgres 或离线本地 LLM 运行时。
-- 在桌面端内重建 Admin 组织管理、用户邀请、计费报表、复杂 Skills/MCP 后台管理页面。
-- Mac App Store / Microsoft Store 商店上架。
-- 本地 stdio MCP Server 桥接（预留扩展位，v1 不实现）。
-- 跨用户共享或操控他人的本机桌面设备。
+- Bundling a local FastAPI/Postgres backend or offline local LLM runtime.
+- Rebuilding low-frequency web admin pages (org admin, member invites, billing/usage insights, complex Skills/MCP admin) inside the desktop app — those open in the system browser.
+- Mac App Store or Microsoft Store distribution (App Sandbox conflicts with arbitrary folder, shell, and accessibility control).
+- Local stdio MCP server bridging (reserved for a future phase).
+- Cross-user sharing or remote control of another user's desktop device.
 
 ---
 
 ## Success criteria
 
-1. **多实例与鉴权**：用户在 macOS 桌面端可连接默认 Cloud 或任意自托管 Cubeplex URL，通过系统浏览器（支持密码/OTP/企业 SSO）完成 PKCE 登录，Token 加密存于 OS Keychain，重启应用免登录，Token 轮换重放可准确吊销会话。
-2. **会话级双环境无缝切换**：同一 Workspace 下，用户可在「本机设备」与「云端沙箱」间切换新建会话；云端会话、Web 端与 IM 通道行为零回归。
-3. **三大本地能力闭环**：
-   - 授权本地目录后，Agent 可读写/编辑文件并执行终端命令，越界路径与敏感目录被本地策略引擎 100% 拦截；
-   - 安装浏览器扩展并授权标签页后，Agent 可操作用户日常已登录网页且无需重启浏览器；
-   - 开启 GUI 自动化后，Agent 可通过无障碍树后台操作常见 macOS 软件而不抢占用户物理鼠标，必要时可截图并 `--headed` 兜底。
-4. **安全与急停**：三档审批策略均按约定生效；按下全局急停快捷键在 500ms 内中止本机所有进行中操作并通知服务端停止 Run。
-5. **发布与权限持久性**：签名公证后的 macOS `arm64`/`x64` DMG 可正常安装、自动更新，且更新后 macOS 录屏与辅助功能权限保持有效不重置。
+1. **Multi-server PKCE auth**: Users connect to CubePlex Cloud or any self-hosted URL, sign in via system browser (password, OTP, or Enterprise SSO) with `cubeplex://` callback, persist encrypted tokens in OS Keychain/DPAPI across restarts, and see immediate session revocation on refresh-token replay.
+2. **Symmetrical session target & right-panel switching**: Within a workspace, users switch freely between `This Mac` and `Cloud Sandbox` conversations; Cloud sessions render the existing `Files | Browser | Terminal` panel, Local sessions render `Files | Browser | Computer`, and contextual views (`ArtifactPanel`, `ToolDetailPanel`, `BackgroundTaskPanel`) open on demand without regressions on Web or IM channels.
+3. **End-to-end local capabilities**:
+   - Authorized folders support read/edit/shell with 100% enforcement of path boundaries and sensitive-path blocking;
+   - Browser control via `playwright-mcp` + MV3 relay operates authorized logged-in tabs without restarting Chrome/Edge/Arc;
+   - GUI automation via `agent-desktop` executes background accessibility actions without hijacking the user's cursor, falling back cleanly to screenshot + `--headed` mode when needed.
+4. **Safety & kill switch**: All three approval modes enforce the L0/L1/L2 matrix, and pressing `Cmd+Shift+.` (`Ctrl+Shift+.`) aborts local shell/browser/GUI activity and notifies the server within 500ms.
+5. **Signed release & TCC persistence**: Notarized macOS `arm64`/`x64` DMGs install cleanly, auto-update differentially, and preserve macOS Accessibility and Screen Recording permissions across updates.

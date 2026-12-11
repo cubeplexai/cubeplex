@@ -117,7 +117,7 @@ export interface DesktopDevice {
 - Create: `frontend/packages/desktop/electron/main/profiles.ts` — Cloud (default) + Self-Hosted `ServerProfile` persistence (`profiles.json`) and `/api/v1/system/info` capability probe.
 - Create: `frontend/packages/desktop/electron/main/auth.ts` — PKCE state/verifier generation, loopback fallback server, `safeStorage` Keychain/DPAPI token encryption, and single-flight refresh mutex.
 - Create: `frontend/packages/desktop/electron/preload/index.ts` — `contextBridge.exposeInMainWorld('cubeplexDesktop', ...)` exposing only typed IPC methods (`contextIsolation: true`, `nodeIntegration: false`).
-- Create: `frontend/packages/desktop/renderer/` — independent React workbench UI: Server/Login onboarding, Workspace switcher, Conversation list & Chat stream (consuming `@cubeplex/core` + `@cubeplex/ui`), collapsible Artifact preview drawer, and Settings modal.
+- Create: `frontend/packages/desktop/renderer/` — independent React workbench UI aligned with `frontend/design.md`: Server/Login onboarding, Workspace switcher, Conversation list & Chat stream (consuming `@cubeplex/core` + `@cubeplex/ui`), dual-layer resizable right panel (shared `usePanelStore` contextual views: `ArtifactPanel`, `ToolDetailPanel`, `BackgroundTaskPanel`, `AttachmentPreviewView` + Cloud `SandboxPanel` `Files|Browser|Terminal`), and Settings modal.
 
 ### Interfaces
 ```ts
@@ -202,7 +202,7 @@ class DesktopDeviceRouter:
 - Create: `frontend/packages/desktop/electron/bridge/policyEngine.ts` — authorized root directory store, `fs.realpath()` + symlink/case-normalized boundary enforcement, sensitive path denylist (`~/.ssh`, `~/.aws`, `~/.gnupg`, Keychain, browser cookie DBs), L0/L1/L2 approval matrix (`ask` / `trust_session` / `full_auto`), and device-wide `aborted` kill-switch lock.
 - Create: `frontend/packages/desktop/electron/bridge/fsRunner.ts` & `shellRunner.ts` — bounded text/byte file ops + streaming PTY/child-process runner with process-tree termination (`kill(-pgid)` on macOS, `taskkill /T /F` / Job Object on Windows).
 - Modify: `frontend/packages/desktop/electron/main/index.ts` — register global kill-switch shortcut (`Cmd+Shift+.` / `Ctrl+Shift+.`) and wire emergency stop to PolicyEngine + ShellRunner + WSClient.
-- Modify: `frontend/packages/desktop/renderer/` — add execution-target switcher (Local Device / Cloud Sandbox), approval-mode selector, authorized directory picker & local workspace file tree drawer, and HITL approval notifications.
+- Modify: `frontend/packages/desktop/renderer/` — add execution-target switcher (`This Mac` / `Cloud Sandbox`), approval-mode selector, top-right Background Tasks & Environment Panel toggles, `LocalEnvironmentPanel` (`Files` tab with authorized folder tree, diff badges, `+ Add Folder`, `Reveal in Finder`, `Open in Terminal`), and HITL approval cards + native notifications.
 - Update docs (Phase 2 milestone): `docs/site/docs/desktop/...` and `docs/site/i18n/zh-Hans/docusaurus-plugin-content-docs/current/desktop/...` (English + `zh-Hans` parity).
 
 ### Interfaces
@@ -236,7 +236,7 @@ export interface PolicyDecision {
 - Create: `frontend/packages/browser-extension/` — thin Cubeplex-branded MV3 relay extension forked/adapted from `microsoft/playwright-mcp`'s Apache-2.0 `extension/` (tab / Tab Group authorization UI, pairing token, instant `chrome.debugger` detach on kill switch; zero hand-rolled DOM/AX snapshot engine).
 - Create: `backend/cubeplex/tools/builtin/desktop_browser.py` — `desktop_browser_*` toolset (`browser_list_tabs`, `browser_open_tab`, `browser_navigate`, `browser_snapshot`, `browser_screenshot`, `browser_click`, `browser_type`, `browser_scroll`, `browser_press_key`, `browser_select`) routed via `DesktopDeviceRouter`.
 - Modify: `backend/cubeplex/agents/` tool registration — statically attach `desktop_browser_*` when `execution_target_type == "desktop_device"` (preserving prompt-cache stability even when extension is temporarily offline).
-- Modify: `frontend/packages/desktop/renderer/` — add Browser Extension install/pairing guide (supporting both Cubeplex extension and Chrome native remote-debugging fallback), connected tabs list in right drawer, and floating status/stop overlay window (`alwaysOnTop: true, focusable: false`).
+- Modify: `frontend/packages/desktop/renderer/` — add Browser Extension install/pairing guide (supporting both Cubeplex extension and Chrome native remote-debugging fallback), `LocalEnvironmentPanel` `Browser` tab (connected tabs with per-tab `Disconnect`), and floating status/stop overlay window (`alwaysOnTop: true, focusable: false`).
 - Update docs: English + `zh-Hans` browser extension setup & tab authorization guide.
 
 ### Interfaces
@@ -271,6 +271,7 @@ export interface BrowserAdapter {
 - Create: `frontend/packages/desktop/electron/main/permissions.ts` — macOS Screen Recording & Accessibility TCC permission checker + deep-link opener to System Settings + live polling.
 - Create: `backend/cubeplex/tools/builtin/desktop_gui.py` — `desktop_gui_*` toolset (`gui_snapshot`, `gui_act`, `gui_screenshot`, `gui_mouse`, `gui_keyboard`, `gui_list_apps`, `gui_focus_app`) routed via `DesktopDeviceRouter`.
 - Create: `frontend/packages/desktop/build/entitlements.mac.plist`, `notarize.mjs`, and `.github/workflows/desktop-release.yml` — macOS `arm64` + `x64` build, Apple Developer ID signing (both Electron `.app` and bundled `agent-desktop` binary), Apple Notarization + `staple`, and `electron-updater` release artifacts (`latest-mac.yml`, `.blockmap`).
+- Modify: `frontend/packages/desktop/renderer/` — add `LocalEnvironmentPanel` `Computer` tab (`agent-desktop` background status, macOS AX/Screen Recording badges, `Cursor Overlay` toggle, live monospace audit log) and Local Capabilities & macOS Permissions Onboarding flow.
 - Modify: `frontend/packages/desktop/electron/main/updater.ts` — background differential download via `electron-updater`, deferring restart prompt while any local Agent task is active.
 - Update docs: English + `zh-Hans` macOS install, permissions onboarding, GUI automation, and auto-update docs.
 
