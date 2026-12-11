@@ -2635,66 +2635,85 @@ class SandboxMiddleware(Middleware):
             return False
         if self.admission_id is None or self._task_owner_token is None:
             raise RuntimeError("managed commands require a durable execution admission")
-        ensure = getattr(self.sandbox, "ensure_created", None)
-        if callable(ensure):
-            maybe = ensure()
-            if inspect.isawaitable(maybe):
-                await maybe
-        user_sandbox_id = self.sandbox.user_sandbox_id
-        if (
-            not isinstance(user_sandbox_id, str)
-            or self.conversation_id is None
-            or self.org_id is None
-            or self.workspace_id is None
-            or self.user_id is None
-        ):
-            return False
         from cubeplex.models import UserSandbox
         from cubeplex.models.sandbox_command import SandboxCommandKind
         from cubeplex.services.background_tasks import (
             BackgroundTaskService,
             CommandExecutionDetails,
+            TaskEnvironmentChangedError,
             TaskSpec,
         )
 
-        now = datetime.now(UTC)
-        async with self._session_factory() as session:
-            sandbox_row = await session.get(UserSandbox, user_sandbox_id)
-            if sandbox_row is None or sandbox_row.sandbox_id is None:
-                raise LookupError("sandbox attachment is unavailable")
-            service = BackgroundTaskService(
-                session,
-                org_id=self.org_id,
-                workspace_id=self.workspace_id,
-            )
-            reservation = await service.reserve_task(
-                admission_id=self.admission_id,
-                task_spec=TaskSpec(
-                    originating_run_id=self.run_id or "",
-                    tool_call_id=tool_call_id,
-                    description=description,
-                    notify_on_complete=notify_on_complete,
-                ),
-                execution_details=CommandExecutionDetails(
-                    user_sandbox_id=user_sandbox_id,
-                    sandbox_instance_id=sandbox_row.sandbox_id,
-                    provider=sandbox_row.provider,
-                    command=command,
-                    log_path=log_path,
-                    kind=SandboxCommandKind(kind),
-                    timeout_seconds=timeout_seconds,
-                    monitor_deadline_at=monitor_deadline_at,
-                ),
-                owner_token=self._task_owner_token,
-                owner_until=now + timedelta(seconds=_TASK_OWNER_LEASE_SECONDS),
-                now=now,
-            )
-            start_allowed = reservation.created and await service.begin_start(
-                task_id=reservation.task.id,
-                owner_token=self._task_owner_token,
-                now=now,
-            )
-            await session.commit()
+        ensure = getattr(self.sandbox, "ensure_created", None)
+        invalidate = getattr(self.sandbox, "invalidate", None)
+
+        for attempt in range(2):
+            if callable(ensure):
+                maybe = ensure()
+                if inspect.isawaitable(maybe):
+                    await maybe
+            user_sandbox_id = self.sandbox.user_sandbox_id
+            if (
+                not isinstance(user_sandbox_id, str)
+                or self.conversation_id is None
+                or self.org_id is None
+                or self.workspace_id is None
+                or self.user_id is None
+            ):
+                return False
+
+            now = datetime.now(UTC)
+            try:
+                async with self._session_factory() as session:
+                    sandbox_row = await session.get(UserSandbox, user_sandbox_id)
+                    if sandbox_row is None or sandbox_row.sandbox_id is None:
+                        if attempt == 0 and callable(invalidate):
+                            raise TaskEnvironmentChangedError("sandbox attachment is unavailable")
+                        raise LookupError("sandbox attachment is unavailable")
+                    service = BackgroundTaskService(
+                        session,
+                        org_id=self.org_id,
+                        workspace_id=self.workspace_id,
+                    )
+                    reservation = await service.reserve_task(
+                        admission_id=self.admission_id,
+                        task_spec=TaskSpec(
+                            originating_run_id=self.run_id or "",
+                            tool_call_id=tool_call_id,
+                            description=description,
+                            notify_on_complete=notify_on_complete,
+                        ),
+                        execution_details=CommandExecutionDetails(
+                            user_sandbox_id=user_sandbox_id,
+                            sandbox_instance_id=sandbox_row.sandbox_id,
+                            provider=sandbox_row.provider,
+                            command=command,
+                            log_path=log_path,
+                            kind=SandboxCommandKind(kind),
+                            timeout_seconds=timeout_seconds,
+                            monitor_deadline_at=monitor_deadline_at,
+                        ),
+                        owner_token=self._task_owner_token,
+                        owner_until=now + timedelta(seconds=_TASK_OWNER_LEASE_SECONDS),
+                        now=now,
+                    )
+                    start_allowed = reservation.created and await service.begin_start(
+                        task_id=reservation.task.id,
+                        owner_token=self._task_owner_token,
+                        now=now,
+                    )
+                    await session.commit()
+                break
+            except TaskEnvironmentChangedError:
+                if attempt == 0 and callable(invalidate):
+                    logger.info(
+                        "sandbox attachment stale during reserve; invalidating and retrying"
+                    )
+                    maybe_inv = invalidate()
+                    if inspect.isawaitable(maybe_inv):
+                        await maybe_inv
+                    continue
+                raise
         self._task_bindings[reservation.command.id] = _TaskCommandBinding(
             task_id=reservation.task.id,
             owner_token=self._task_owner_token,

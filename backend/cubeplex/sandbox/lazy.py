@@ -455,6 +455,19 @@ class LazySandbox(Sandbox):
         self._synced_skills_generation = None
         return self._skills_generation
 
+    def _clear_cached_sandbox_locked(self) -> None:
+        """Drop the cached sandbox handle and sync state while holding ``_lock``."""
+        self._sandbox = None
+        self._invalidate_skills_sync()
+        self._hydrated_attachments = False
+        self._codemode_synced = False
+        self._user_sandbox_id = None
+
+    async def invalidate(self) -> None:
+        """Clear the cached sandbox handle so the next access re-ensures via manager."""
+        async with self._lock:
+            self._clear_cached_sandbox_locked()
+
     async def refresh_skills(self) -> None:
         """Refresh an existing sandbox after the enabled skill set changes.
 
@@ -476,10 +489,7 @@ class LazySandbox(Sandbox):
         except Exception:
             # First attempt failed — reset and try creating a fresh one
             async with self._lock:
-                self._sandbox = None
-                self._invalidate_skills_sync()
-                self._hydrated_attachments = False
-                self._user_sandbox_id = None
+                self._clear_cached_sandbox_locked()
             logger.warning(
                 "Lazy sandbox: first attempt failed for scope {}/{}, retrying",
                 self._scope_type,
@@ -594,11 +604,7 @@ class LazySandbox(Sandbox):
         except Exception:
             # Sandbox may have died — invalidate and retry once
             async with self._lock:
-                self._sandbox = None
-                self._invalidate_skills_sync()
-                self._hydrated_attachments = False
-                self._codemode_synced = False
-                self._user_sandbox_id = None
+                self._clear_cached_sandbox_locked()
             logger.warning("Lazy sandbox: execute failed, recreating sandbox")
             sandbox = await self._ensure()
             await self._sync_on_ready(sandbox)
@@ -622,11 +628,7 @@ class LazySandbox(Sandbox):
         except SandboxInstanceGoneError:
             async with self._lock:
                 if self._sandbox is sandbox:
-                    self._sandbox = None
-                    self._invalidate_skills_sync()
-                    self._hydrated_attachments = False
-                    self._codemode_synced = False
-                    self._user_sandbox_id = None
+                    self._clear_cached_sandbox_locked()
             raise
 
     async def observe(self, handle: ProcessHandle) -> ProcessSnapshot:
@@ -673,11 +675,7 @@ class LazySandbox(Sandbox):
             await sandbox.upload(files)
         except Exception:
             async with self._lock:
-                self._sandbox = None
-                self._invalidate_skills_sync()
-                self._hydrated_attachments = False
-                self._codemode_synced = False
-                self._user_sandbox_id = None
+                self._clear_cached_sandbox_locked()
             logger.warning("Lazy sandbox: upload failed, recreating sandbox")
             sandbox = await self._ensure()
             await self._sync_on_ready(sandbox)
