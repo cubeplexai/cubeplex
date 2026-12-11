@@ -518,3 +518,47 @@ async def test_codemode_stub_failure_does_not_fail_the_command_and_retries() -> 
 
     await lazy.execute("second")
     assert sync.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_invalidate_clears_cached_sandbox_so_next_ensure_reacquires() -> None:
+    catalog = MagicMock()
+    catalog.list_enabled_for_workspace = AsyncMock(return_value=[])
+    first_sandbox = _make_sandbox()
+    first_sandbox.id = "sbx-1"
+    second_sandbox = _make_sandbox()
+    second_sandbox.id = "sbx-2"
+
+    manager = MagicMock()
+    manager.get_or_create = AsyncMock(
+        side_effect=[
+            SandboxAttachment(sandbox=first_sandbox, user_sandbox_id="uss-1"),  # type: ignore[arg-type]
+            SandboxAttachment(sandbox=second_sandbox, user_sandbox_id="uss-2"),  # type: ignore[arg-type]
+        ]
+    )
+    manager.touch = AsyncMock()
+    manager.renew_lease = AsyncMock()
+    lazy = LazySandbox(
+        manager=manager,  # type: ignore[arg-type]
+        scope_type="user",
+        scope_id="u1",
+        user_id="u1",
+        org_id="o1",
+        workspace_id="w1",
+        catalog=catalog,  # type: ignore[arg-type]
+    )
+
+    await lazy.ensure_created()
+    assert lazy.initialized is True
+    assert lazy.user_sandbox_id == "uss-1"
+    assert manager.get_or_create.await_count == 1
+
+    await lazy.invalidate()
+    assert lazy.initialized is False
+    assert lazy.user_sandbox_id is None
+
+    await lazy.ensure_created()
+    assert lazy.initialized is True
+    assert lazy.id == "sbx-2"
+    assert lazy.user_sandbox_id == "uss-2"
+    assert manager.get_or_create.await_count == 2

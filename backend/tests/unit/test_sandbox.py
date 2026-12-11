@@ -3938,3 +3938,155 @@ def test_registered_redis_handle_returns_existing_handle_without_wrapping() -> N
     raw_client = MagicMock()
     handle = RedisHandle(client=raw_client, key_prefix="test-prefix")
     assert registered_redis_handle(handle) is handle
+
+
+@pytest.mark.asyncio
+async def test_persist_reserve_invalidates_and_retries_on_environment_changed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from cubeplex.services.background_tasks import TaskEnvironmentChangedError
+
+    sandbox = _make_sandbox()
+    sandbox.user_sandbox_id = "usb-paused"
+
+    async def _ensure() -> None:
+        return None
+
+    async def _invalidate() -> None:
+        sandbox.user_sandbox_id = "usb-resumed"
+
+    sandbox.ensure_created = AsyncMock(side_effect=_ensure)
+    sandbox.invalidate = AsyncMock(side_effect=_invalidate)
+
+    session = MagicMock()
+    session.get = AsyncMock(
+        return_value=SimpleNamespace(id="usb-1", sandbox_id="cpod-1", provider="cubepod")
+    )
+    session.commit = AsyncMock()
+
+    @asynccontextmanager
+    async def _fake_session_factory() -> Any:
+        yield session
+
+    reserve_calls = 0
+
+    class _FakeService:
+        def __init__(self, _session: Any, *, org_id: str, workspace_id: str) -> None:
+            del org_id, workspace_id
+
+        async def reserve_task(self, **_kwargs: Any) -> Any:
+            nonlocal reserve_calls
+            reserve_calls += 1
+            if reserve_calls == 1:
+                raise TaskEnvironmentChangedError(
+                    "sandbox attachment no longer matches reservation"
+                )
+            return SimpleNamespace(
+                created=True,
+                task=SimpleNamespace(id="bgt-1", deadline_at=None),
+                command=SimpleNamespace(
+                    id="scmd-1",
+                    sandbox_instance_id="cpod-1",
+                    log_path="/workspace/.cubeplex/execute-scmd-1.log",
+                ),
+            )
+
+        async def begin_start(self, **_kwargs: Any) -> bool:
+            return True
+
+    monkeypatch.setattr(
+        "cubeplex.services.background_tasks.BackgroundTaskService",
+        _FakeService,
+    )
+
+    mw = _make_middleware(
+        sandbox=sandbox,
+        org_id="org-1",
+        workspace_id="ws-1",
+        user_id="user-1",
+        conversation_id="conv-1",
+        run_id="run-1",
+        admission_id="adm-1",
+        session_factory=_fake_session_factory,
+    )
+    mw._task_owner_token = "tok-1"
+
+    reserved = await mw._persist_reserve(
+        command_id="scmd-req",
+        tool_call_id="tc-1",
+        command="echo hi",
+        description="test",
+        notify_on_complete=False,
+        log_path="/workspace/.cubeplex/execute-scmd-req.log",
+    )
+
+    assert reserved is not False
+    assert getattr(reserved, "command_id", None) == "scmd-1"
+    assert sandbox.invalidate.await_count == 1
+    assert sandbox.ensure_created.await_count == 2
+    assert reserve_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_persist_reserve_raises_when_environment_changed_persists_after_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from cubeplex.services.background_tasks import TaskEnvironmentChangedError
+
+    sandbox = _make_sandbox()
+    sandbox.user_sandbox_id = "usb-paused"
+    sandbox.ensure_created = AsyncMock()
+    sandbox.invalidate = AsyncMock()
+
+    session = MagicMock()
+    session.get = AsyncMock(
+        return_value=SimpleNamespace(id="usb-1", sandbox_id="cpod-1", provider="cubepod")
+    )
+    session.commit = AsyncMock()
+
+    @asynccontextmanager
+    async def _fake_session_factory() -> Any:
+        yield session
+
+    class _FakeService:
+        def __init__(self, _session: Any, *, org_id: str, workspace_id: str) -> None:
+            del org_id, workspace_id
+
+        async def reserve_task(self, **_kwargs: Any) -> Any:
+            raise TaskEnvironmentChangedError("sandbox attachment no longer matches reservation")
+
+    monkeypatch.setattr(
+        "cubeplex.services.background_tasks.BackgroundTaskService",
+        _FakeService,
+    )
+
+    mw = _make_middleware(
+        sandbox=sandbox,
+        org_id="org-1",
+        workspace_id="ws-1",
+        user_id="user-1",
+        conversation_id="conv-1",
+        run_id="run-1",
+        admission_id="adm-1",
+        session_factory=_fake_session_factory,
+    )
+    mw._task_owner_token = "tok-1"
+
+    with pytest.raises(TaskEnvironmentChangedError):
+        await mw._persist_reserve(
+            command_id="scmd-req",
+            tool_call_id="tc-1",
+            command="echo hi",
+            description="test",
+            notify_on_complete=False,
+            log_path="/workspace/.cubeplex/execute-scmd-req.log",
+        )
+
+    assert sandbox.invalidate.await_count == 1
+    assert sandbox.ensure_created.await_count == 2
