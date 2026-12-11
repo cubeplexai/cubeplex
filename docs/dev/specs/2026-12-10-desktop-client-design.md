@@ -27,7 +27,7 @@
 | **1. 桌面框架** | A. **Electron + TypeScript**（选定）<br>B. Tauri v2（Rust + WKWebView/WebView2）<br>C. Electron + 独立 Rust/Go 守护进程 | **选 A**。现有前端大量依赖 SSE 长流、PDF.js、Mermaid、Tiptap、Diff Viewer；Electron 保证 macOS 与 Windows 使用同一套 Chromium 内核，避免 WKWebView/WebView2 渲染与网络差异，并与现有 TS monorepo 统一（Claude Desktop、Codex App、WorkBuddy 均采用 Electron）。 |
 | **2. UI 交付方式** | A. 远程加载 `packages/web` + Preload 注入<br>B. Electron 内嵌 Next.js standalone<br>C. **独立 React + Vite 桌面 UI，复用 `@cubeplex/core` 并渐进抽离 `@cubeplex/ui`**（选定） | **选 C**。桌面工作台聚焦「本地目录 + 浏览器标签页 + GUI 操控与审批」，与 Web 端偏综合/管理后台的形态不同；独立 UI 可摆脱 `next/*` 服务端耦合，低频管理页（Admin、计费、复杂配置）外链跳转 Web 即可。 |
 | **3. 远端-本地通信** | A. **桌面端内置 Local Bridge 出站 WSS 反向连接，对接 `Sandbox` ABC + 独立桌面工具组**（选定）<br>B. 本地跑 MCP Server + 反向隧道<br>C. 本地跑完整 Agent 循环 | **选 A**。出站 WSS 无需内网穿透；文件与 Shell 复用现有 `Sandbox` 契约与 `read_file`/`edit_file` 工具，避免重复维护两套文件工具；Agent 运行时、记忆、审计与多设备路由继续由服务端统一掌控。 |
-| **4. 操控用户现有浏览器** | A. **Chromium Manifest V3 扩展 + Native Messaging**（选定）<br>B. CDP `--remote-debugging-port` 附着<br>C. 独立托管 Playwright Chromium Profile | **选 A**。Chrome 136+ 对默认 Profile 的 CDP 调试端口施加了严格限制且需重启日常浏览器；MV3 扩展 + Native Messaging 无需重启浏览器，兼容 Chrome/Edge/Arc/Brave，支持按标签页显式授权并直接复用登录态。 |
+| **4. 操控用户现有浏览器** | A. 从零手搓 MV3 扩展 + 自研 DOM/AX 快照与点击引擎<br>B. **复用 `microsoft/playwright-mcp`（Apache-2.0）引擎 + 基于其开源扩展做轻量品牌化中继（并支持 Chrome 原生 `--cdp-endpoint=chrome` 备选）**（选定）<br>C. 独立托管 Playwright Chromium Profile | **选 B**。不重复造轮子：直接复用 Playwright 成熟的 Accessibility Snapshot (`ref`)、跨域 `iframe`/Shadow DOM 穿透、受控输入框事件和自动等待能力；扩展端仅做最薄的标签页/Tab Group 显式授权与 CDP 中继（兼容 Chrome/Edge/Arc/Brave，无需重启日常浏览器）。 |
 | **5. 本地 GUI 自动化引擎** | A. 从零手写 macOS Swift + Windows C# Helper<br>B. 集成 `trycua/cua`（`cua-driver`）<br>C. **优先集成 `vercel-labs/agent-desktop`（Apache-2.0，Rust 单二进制）+ 视觉截图/`--headed` 兜底**（选定） | **选 C**。`agent-desktop` 默认走 OS 无障碍树后台无侵入执行（不抢物理鼠标与窗口焦点），同时原生提供 macOS 与 Windows 静态单文件二进制且全量 Apache-2.0（`cua-driver` 的 Windows UIA 深度模式需要 UIAccess 签名且 `cua-perception` 扩展为 AGPL-3.0）。内部仍抽象 `GuiAutomationAdapter` 保留替换空间。 |
 
 ---
@@ -47,13 +47,13 @@ flowchart TB
                 BridgeClient["Local Bridge Client<br/>(出站 WSS + 心跳 + 任务调度)"]
                 PolicyEngine["本地安全策略引擎<br/>(目录白名单 / 审批态 / 急停锁)"]
                 FsShell["Local FS & Shell Runner"]
-                ExtHost["Native Messaging Bridge"]
+                ExtHost["BrowserAdapter<br/>(@playwright/mcp 引擎)"]
                 GuiAdapter["GuiAutomationAdapter"]
             end
         end
 
         AgentDesktop["agent-desktop (Apache-2.0, Rust)<br/>macOS AX / Windows UIA<br/>默认后台不抢鼠标 + --headed 兜底"]
-        BrowserExt["Chromium MV3 扩展<br/>(Chrome / Edge / Arc / Brave)<br/>按标签页授权 + chrome.debugger"]
+        BrowserExt["Cubeplex Browser Bridge 扩展<br/>(基于 playwright-mcp 开源 MV3 扩展)<br/>按标签页授权 + CDP 中继"]
 
         Renderer <-->|"Electron IPC"| Preload
         Preload <--> MainProc
@@ -62,7 +62,7 @@ flowchart TB
         PolicyEngine --> ExtHost
         PolicyEngine --> GuiAdapter
         GuiAdapter <-->|"CLI / C-ABI"| AgentDesktop
-        ExtHost <-->|"Native Messaging / 本地受保护 Socket"| BrowserExt
+        ExtHost <-->|"Playwright Extension Bridge / Chrome CDP"| BrowserExt
     end
 
     subgraph Server["Cubeplex Backend (FastAPI + Redis + Postgres)"]
@@ -97,7 +97,7 @@ flowchart TB
 - `frontend/packages/core/`：扩展 `ApiClient` 支持自定义 `baseUrl`、`authMode: 'bearer'` 与桌面设备 API。
 - `frontend/packages/ui/`：渐进抽离与 `packages/web` 共享的纯展示/交互组件（不依赖 `next/*`）。
 - `frontend/packages/desktop/`：Electron 主进程、Preload、Local Bridge、策略引擎、React+Vite 渲染进程与打包配置。
-- `frontend/packages/browser-extension/`：Chromium Manifest V3 扩展与 Native Messaging Host 桥接器。
+- `frontend/packages/browser-extension/`：基于 `microsoft/playwright-mcp`（Apache-2.0）开源扩展轻量定制的 Cubeplex 浏览器授权与中继扩展。
 
 ### 2. 数据模型与迁移
 
@@ -176,10 +176,12 @@ flowchart TB
    - 用户通过原生文件选择器添加 `authorizedRoots`。每次 `fs.*` 调用均经 `fs.realpath()` 解析软链接并严格校验前缀，杜绝 `../` 与软链逃逸。
    - 默认内置敏感路径黑名单（`~/.ssh`、`~/.aws`、`~/.gnupg`、系统钥匙串、浏览器 Cookie 数据库目录），全自动模式下亦不可读取。
    - Shell 工作目录必须在授权目录内；输出流式回传；取消/超时强杀整棵进程树（macOS `kill(-pgid)`，Windows Job Object / `taskkill /T /F`）。
-2. **本地浏览器控制（Chromium MV3 + Native Messaging）**：
-   - 桌面端自动注册 Chrome / Edge / Arc / Brave 的 Native Messaging Host Manifest，通过本地受保护 Unix Domain Socket（macOS）/ Named Pipe（Windows）与主进程通信。
-   - 扩展采用**显式标签页授权**（连接当前标签页或专属 `Cubeplex` Tab Group），用户随时可在浏览器调试条一键断开。
-   - 工具原语：`browser_list_tabs`、`browser_open_tab`、`browser_navigate`、`browser_snapshot`（AX + 精简 DOM 生成 `ref_1/ref_2`）、`browser_screenshot`、`browser_click`、`browser_type`、`browser_scroll`、`browser_press_key`、`browser_select`（底层优先经 `chrome.debugger` 下发真实 CDP 输入事件）。
+2. **本地浏览器控制（`microsoft/playwright-mcp` 引擎 + 轻量扩展中继）**：
+   - Electron 主进程内嵌 `@playwright/mcp`（Apache-2.0）核心能力作为 `BrowserAdapter`，**不从零手搓**页面 DOM/AX 快照与操作引擎，直接复用 Playwright 成熟的 Accessibility Snapshot（`ref`）、跨域 `iframe`/Shadow DOM 穿透、表单输入、文件上传、弹窗与自动等待能力。
+   - **连接用户日常浏览器的双模式**：
+     - **默认扩展模式（`--extension`）**：基于 `microsoft/playwright-mcp` 开源 MV3 扩展做极轻的 Cubeplex 品牌化定制（或首版直接兼容官方 Playwright MCP Bridge 扩展），支持 Chrome / Edge / Arc / Brave，无需重启日常浏览器；采用**显式标签页 / Tab Group 授权**，用户随时可在浏览器调试条一键断开。
+     - **开发者免扩展备选**：支持新版 Chrome 内置远程调试授权通道（`chrome://inspect/#remote-debugging`，对应 `--cdp-endpoint=chrome`）。
+   - 工具原语：`browser_list_tabs`、`browser_open_tab`、`browser_navigate`、`browser_snapshot`、`browser_screenshot`、`browser_click`、`browser_type`、`browser_scroll`、`browser_press_key`、`browser_select`（全部通过 `BrowserAdapter` 映射到 Playwright 能力）。
 3. **本地电脑 GUI 自动化（`agent-desktop` + 双通道）**：
    - 随应用打包 `vercel-labs/agent-desktop`（Apache-2.0，Rust 单二进制，支持 macOS `arm64`/`x64` 与 Windows `x64`/`ARM64` 静态链接零依赖）。
    - **主通道**：`ui.snapshot`（含 Skeleton Mode）→ `ui.act(@ref)`，默认后台无侵入执行，**不移动物理鼠标也不抢占活动窗口焦点**。

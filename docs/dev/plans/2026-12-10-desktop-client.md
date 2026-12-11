@@ -1,8 +1,8 @@
 # Cubeplex Desktop Client — Implementation Plan
 
 - **Goal**: Ship a cross-platform Electron + React/Vite desktop client for Cubeplex (macOS `arm64`/`x64` first, Windows `x64`/`arm64` next) with Cloud/Self-Hosted PKCE auth, an outbound WebSocket Local Bridge integrating with Cubeplex's `Sandbox` and Tool runtime, and first-class local file/Shell, Chromium browser extension, and `agent-desktop` GUI automation capabilities.
-- **Architecture**: Backend adds Desktop PKCE OAuth (`desktop_oauth_codes`, `desktop_sessions`, `desktop_devices`), Bearer token authentication, a Redis-routed WebSocket Bridge Gateway, `DesktopBridgeSandbox(Sandbox)`, and `desktop_browser_*` / `desktop_gui_*` toolsets. Frontend extends `@cubeplex/core` for configurable `baseUrl` + Bearer auth, extracts shared chat/artifact components into `@cubeplex/ui`, and adds `packages/desktop` (Electron main/bridge/policy engine + React/Vite workbench) plus `packages/browser-extension` (Manifest V3 + Native Messaging) while bundling `vercel-labs/agent-desktop` for cross-platform non-intrusive GUI automation.
-- **Tech stack**: Python 3.13 / FastAPI / SQLModel / Alembic / Redis / pytest (backend), TypeScript / Electron / React 19 / Vite / Tailwind v4 / Vitest / Playwright (desktop & shared packages), Chromium Manifest V3 (browser extension), `vercel-labs/agent-desktop` (Apache-2.0 Rust binary), Docusaurus (English + `zh-Hans` docs).
+- **Architecture**: Backend adds Desktop PKCE OAuth (`desktop_oauth_codes`, `desktop_sessions`, `desktop_devices`), Bearer token authentication, a Redis-routed WebSocket Bridge Gateway, `DesktopBridgeSandbox(Sandbox)`, and `desktop_browser_*` / `desktop_gui_*` toolsets. Frontend extends `@cubeplex/core` for configurable `baseUrl` + Bearer auth, extracts shared chat/artifact components into `@cubeplex/ui`, and adds `packages/desktop` (Electron main/bridge/policy engine + React/Vite workbench) embedding `microsoft/playwright-mcp` (plus a thin branded MV3 extension relay in `packages/browser-extension`) for logged-in browser control and `vercel-labs/agent-desktop` for cross-platform non-intrusive GUI automation.
+- **Tech stack**: Python 3.13 / FastAPI / SQLModel / Alembic / Redis / pytest (backend), TypeScript / Electron / React 19 / Vite / Tailwind v4 / Vitest / Playwright (desktop & shared packages), `microsoft/playwright-mcp` (Apache-2.0 browser automation engine + MV3 extension relay), `vercel-labs/agent-desktop` (Apache-2.0 Rust binary), Docusaurus (English + `zh-Hans` docs).
 
 > **PR slicing**: Each Phase below corresponds to one or more single-concern PRs (`One concern per PR`). Do not combine unrelated backend, frontend-shell, extension, and CI/signing concerns into one PR. Every user-facing Phase ships matching English and `zh-Hans` docs in the same PR.
 
@@ -229,35 +229,38 @@ export interface PolicyDecision {
 
 ---
 
-## Unit 6 (Phase 3): Local Browser Control (Chromium MV3 Extension + Native Messaging)
+## Unit 6 (Phase 3): Local Browser Control (`playwright-mcp` Engine + Thin Branded MV3 Extension Relay)
 
 ### Files
-- Create: `frontend/packages/browser-extension/` — Manifest V3 extension (`manifest.json`, background service worker, popup UI for tab/group authorization, `chrome.debugger` CDP action executor, AX+DOM `browser_snapshot` builder with `ref_1/ref_2` IDs).
-- Create: `frontend/packages/desktop/electron/bridge/nativeMessaging.ts` — Chrome/Edge/Arc/Brave Native Messaging Host manifest installer (macOS `~/Library/Application Support/...`, Windows `HKCU` registry) + local Unix Domain Socket / Named Pipe server bridging extension ↔ Main process.
+- Create: `frontend/packages/desktop/electron/bridge/browserAdapter.ts` — `BrowserAdapter` embedding `@playwright/mcp` (Apache-2.0) in `--extension` mode (plus optional `--cdp-endpoint=chrome` fallback for Chrome native remote debugging), translating Local Bridge `browser.*` RPCs into Playwright accessibility snapshots (`ref`) and CDP actions.
+- Create: `frontend/packages/browser-extension/` — thin Cubeplex-branded MV3 relay extension forked/adapted from `microsoft/playwright-mcp`'s Apache-2.0 `extension/` (tab / Tab Group authorization UI, pairing token, instant `chrome.debugger` detach on kill switch; zero hand-rolled DOM/AX snapshot engine).
 - Create: `backend/cubeplex/tools/builtin/desktop_browser.py` — `desktop_browser_*` toolset (`browser_list_tabs`, `browser_open_tab`, `browser_navigate`, `browser_snapshot`, `browser_screenshot`, `browser_click`, `browser_type`, `browser_scroll`, `browser_press_key`, `browser_select`) routed via `DesktopDeviceRouter`.
 - Modify: `backend/cubeplex/agents/` tool registration — statically attach `desktop_browser_*` when `execution_target_type == "desktop_device"` (preserving prompt-cache stability even when extension is temporarily offline).
-- Modify: `frontend/packages/desktop/renderer/` — add Browser Extension pairing guide, connected tabs list in right drawer, and floating status/stop overlay window (`alwaysOnTop: true, focusable: false`).
+- Modify: `frontend/packages/desktop/renderer/` — add Browser Extension install/pairing guide (supporting both Cubeplex extension and Chrome native remote-debugging fallback), connected tabs list in right drawer, and floating status/stop overlay window (`alwaysOnTop: true, focusable: false`).
 - Update docs: English + `zh-Hans` browser extension setup & tab authorization guide.
 
 ### Interfaces
 ```ts
-// Local Bridge namespace: "browser"
+// Local Bridge namespace: "browser" -> BrowserAdapter (@playwright/mcp)
 // Methods: list_tabs, open_tab, navigate, snapshot, screenshot, click, type, scroll, press_key, select
-export interface BrowserSnapshotResult {
-  tab_id: number;
-  url: string;
-  title: string;
-  elements: Array<{ ref: string; role: string; name: string; value?: string; bounds?: [number, number, number, number] }>;
+export interface BrowserAdapter {
+  connect(mode: 'extension' | 'chrome_cdp', opts?: { profileDirName?: string }): Promise<void>;
+  listTabs(): Promise<Array<{ tabId: string; url: string; title: string; active: boolean }>>;
+  snapshot(opts?: { tabId?: string }): Promise<{ url: string; title: string; yamlSnapshot: string }>;
+  act(method: string, params: Record<string, unknown>): Promise<unknown>;
+  disconnectAll(): Promise<void>; // triggered by global kill switch
 }
 ```
 
 ### Core Logic
-- Extension refuses all commands targeting tabs not explicitly authorized by the user or not belonging to the dedicated `Cubeplex` Tab Group, returning `TAB_NOT_AUTHORIZED`.
-- On `emergency.stop` or RPC cancel, extension immediately detaches `chrome.debugger` from all tabs.
+- Do not hand-roll DOM traversal, `iframe`/Shadow DOM piercing, or synthetic input dispatch; delegate all page perception and actions to Playwright's accessibility snapshot and action engine inside `BrowserAdapter`.
+- Extension refuses commands targeting tabs not explicitly approved by the user (or outside the authorized Tab Group), returning `TAB_NOT_AUTHORIZED`.
+- On `emergency.stop` or RPC cancel, `BrowserAdapter.disconnectAll()` cancels in-flight Playwright actions and instructs the extension to detach `chrome.debugger` from all tabs immediately.
 
 ### Tests
 - `backend/tests/unit/test_desktop_browser_tools.py`: verify tool schema stability (prompt-cache invariant) and structured error handling when extension is offline (`EXTENSION_OFFLINE`) or tab unauthorized.
-- `frontend/packages/browser-extension/e2e/extension.spec.ts` (Playwright with unpacked MV3 extension): verify tab authorization gating, `browser_snapshot` ref extraction, CDP click/type, and debugger detach on stop.
+- `frontend/packages/desktop/__tests__/browserAdapter.test.ts` (Vitest): verify RPC-to-`@playwright/mcp` mapping, `disconnectAll()` on kill switch, and fallback error codes.
+- `frontend/packages/browser-extension/e2e/extension.spec.ts` (Playwright with unpacked MV3 extension): verify tab authorization gating, `@playwright/mcp` snapshot & click/type on authenticated test page, and debugger detach on stop.
 
 ---
 
@@ -299,7 +302,7 @@ export interface GuiAutomationAdapter {
 
 ### Files
 - Modify: `frontend/packages/desktop/electron/bridge/shellRunner.ts` — Windows `PowerShell` / `cmd` runner with Job Object process-tree cleanup.
-- Modify: `frontend/packages/desktop/electron/bridge/nativeMessaging.ts` — Windows `HKCU\Software\...\NativeMessagingHosts` registry writer + Named Pipe bridge.
+- Modify: `frontend/packages/desktop/electron/bridge/browserAdapter.ts` — verify Windows Chrome/Edge `--extension` bridge and `--cdp-endpoint=chrome` fallback paths.
 - Modify: `frontend/packages/desktop/electron-builder.yml` & `.github/workflows/desktop-release.yml` — bundle static Windows `agent-desktop.exe` (`x64` / `arm64`), per-user NSIS installer, Authenticode code signing, and `latest.yml` auto-update publishing.
 - Update docs: English + `zh-Hans` Windows installation and usage docs.
 
