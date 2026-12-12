@@ -1649,38 +1649,11 @@ async def send_message(
         else None
     )
     if effective_target_type == "desktop_device" and effective_device_id is not None:
-        from sqlalchemy import select
-
-        from cubeplex.models.desktop import DesktopDevice
-
-        async with async_session_maker() as _dev_session:
-            dev = (
-                (
-                    await _dev_session.execute(
-                        select(DesktopDevice).where(
-                            DesktopDevice.id == effective_device_id,  # type: ignore[arg-type]
-                            DesktopDevice.org_id == ctx.org_id,  # type: ignore[arg-type]
-                        )
-                    )
-                )
-                .scalars()
-                .first()
-            )
-            if dev is None:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail="Desktop device not found",
-                )
-            if dev.user_id != ctx.user.id:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="You do not own this desktop device",
-                )
-            if dev.status == "revoked":
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Desktop device has been revoked",
-                )
+        await _validate_desktop_device_access(
+            device_id=effective_device_id,
+            org_id=ctx.org_id,
+            user_id=ctx.user.id,
+        )
 
     # Load the model catalog before admission. Preset resolution itself happens
     # in the admission transaction so an invalid selection cannot attach files
@@ -2706,6 +2679,47 @@ async def cancel_steer(
     return {"status": dispatch_status, "run_id": active_run.run_id}
 
 
+async def _validate_desktop_device_access(
+    *,
+    device_id: str,
+    org_id: str,
+    user_id: str,
+) -> None:
+    """Ensure a desktop device exists in ``org_id``, belongs to ``user_id``, and is not revoked."""
+    from sqlalchemy import select
+
+    from cubeplex.models.desktop import DesktopDevice
+
+    async with async_session_maker() as _dev_session:
+        dev = (
+            (
+                await _dev_session.execute(
+                    select(DesktopDevice).where(
+                        DesktopDevice.id == device_id,  # type: ignore[arg-type]
+                        DesktopDevice.org_id == org_id,  # type: ignore[arg-type]
+                    )
+                )
+            )
+            .scalars()
+            .first()
+        )
+        if dev is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Desktop device not found",
+            )
+        if dev.user_id != user_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You do not own this desktop device",
+            )
+        if dev.status == "revoked":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Desktop device has been revoked",
+            )
+
+
 @router.post(
     "/{conversation_id}/sandbox-confirm/{question_id}",
     status_code=status.HTTP_202_ACCEPTED,
@@ -2791,6 +2805,12 @@ async def submit_sandbox_confirm(
     resume_device_id = (
         conversation.last_execution_device_id if resume_target_type == "desktop_device" else None
     )
+    if resume_target_type == "desktop_device" and resume_device_id is not None:
+        await _validate_desktop_device_access(
+            device_id=resume_device_id,
+            org_id=ctx.org_id,
+            user_id=ctx.user.id,
+        )
     run_manager = raw_request.app.state.run_manager
     answer = ApproveAnswer(decision=body.decision, reason=body.reason)
     run_ctx = RunContext(
@@ -2919,6 +2939,12 @@ async def submit_ask_user_answer(
     resume_device_id = (
         conversation.last_execution_device_id if resume_target_type == "desktop_device" else None
     )
+    if resume_target_type == "desktop_device" and resume_device_id is not None:
+        await _validate_desktop_device_access(
+            device_id=resume_device_id,
+            org_id=ctx.org_id,
+            user_id=ctx.user.id,
+        )
     run_manager = raw_request.app.state.run_manager
     run_ctx = RunContext(
         user_id=ctx.user.id,

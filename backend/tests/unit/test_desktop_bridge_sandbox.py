@@ -828,3 +828,147 @@ async def test_gateway_ws_keepalive_and_authenticate_branches(
         timeout=2.0,
     )
     assert ws_rev.closed_code == 4001
+
+
+@pytest.mark.asyncio
+async def test_gateway_reconnect_overlap_does_not_duplicate_or_abort_new_rpc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When gw2 connects before gw1 unsubscribes, RPCs route only to gw2 and gw1 exit cannot abort gw2."""
+    import json
+    from datetime import UTC, datetime, timedelta
+
+    from cubeplex.desktop import gateway as gw_mod
+
+    fake_redis = _FakeRedis()
+    router = DesktopDeviceRouter(fake_redis, key_prefix="test")  # type: ignore[arg-type]
+    auth_tuple = (
+        "ddev-overlap",
+        "usr-1",
+        "org-1",
+        "dsess-ov",
+        datetime.now(UTC) + timedelta(minutes=5),
+    )
+    monkeypatch.setattr(gw_mod, "_authenticate_ws", AsyncMock(return_value=auth_tuple))
+    monkeypatch.setattr(gw_mod, "_validate_active_access", AsyncMock(return_value=True))
+    monkeypatch.setattr(gw_mod, "_update_device_record", AsyncMock())
+
+    ws1 = _FakeWebSocket()
+    ws2 = _FakeWebSocket()
+    gw1_task = asyncio.create_task(
+        gw_mod.handle_desktop_bridge_ws(ws1, router=router)  # type: ignore[arg-type]
+    )
+    await asyncio.sleep(0.02)
+
+    # Start gw2 while gw1 is still subscribed.
+    gw2_task = asyncio.create_task(
+        gw_mod.handle_desktop_bridge_ws(ws2, router=router)  # type: ignore[arg-type]
+    )
+    await asyncio.sleep(0.02)
+
+    # Dispatch an RPC: must land ONLY on ws2, never on ws1.
+    rpc_task = asyncio.create_task(
+        router.call_rpc(
+            "ddev-overlap",
+            run_id="run-ov",
+            conversation_id="conv-ov",
+            namespace="fs",
+            method="read_text",
+            params={"path": "notes.txt"},
+        )
+    )
+    await asyncio.sleep(0.03)
+    ws1_rpcs = [m for m in ws1.outbound if '"rpc.request"' in m]
+    ws2_rpcs = [m for m in ws2.outbound if '"rpc.request"' in m]
+    assert ws1_rpcs == []
+    assert len(ws2_rpcs) == 1
+
+    # gw1 finishes exiting; rpc_task on gw2 must stay alive and succeed when ws2 responds.
+    await asyncio.wait_for(gw1_task, timeout=2.0)
+    req_id = json.loads(ws2_rpcs[0])["request_id"]
+    await ws2.inbound.put(
+        json.dumps(
+            {
+                "type": "rpc.response",
+                "request_id": req_id,
+                "ok": True,
+                "result": {"content": "from-gw2"},
+            }
+        )
+    )
+    assert await asyncio.wait_for(rpc_task, timeout=2.0) == {"content": "from-gw2"}
+
+    await ws2.inbound.put(None)
+    await asyncio.wait_for(gw2_task, timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_validate_desktop_device_access_rejects_revoked_and_wrong_owner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from cubeplex.api.routes.v1 import conversations as conv_mod
+
+    def _mock_session_returning(device: Any) -> Any:
+        class _Result:
+            def scalars(self) -> _Result:
+                return self
+
+            def first(self) -> Any:
+                return device
+
+        class _Sess:
+            async def execute(self, _stmt: Any) -> _Result:
+                return _Result()
+
+        @asynccontextmanager
+        async def _cm() -> Any:
+            yield _Sess()
+
+        return _cm
+
+    # Missing device -> 404
+    monkeypatch.setattr(conv_mod, "async_session_maker", _mock_session_returning(None))
+    with pytest.raises(HTTPException) as exc404:
+        await conv_mod._validate_desktop_device_access(
+            device_id="ddev-missing", org_id="org-1", user_id="usr-1"
+        )
+    assert exc404.value.status_code == 404
+
+    # Wrong owner -> 403
+    monkeypatch.setattr(
+        conv_mod,
+        "async_session_maker",
+        _mock_session_returning(SimpleNamespace(user_id="usr-other", status="online")),
+    )
+    with pytest.raises(HTTPException) as exc403:
+        await conv_mod._validate_desktop_device_access(
+            device_id="ddev-other", org_id="org-1", user_id="usr-1"
+        )
+    assert exc403.value.status_code == 403
+
+    # Revoked device -> 400
+    monkeypatch.setattr(
+        conv_mod,
+        "async_session_maker",
+        _mock_session_returning(SimpleNamespace(user_id="usr-1", status="revoked")),
+    )
+    with pytest.raises(HTTPException) as exc400:
+        await conv_mod._validate_desktop_device_access(
+            device_id="ddev-revoked", org_id="org-1", user_id="usr-1"
+        )
+    assert exc400.value.status_code == 400
+
+    # Active owned device -> passes
+    monkeypatch.setattr(
+        conv_mod,
+        "async_session_maker",
+        _mock_session_returning(SimpleNamespace(user_id="usr-1", status="online")),
+    )
+    await conv_mod._validate_desktop_device_access(
+        device_id="ddev-ok", org_id="org-1", user_id="usr-1"
+    )

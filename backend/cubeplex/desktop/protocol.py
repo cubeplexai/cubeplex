@@ -58,6 +58,7 @@ class RpcRequestFrame(BaseModel):
     method: str = Field(min_length=1, max_length=64)
     params: dict[str, Any] = Field(default_factory=dict)
     timeout_ms: int = Field(default=30_000, ge=1_000, le=600_000)
+    target_gateway_id: str | None = Field(default=None, max_length=64)
 
 
 class RpcChunkFrame(BaseModel):
@@ -93,6 +94,7 @@ class RpcCancelFrame(BaseModel):
     type: Literal["rpc.cancel"] = "rpc.cancel"
     request_id: str = Field(min_length=1, max_length=64)
     reason: str = Field(default="cancelled", max_length=128)
+    target_gateway_id: str | None = Field(default=None, max_length=64)
 
 
 class EmergencyStopFrame(BaseModel):
