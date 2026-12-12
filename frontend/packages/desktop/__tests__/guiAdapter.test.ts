@@ -239,4 +239,51 @@ describe('GuiAutomationAdapter', () => {
     const res = await adapter.handle('req-lw', 'list_windows', {})
     expect(res).toEqual({ windows: [{ app: 'Finder', id: 'w1' }] })
   })
+
+  it('requires ref for type/scroll, forwards --headed on unscoped press, and parses JSON error envelopes', async () => {
+    const policy = makePolicy()
+    policy.setApprovalMode('full_auto')
+    const runCommand = vi.fn<GuiCommandRunner>(async (_bin, args) => {
+      if (args[0] === 'click') {
+        return {
+          stdout: JSON.stringify({
+            ok: false,
+            error: {
+              code: 'STALE_REF',
+              message: 'Element ref @e9 is stale',
+              suggestion: 'Run snapshot again',
+            },
+          }),
+          stderr: '',
+          exitCode: 1,
+        }
+      }
+      return { stdout: '', stderr: '', exitCode: 0 }
+    })
+
+    const adapter = new GuiAutomationAdapter(policy, {
+      binaryPath: '/usr/local/bin/agent-desktop',
+      enabled: true,
+      runCommand,
+    })
+
+    await expect(adapter.handle('req-t0', 'type', { text: 'hello' })).rejects.toMatchObject({
+      code: 'INVALID_PARAMS',
+    })
+    await expect(adapter.handle('req-s0', 'scroll', { direction: 'down' })).rejects.toMatchObject({
+      code: 'INVALID_PARAMS',
+    })
+
+    await adapter.handle('req-p', 'press_key', { key: 'Return' })
+    expect(runCommand).toHaveBeenLastCalledWith(
+      '/usr/local/bin/agent-desktop',
+      ['press', 'Return', '--headed'],
+      expect.any(Object),
+    )
+
+    await expect(adapter.handle('req-err', 'click', { ref: '@e9' })).rejects.toMatchObject({
+      code: 'STALE_REF',
+      message: 'Element ref @e9 is stale (Run snapshot again)',
+    })
+  })
 })

@@ -359,6 +359,37 @@ export class GuiAutomationAdapter {
       })
       this.assertNotAborted(requestId, startEpoch)
       if (res.exitCode !== 0) {
+        const trimmedOut = res.stdout.trim()
+        if (trimmedOut.startsWith('{')) {
+          try {
+            const parsed = JSON.parse(trimmedOut) as {
+              error?: {
+                code?: string
+                message?: string
+                suggestion?: string
+                details?: Record<string, unknown>
+              }
+            }
+            if (parsed.error && typeof parsed.error === 'object') {
+              const rawCode = String(parsed.error.code ?? 'INTERNAL_ERROR')
+              const mappedCode =
+                rawCode === 'PERM_DENIED' || rawCode === 'POLICY_DENIED'
+                  ? 'PERMISSION_DENIED'
+                  : rawCode === 'INVALID_ARGS'
+                    ? 'INVALID_PARAMS'
+                    : rawCode
+              const baseMsg = String(
+                parsed.error.message || `agent-desktop exited with status ${res.exitCode}`,
+              )
+              const fullMsg = parsed.error.suggestion
+                ? `${baseMsg} (${parsed.error.suggestion})`
+                : baseMsg
+              throw new BridgeRpcError(mappedCode, fullMsg, parsed.error.details ?? {})
+            }
+          } catch (err) {
+            if (err instanceof BridgeRpcError) throw err
+          }
+        }
         const msg = res.stderr.trim() || `agent-desktop exited with status ${res.exitCode}`
         throw new BridgeRpcError('INTERNAL_ERROR', msg)
       }
@@ -524,23 +555,17 @@ export class GuiAutomationAdapter {
           if (params.text.includes('\0')) {
             throw new BridgeRpcError('INVALID_PARAMS', 'text must not contain null bytes')
           }
-          const ref = optionalSafeArgValue(params.ref, 'ref', 64)
-          const app = optionalSafeArgValue(params.app, 'app', 128)
+          const ref = assertSafeArgValue(params.ref, 'ref', 64)
           const headed = params.headed === true
           const preview = sanitizePreview(params.text)
           await this.ensureInteractiveApproval(
             requestId,
             startEpoch,
             'type',
-            ref ?? app ?? 'active window',
-            `Type ${params.text.length} chars into ${ref ?? app ?? 'active window'}:\n"${preview}"`,
+            ref,
+            `Type ${params.text.length} chars into ${ref}:\n"${preview}"`,
           )
-          const args = ['type']
-          if (ref) {
-            args.push(ref)
-          } else if (app) {
-            args.push('--app', app)
-          }
+          const args = ['type', ref]
           if (headed) args.push('--headed')
           args.push('--', params.text)
           await this.execAgentDesktop(requestId, startEpoch, args)
@@ -550,15 +575,19 @@ export class GuiAutomationAdapter {
         case 'press_key': {
           const key = assertSafeArgValue(params.key, 'key', 64)
           const app = optionalSafeArgValue(params.app, 'app', 128)
+          const windowId = optionalSafeArgValue(params.window_id, 'window_id', 64)
+          const headed = params.headed === true || (!app && !windowId)
           await this.ensureInteractiveApproval(
             requestId,
             startEpoch,
             'press_key',
             key,
-            `Press key ${key}${app ? ` in ${app}` : ''}`,
+            `Press key ${key}${app ? ` in ${app}` : ''}${headed ? ' (headed)' : ''}`,
           )
           const args = ['press', key]
           if (app) args.push('--app', app)
+          if (windowId) args.push('--window-id', windowId)
+          if (headed) args.push('--headed')
           await this.execAgentDesktop(requestId, startEpoch, args)
           return { ok: true }
         }
@@ -578,25 +607,15 @@ export class GuiAutomationAdapter {
             params.amount <= 50
               ? params.amount
               : 3
-          const ref = optionalSafeArgValue(params.ref, 'ref', 64)
-          const app = optionalSafeArgValue(params.app, 'app', 128)
+          const ref = assertSafeArgValue(params.ref, 'ref', 64)
           await this.ensureInteractiveApproval(
             requestId,
             startEpoch,
             'scroll',
-            ref ?? app ?? 'window',
-            `Scroll ${direction} (${amount})${app ? ` in ${app}` : ''}`,
+            ref,
+            `Scroll ${ref} ${direction} (${amount})`,
           )
-          const args = ref
-            ? ['scroll', ref, '--direction', direction, '--amount', String(amount)]
-            : [
-                'mouse-wheel',
-                '--direction',
-                direction,
-                '--amount',
-                String(amount),
-                ...(app ? ['--app', app] : []),
-              ]
+          const args = ['scroll', ref, '--direction', direction, '--amount', String(amount)]
           await this.execAgentDesktop(requestId, startEpoch, args)
           return { ok: true }
         }
