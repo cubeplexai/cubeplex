@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Any, ClassVar
 
-from sqlalchemy import JSON, BigInteger, Column, DateTime, Index, text
+from sqlalchemy import JSON, BigInteger, Column, DateTime, ForeignKey, Index, String, text
 from sqlmodel import Field
 
 from cubeplex.models.mixins import CubeplexBase, OrgScopedMixin
@@ -65,4 +65,18 @@ class Conversation(CubeplexBase, OrgScopedMixin, table=True):
     )
     execution_closed_at: datetime | None = Field(
         default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    # Sticky last-used execution sandbox preference for UX continuity when
+    # reopening a chat; does not lock the conversation into Local vs. Cloud.
+    last_execution_target_type: str = Field(
+        default="cloud_sandbox",
+        sa_column=Column(String(32), nullable=False, server_default="cloud_sandbox"),
+    )
+    last_execution_device_id: str | None = Field(
+        default=None,
+        sa_column=Column(
+            String(20),
+            ForeignKey("desktop_devices.id", ondelete="SET NULL"),
+            nullable=True,
+        ),
     )

@@ -66,15 +66,20 @@ class DefaultAuthProvider:
         return None
 
     async def _authenticate_bearer(self, request: Request) -> User | None:
-        """If a Bearer token resolves to a known API key, return its owner."""
+        """Resolve a Bearer token as a desktop access JWT first, then a personal API key."""
         auth_header = request.headers.get("authorization") or request.headers.get("Authorization")
         if not auth_header:
             return None
-        scheme, _, token = auth_header.partition(" ")
+        scheme, _, raw_token = auth_header.partition(" ")
+        token = raw_token.strip()
         if scheme.lower() != "bearer" or not token:
             return None
 
-        hashed = hashlib.sha256(token.strip().encode("utf-8")).hexdigest()
+        desktop_user = await self._authenticate_desktop_jwt(request, token)
+        if desktop_user is not None:
+            return desktop_user
+
+        hashed = hashlib.sha256(token.encode("utf-8")).hexdigest()
         async with _db.async_session_maker() as session:
             stmt = select(ApiKey).where(ApiKey.hashed_key == hashed)  # type: ignore[arg-type]
             api_key = (await session.execute(stmt)).scalar_one_or_none()
@@ -85,6 +90,33 @@ class DefaultAuthProvider:
             if user is None or not user.is_active:
                 return None
             await self._maybe_touch_last_used(session, api_key)
+            return user
+
+    @staticmethod
+    async def _authenticate_desktop_jwt(request: Request, token: str) -> User | None:
+        """Validate a desktop Bearer JWT against its live session and device records."""
+        from cubeplex.auth.desktop import decode_desktop_access_token
+        from cubeplex.repositories.desktop import DesktopAuthRepository
+
+        claims = decode_desktop_access_token(token)
+        if claims is None:
+            return None
+
+        async with _db.async_session_maker() as session:
+            repo = DesktopAuthRepository(session)
+            active = await repo.get_active_session_and_device(
+                session_id=claims.session_id,
+                device_id=claims.device_id,
+                user_id=claims.user_id,
+            )
+            if active is None:
+                return None
+            user_stmt = select(User).where(User.id == claims.user_id)  # type: ignore[arg-type]
+            user = (await session.execute(user_stmt)).scalar_one_or_none()
+            if user is None or not user.is_active:
+                return None
+            request.state.desktop_session_id = claims.session_id
+            request.state.desktop_device_id = claims.device_id
             return user
 
     @staticmethod

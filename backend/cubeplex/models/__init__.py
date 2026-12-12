@@ -13,6 +13,7 @@ from cubeplex.models.conversation_execution import ConversationExecutionAdmissio
 from cubeplex.models.conversation_participant import ConversationParticipant
 from cubeplex.models.conversation_share import ConversationShare, ShareScope
 from cubeplex.models.credential import Credential
+from cubeplex.models.desktop import DesktopDevice, DesktopOAuthCode, DesktopSession
 from cubeplex.models.egress_ref import EgressRef  # noqa: F401
 from cubeplex.models.embedding_job import EmbeddingJob, EmbeddingJobState
 from cubeplex.models.external_identity import ExternalIdentity
@@ -85,6 +86,9 @@ __all__ = [
     "ConversationParticipant",
     "ConversationShare",
     "Credential",
+    "DesktopDevice",
+    "DesktopOAuthCode",
+    "DesktopSession",
     "EmbeddingJob",
     "EmbeddingJobState",
     "ExternalIdentity",
