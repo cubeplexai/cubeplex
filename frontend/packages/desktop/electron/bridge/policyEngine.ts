@@ -2,6 +2,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { isUnsafeWindowsPath } from './windowsUtils'
 
 export type ApprovalMode = 'ask' | 'trust_session' | 'full_auto'
 export type RiskLevel = 'L0' | 'L1' | 'L2'
@@ -42,7 +43,11 @@ const SENSITIVE_RELATIVE_SEGMENTS: string[][] = [
   ['library', 'application support', 'firefox'],
   ['appdata', 'local', 'google', 'chrome', 'user data'],
   ['appdata', 'local', 'microsoft', 'edge', 'user data'],
+  ['appdata', 'local', 'microsoft', 'credentials'],
+  ['appdata', 'roaming', 'microsoft', 'protect'],
+  ['appdata', 'roaming', 'microsoft', 'credentials'],
   ['appdata', 'roaming', 'mozilla', 'firefox'],
+  ['ntuser.dat'],
 ]
 
 const SENSITIVE_SYSTEM_PREFIXES = [
@@ -277,7 +282,8 @@ export class PolicyEngine {
       rawPath.trim().length === 0 ||
       rawPath.includes('\0') ||
       rawPath.startsWith('\\\\') ||
-      rawPath.startsWith('//')
+      rawPath.startsWith('//') ||
+      (this.platform === 'win32' && isUnsafeWindowsPath(rawPath))
     ) {
       return {
         allowed: false,

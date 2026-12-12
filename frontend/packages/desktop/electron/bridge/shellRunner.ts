@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { BridgeRpcError, type ApprovalCallback } from './fsRunner'
 import type { PolicyEngine } from './policyEngine'
+import { BLOCKED_WINDOWS_ENV_KEYS, buildWindowsShellArgs } from './windowsUtils'
 
 const MAX_OUTPUT_BYTES = 512 * 1024
 const DEFAULT_TIMEOUT_MS = 60_000
@@ -32,7 +33,12 @@ function sanitizeExtraEnvs(raw: unknown): Record<string, string> {
     if (typeof v !== 'string' || v.includes('\0')) continue
     if (!ENV_KEY_RE.test(k)) continue
     const upper = k.toUpperCase()
-    if (upper.startsWith('LD_') || upper.startsWith('DYLD_') || BLOCKED_ENV_KEYS.has(upper)) {
+    if (
+      upper.startsWith('LD_') ||
+      upper.startsWith('DYLD_') ||
+      BLOCKED_ENV_KEYS.has(upper) ||
+      BLOCKED_WINDOWS_ENV_KEYS.has(upper)
+    ) {
       continue
     }
     out[k] = v
@@ -139,15 +145,14 @@ export class ShellRunner {
 
     const shellBin = process.platform === 'win32' ? 'powershell.exe' : '/bin/sh'
     const shellArgs =
-      process.platform === 'win32'
-        ? ['-NoProfile', '-NonInteractive', '-Command', command]
-        : ['-c', command]
+      process.platform === 'win32' ? buildWindowsShellArgs(command) : ['-c', command]
 
     return new Promise<Record<string, unknown>>((resolve, reject) => {
       const child = spawn(shellBin, shellArgs, {
         cwd: decision.canonicalPath,
         env: { ...process.env, ...extraEnvs },
         detached: process.platform !== 'win32',
+        windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       })
 

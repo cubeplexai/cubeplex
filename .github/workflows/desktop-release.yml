@@ -72,3 +72,58 @@ jobs:
             frontend/packages/desktop/release/*.zip
             frontend/packages/desktop/release/latest-mac.yml
           if-no-files-found: warn
+
+  build-windows:
+    name: Build Windows (${{ matrix.arch }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Install dependencies
+        working-directory: frontend
+        run: pnpm install --frozen-lockfile
+
+      - name: Build @cubeplex/core and @cubeplex/desktop
+        working-directory: frontend
+        run: |
+          pnpm --filter @cubeplex/core build
+          pnpm --filter @cubeplex/desktop type-check
+          pnpm --filter @cubeplex/desktop test
+          pnpm --filter @cubeplex/desktop build
+
+      - name: Package Windows NSIS installer
+        working-directory: frontend/packages/desktop
+        shell: pwsh
+        env:
+          CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ("${{ github.event_name }}" -eq "push" -or "${{ inputs.publish }}" -eq "true") {
+            pnpm exec electron-builder --win --${{ matrix.arch }} --publish always
+          } else {
+            pnpm exec electron-builder --win --${{ matrix.arch }} --publish never
+          }
+
+      - name: Upload Windows build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cubeplex-desktop-windows-${{ matrix.arch }}
+          path: |
+            frontend/packages/desktop/release/*.exe
+            frontend/packages/desktop/release/latest.yml
+          if-no-files-found: warn

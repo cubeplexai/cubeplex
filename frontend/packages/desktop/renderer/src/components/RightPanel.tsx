@@ -79,7 +79,11 @@ export function RightPanel({
                 : 'text-muted-foreground hover:text-foreground'
             }`}
           >
-            {executionTarget === 'desktop_device' ? 'This Mac' : 'Cloud Sandbox'}
+            {executionTarget === 'desktop_device'
+              ? platform === 'windows'
+                ? 'This PC'
+                : 'This Mac'
+              : 'Cloud Sandbox'}
           </button>
           <button
             type="button"
@@ -136,7 +140,7 @@ export function RightPanel({
                   className="flex w-full items-center justify-center gap-1.5 rounded-md border border-destructive/40 bg-destructive/5 px-2.5 py-1.5 text-xs font-medium text-destructive hover:bg-destructive/10"
                 >
                   <OctagonX className="size-3.5" />
-                  <span>Emergency Stop (⌘⇧.)</span>
+                  <span>Emergency Stop ({platform === 'windows' ? 'Ctrl+Shift+.' : '⌘⇧.'})</span>
                 </button>
               )}
             </div>
