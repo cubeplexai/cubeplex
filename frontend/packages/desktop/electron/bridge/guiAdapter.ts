@@ -11,6 +11,7 @@ export type GuiApprovalRequest = {
   method: string
   target: string
   summary: string
+  isStale?: () => boolean
 }
 
 export type GuiCommandRunner = (
@@ -310,6 +311,11 @@ export class GuiAutomationAdapter {
       method,
       target,
       summary,
+      isStale: () =>
+        this.epoch !== startEpoch ||
+        this.policy.isKillSwitchActive() ||
+        !this.enabled ||
+        this.cancelledRequests.has(requestId),
     })
     this.assertNotAborted(requestId, startEpoch)
     if (!approved) {
@@ -383,10 +389,7 @@ export class GuiAutomationAdapter {
     try {
       switch (method) {
         case 'list_windows': {
-          const { stdout } = await this.execAgentDesktop(requestId, startEpoch, [
-            'list-windows',
-            '--json',
-          ])
+          const { stdout } = await this.execAgentDesktop(requestId, startEpoch, ['list-windows'])
           try {
             const parsed = JSON.parse(stdout) as unknown
             if (Array.isArray(parsed)) {
@@ -415,25 +418,74 @@ export class GuiAutomationAdapter {
               ? params.max_depth
               : 6
           if (app) args.push('--app', app)
-          if (windowId) args.push('--window', windowId)
+          if (windowId) args.push('--window-id', windowId)
           args.push('--max-depth', String(maxDepth))
           const { stdout } = await this.execAgentDesktop(requestId, startEpoch, args)
+          try {
+            const parsed = JSON.parse(stdout) as Record<string, unknown>
+            if (parsed && typeof parsed === 'object' && typeof parsed.data === 'string') {
+              return { snapshot: parsed.data }
+            }
+            if (
+              parsed &&
+              typeof parsed === 'object' &&
+              parsed.data &&
+              typeof parsed.data === 'object'
+            ) {
+              return { snapshot: JSON.stringify(parsed.data) }
+            }
+          } catch {
+            // Plain-text snapshot output.
+          }
           return { snapshot: stdout }
         }
 
         case 'screenshot': {
-          const args = ['screenshot', '--base64']
+          const args = ['screenshot']
           const app = optionalSafeArgValue(params.app, 'app', 128)
           const windowId = optionalSafeArgValue(params.window_id, 'window_id', 64)
           if (app) args.push('--app', app)
-          if (windowId) args.push('--window', windowId)
+          if (windowId) args.push('--window-id', windowId)
           const { stdout } = await this.execAgentDesktop(
             requestId,
             startEpoch,
             args,
             SCREENSHOT_TIMEOUT_MS,
           )
-          return { image_b64: stdout.trim(), mime_type: 'image/png' }
+          const trimmed = stdout.trim()
+          let imageB64 = trimmed
+          let mimeType = 'image/png'
+          if (trimmed.startsWith('{')) {
+            try {
+              const parsed = JSON.parse(trimmed) as Record<string, unknown>
+              const dataObj =
+                parsed.data && typeof parsed.data === 'object'
+                  ? (parsed.data as Record<string, unknown>)
+                  : parsed
+              if (typeof dataObj.data === 'string') {
+                imageB64 = dataObj.data
+              } else if (typeof dataObj.image_b64 === 'string') {
+                imageB64 = dataObj.image_b64
+              } else if (typeof parsed.data === 'string') {
+                imageB64 = parsed.data
+              } else {
+                throw new BridgeRpcError(
+                  'INTERNAL_ERROR',
+                  'agent-desktop screenshot JSON missing image data',
+                )
+              }
+              if (typeof dataObj.mime_type === 'string' && dataObj.mime_type.trim()) {
+                mimeType = dataObj.mime_type.trim()
+              }
+            } catch (err) {
+              if (err instanceof BridgeRpcError) throw err
+              throw new BridgeRpcError(
+                'INTERNAL_ERROR',
+                'Failed to parse agent-desktop screenshot JSON output',
+              )
+            }
+          }
+          return { image_b64: imageB64, mime_type: mimeType }
         }
 
         case 'click': {
@@ -456,16 +508,11 @@ export class GuiAutomationAdapter {
             startEpoch,
             'click',
             target,
-            `Click ${target}${app ? ` in ${app}` : ''}${headed ? ' (headed cursor)' : ' (background)'}`,
+            `Click ${target}${app ? ` in ${app}` : ''}${headed || !ref ? ' (headed cursor)' : ' (background)'}`,
           )
-          const args = ['click']
-          if (ref) {
-            args.push('--ref', ref)
-          } else {
-            args.push('--x', String(params.x), '--y', String(params.y))
-          }
-          if (app) args.push('--app', app)
-          if (headed) args.push('--headed')
+          const args = ref
+            ? ['click', ref, ...(headed ? ['--headed'] : [])]
+            : ['mouse-click', '--xy', `${String(params.x)},${String(params.y)}`, '--headed']
           await this.execAgentDesktop(requestId, startEpoch, args)
           return { ok: true }
         }
@@ -489,8 +536,11 @@ export class GuiAutomationAdapter {
             `Type ${params.text.length} chars into ${ref ?? app ?? 'active window'}:\n"${preview}"`,
           )
           const args = ['type']
-          if (ref) args.push('--ref', ref)
-          if (app) args.push('--app', app)
+          if (ref) {
+            args.push(ref)
+          } else if (app) {
+            args.push('--app', app)
+          }
           if (headed) args.push('--headed')
           args.push('--', params.text)
           await this.execAgentDesktop(requestId, startEpoch, args)
@@ -507,7 +557,7 @@ export class GuiAutomationAdapter {
             key,
             `Press key ${key}${app ? ` in ${app}` : ''}`,
           )
-          const args = ['press-key', '--key', key]
+          const args = ['press', key]
           if (app) args.push('--app', app)
           await this.execAgentDesktop(requestId, startEpoch, args)
           return { ok: true }
@@ -537,9 +587,16 @@ export class GuiAutomationAdapter {
             ref ?? app ?? 'window',
             `Scroll ${direction} (${amount})${app ? ` in ${app}` : ''}`,
           )
-          const args = ['scroll', '--direction', direction, '--amount', String(amount)]
-          if (ref) args.push('--ref', ref)
-          if (app) args.push('--app', app)
+          const args = ref
+            ? ['scroll', ref, '--direction', direction, '--amount', String(amount)]
+            : [
+                'mouse-wheel',
+                '--direction',
+                direction,
+                '--amount',
+                String(amount),
+                ...(app ? ['--app', app] : []),
+              ]
           await this.execAgentDesktop(requestId, startEpoch, args)
           return { ok: true }
         }
@@ -555,7 +612,8 @@ export class GuiAutomationAdapter {
             `Focus window for ${app}`,
           )
           const args = ['focus-window', '--app', app]
-          if (windowId) args.push('--window', windowId)
+          if (windowId) args.push('--window-id', windowId)
+          args.push('--headed')
           await this.execAgentDesktop(requestId, startEpoch, args)
           return { ok: true }
         }

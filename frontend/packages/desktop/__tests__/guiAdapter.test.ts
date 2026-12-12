@@ -73,7 +73,16 @@ describe('GuiAutomationAdapter', () => {
         return { stdout: '[Window] @e1 Button("Save")', stderr: '', exitCode: 0 }
       }
       if (args[0] === 'screenshot') {
-        return { stdout: 'iVBORw0KGgo=\n', stderr: '', exitCode: 0 }
+        return {
+          stdout: JSON.stringify({
+            version: '1',
+            ok: true,
+            command: 'screenshot',
+            data: { data: 'iVBORw0KGgo=' },
+          }),
+          stderr: '',
+          exitCode: 0,
+        }
       }
       return { stdout: '', stderr: '', exitCode: 0 }
     })
@@ -84,28 +93,51 @@ describe('GuiAutomationAdapter', () => {
       runCommand,
     })
 
-    const snap = await adapter.handle('req-1', 'snapshot', { app: 'Finder', max_depth: 4 })
+    const snap = await adapter.handle('req-1', 'snapshot', {
+      app: 'Finder',
+      window_id: 'w1',
+      max_depth: 4,
+    })
     expect(snap).toEqual({ snapshot: '[Window] @e1 Button("Save")' })
     expect(runCommand).toHaveBeenLastCalledWith(
       '/usr/local/bin/agent-desktop',
-      ['snapshot', '--app', 'Finder', '--max-depth', '4'],
+      ['snapshot', '--app', 'Finder', '--window-id', 'w1', '--max-depth', '4'],
       expect.any(Object),
     )
 
-    const shot = await adapter.handle('req-2', 'screenshot', { app: 'Finder' })
+    const shot = await adapter.handle('req-2', 'screenshot', { app: 'Finder', window_id: 'w1' })
     expect(shot).toEqual({ image_b64: 'iVBORw0KGgo=', mime_type: 'image/png' })
+    expect(runCommand).toHaveBeenLastCalledWith(
+      '/usr/local/bin/agent-desktop',
+      ['screenshot', '--app', 'Finder', '--window-id', 'w1'],
+      expect.any(Object),
+    )
 
     await adapter.handle('req-3', 'click', { ref: '@e1', app: 'Finder' })
     expect(runCommand).toHaveBeenLastCalledWith(
       '/usr/local/bin/agent-desktop',
-      ['click', '--ref', '@e1', '--app', 'Finder'],
+      ['click', '@e1'],
       expect.any(Object),
     )
 
     await adapter.handle('req-4', 'click', { x: 100, y: 200, headed: true })
     expect(runCommand).toHaveBeenLastCalledWith(
       '/usr/local/bin/agent-desktop',
-      ['click', '--x', '100', '--y', '200', '--headed'],
+      ['mouse-click', '--xy', '100,200', '--headed'],
+      expect.any(Object),
+    )
+
+    await adapter.handle('req-5', 'press_key', { key: 'cmd+s', app: 'Finder' })
+    expect(runCommand).toHaveBeenLastCalledWith(
+      '/usr/local/bin/agent-desktop',
+      ['press', 'cmd+s', '--app', 'Finder'],
+      expect.any(Object),
+    )
+
+    await adapter.handle('req-6', 'focus_window', { app: 'Finder', window_id: 'w1' })
+    expect(runCommand).toHaveBeenLastCalledWith(
+      '/usr/local/bin/agent-desktop',
+      ['focus-window', '--app', 'Finder', '--window-id', 'w1', '--headed'],
       expect.any(Object),
     )
   })

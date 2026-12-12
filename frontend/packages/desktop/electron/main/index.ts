@@ -134,6 +134,7 @@ async function bootstrap(): Promise<void> {
     method: string
     target: string
     summary: string
+    isStale?: () => boolean
   }): Promise<boolean> => {
     const isL2 = req.riskLevel === 'L2'
     const buttons = isL2 ? ['Deny', 'Approve Once'] : ['Deny', 'Approve Once', 'Trust Session (L1)']
@@ -146,7 +147,7 @@ async function bootstrap(): Promise<void> {
       message: `Allow CubePlex agent to run ${req.namespace}.${req.method}?`,
       detail: req.summary,
     })
-    if (!isL2 && res.response === 2 && !policy.isKillSwitchActive()) {
+    if (!isL2 && res.response === 2 && !policy.isKillSwitchActive() && !req.isStale?.()) {
       policy.setApprovalMode('trust_session')
       emitBridgeState()
       return true
