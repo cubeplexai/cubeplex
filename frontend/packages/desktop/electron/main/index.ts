@@ -29,7 +29,7 @@ import type {
 } from '../shared/types'
 
 const DEFAULT_SETTINGS: DesktopSettings = {
-  hideToTrayOnClose: true,
+  hideToTrayOnClose: false,
   theme: 'system',
   locale: 'en',
 }
@@ -190,6 +190,7 @@ async function bootstrap(): Promise<void> {
     method: string
     target: string
     summary: string
+    isStale?: () => boolean
   }): Promise<boolean> => {
     const allowTrustL1 = req.riskLevel === 'L1' && policy.getApprovalMode() === 'ask'
     const res = await dialog.showMessageBox({
@@ -203,7 +204,10 @@ async function bootstrap(): Promise<void> {
       message: `Allow CubePlex agent to run ${req.namespace}.${req.method}?`,
       detail: req.summary,
     })
-    if (allowTrustL1 && res.response === 2 && !policy.isKillSwitchActive()) {
+    if (req.isStale?.() || policy.isKillSwitchActive()) {
+      return false
+    }
+    if (allowTrustL1 && res.response === 2) {
       policy.setApprovalMode('trust_session')
       emitBridgeState()
       return true
@@ -298,12 +302,14 @@ async function bootstrap(): Promise<void> {
     })
     if (res.canceled || res.filePaths.length === 0) return null
     const added = policy.addRoot(res.filePaths[0])
+    fsRunner.bumpEpoch()
     bridgeClient.sendCapabilitiesUpdate()
     emitBridgeState()
     return added
   })
   ipcMain.handle('cubeplex:bridge:remove-root', (_ev, rootId: string) => {
     policy.removeRoot(rootId)
+    fsRunner.bumpEpoch()
     bridgeClient.sendCapabilitiesUpdate()
     emitBridgeState()
   })
@@ -371,20 +377,31 @@ async function bootstrap(): Promise<void> {
     shell.showItemInFolder(safePath)
   })
 
-  const devServerUrl = process.env.VITE_DEV_SERVER_URL
+  const rawDevServerUrl = !app.isPackaged ? process.env.VITE_DEV_SERVER_URL : undefined
+  const devServerUrl =
+    rawDevServerUrl &&
+    /^http:\/\/(127\.0\.0\.1|localhost)(:[0-9]{1,5})?(\/|$)/.test(rawDevServerUrl)
+      ? rawDevServerUrl
+      : undefined
   const distIndexPath = path.join(__dirname, '../../dist/index.html')
   const allowedOrigin = devServerUrl ? new URL(devServerUrl).origin : null
   const allowedFileUrl = pathToFileURL(distIndexPath).href
-  const cspHeader = buildContentSecurityPolicy(allowedOrigin)
 
-  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
-    callback({
-      responseHeaders: {
-        ...details.responseHeaders,
-        'Content-Security-Policy': [cspHeader],
-      },
+  if (allowedOrigin) {
+    const cspHeader = buildContentSecurityPolicy(allowedOrigin)
+    session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+      if (details.url.startsWith(allowedOrigin)) {
+        callback({
+          responseHeaders: {
+            ...details.responseHeaders,
+            'Content-Security-Policy': [cspHeader],
+          },
+        })
+        return
+      }
+      callback({ responseHeaders: details.responseHeaders })
     })
-  })
+  }
 
   const isAllowedAppNavigation = (targetUrl: string): boolean => {
     try {

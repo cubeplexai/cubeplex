@@ -4,7 +4,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { FsRunner } from '../electron/bridge/fsRunner'
 import { PolicyEngine } from '../electron/bridge/policyEngine'
-import { ShellRunner } from '../electron/bridge/shellRunner'
+import { sanitizeExtraEnvs, ShellRunner } from '../electron/bridge/shellRunner'
 
 const tempDirs: string[] = []
 
@@ -177,5 +177,78 @@ describe('PolicyEngine, FsRunner & ShellRunner', () => {
 
     await expect(longPromise).rejects.toThrow(/Aborted by user kill switch/i)
     expect(Date.now() - start).toBeLessThan(2_000)
+  })
+
+  it('hides sensitive entries in list_dir, blocks high-risk envs, surfaces envs in approval, and guards stale/duplicate approvals', async () => {
+    const fakeHome = makeTempDir('cubeplex-home-list-')
+    fs.mkdirSync(path.join(fakeHome, '.ssh'), { recursive: true })
+    fs.writeFileSync(path.join(fakeHome, 'visible.txt'), 'ok')
+    const engine = new PolicyEngine({ homeDir: fakeHome })
+    engine.addRoot(fakeHome, 'Home')
+
+    let resolveApproval!: (v: boolean) => void
+    let capturedIsStale: (() => boolean) | undefined
+    const fsRunner = new FsRunner(engine, {
+      requestApproval: (req) => {
+        capturedIsStale = req.isStale
+        return new Promise<boolean>((resolve) => {
+          resolveApproval = resolve
+        })
+      },
+    })
+
+    // list_dir hides non-symlink sensitive entries like .ssh.
+    const listRes = (await fsRunner.handle('list_dir', { path: fakeHome })) as {
+      entries: Array<{ name: string }>
+    }
+    expect(listRes.entries.map((e) => e.name)).toContain('visible.txt')
+    expect(listRes.entries.map((e) => e.name)).not.toContain('.ssh')
+
+    // Duplicate in-flight request_id is rejected and killAll marks approval stale.
+    const writePromise = fsRunner.handle(
+      'write_bytes',
+      { path: path.join(fakeHome, 'a.txt'), content_b64: Buffer.from('a').toString('base64') },
+      'dup-1',
+    )
+    await expect(
+      fsRunner.handle(
+        'write_bytes',
+        { path: path.join(fakeHome, 'b.txt'), content_b64: Buffer.from('b').toString('base64') },
+        'dup-1',
+      ),
+    ).rejects.toMatchObject({ code: 'INVALID_PARAMS' })
+    expect(capturedIsStale?.()).toBe(false)
+    fsRunner.killAll()
+    expect(capturedIsStale?.()).toBe(true)
+    resolveApproval(true)
+    await expect(writePromise).rejects.toMatchObject({ code: 'RPC_CANCELLED' })
+
+    // Expanded high-risk env denylist + approval summary visibility.
+    const sanitized = sanitizeExtraEnvs({
+      SAFE_ONE: '1',
+      JAVA_TOOL_OPTIONS: '-agentlib:evil',
+      GIT_SSH_COMMAND: 'sh -c evil',
+      OPENSSL_CONF: '/tmp/evil.cnf',
+      PYTHONHOME: '/tmp/py',
+      GLIBC_TUNABLES: 'x',
+      SSH_ASKPASS: '/tmp/ask',
+    })
+    expect(sanitized).toEqual({ SAFE_ONE: '1' })
+
+    let capturedShellSummary = ''
+    const shellRunner = new ShellRunner(engine, {
+      requestApproval: async (req) => {
+        capturedShellSummary = req.summary
+        return false
+      },
+    })
+    await expect(
+      shellRunner.execute('sh-env-1', {
+        command: 'echo hi',
+        cwd: fakeHome,
+        envs: { SAFE_ONE: '1' },
+      }),
+    ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+    expect(capturedShellSummary).toContain('SAFE_ONE=1')
   })
 })
