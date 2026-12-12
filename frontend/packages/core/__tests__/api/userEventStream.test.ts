@@ -1,10 +1,12 @@
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { streamUserEvents } from '../../src/api/userEventStream'
-import type { ApiClient } from '../../src/api/client'
+import { createApiClient, type ApiClient } from '../../src/api/client'
 import type { UserEvent } from '../../src/types'
 
 function fakeClient(baseUrl = 'http://localhost:8011', notifyUnauthorized = vi.fn()): ApiClient {
-  return { baseUrl, notifyUnauthorized } as unknown as ApiClient
+  const client = createApiClient(baseUrl)
+  client.onUnauthorized(notifyUnauthorized)
+  return client
 }
 
 function sseBody(lines: string): ReadableStream<Uint8Array> {

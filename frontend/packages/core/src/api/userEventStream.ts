@@ -1,6 +1,5 @@
 import type { UserEvent } from '../types'
-import { readCookie, type ApiClient } from './client'
-import { CSRF_COOKIE_NAME } from './cookieNames'
+import { fetchWithClient, type ApiClient } from './client'
 
 async function* readLines(reader: ReadableStreamDefaultReader<Uint8Array>): AsyncGenerator<string> {
   let buffer = ''
@@ -29,21 +28,17 @@ export async function* streamUserEvents(
   opts: { signal: AbortSignal; since?: string },
 ): AsyncGenerator<UserEvent> {
   const params = opts.since ? `?since=${encodeURIComponent(opts.since)}` : ''
-  const url = `${client.baseUrl}/api/v1/user/events${params}`
-  const res = await fetch(url, {
-    method: 'GET',
-    credentials: 'include',
-    headers: { Accept: 'text/event-stream', 'Cache-Control': 'no-cache' },
-    cache: 'no-store',
-    signal: opts.signal,
-  })
-  if (res.status === 401) {
-    // Session expired or cookie cleared in another tab. Fire the same
-    // unauthorized handlers ApiClient.doFetch uses so useAuthRedirect can
-    // bounce the user to /login instead of retrying forever in the
-    // useUserEvents backoff loop.
-    client.notifyUnauthorized()
-  }
+  const res = await fetchWithClient(
+    client,
+    `/api/v1/user/events${params}`,
+    {
+      method: 'GET',
+      headers: { Accept: 'text/event-stream', 'Cache-Control': 'no-cache' },
+      cache: 'no-store',
+      signal: opts.signal,
+    },
+    { skipWorkspaceRewrite: true },
+  )
   if (!res.ok) throw new Error(`SSE connect failed: ${res.status}`)
   const reader = res.body?.getReader()
   if (!reader) return
@@ -77,21 +72,15 @@ export async function* streamUserEvents(
  * next reconnect; the store's id-based dedup handles the resulting duplicate.
  */
 export async function markUserEventRead(client: ApiClient, eventId: string): Promise<void> {
-  // POST direct via fetch — same reason as streamUserEvents above. Uses the
-  // existing /api/v1/user/events/{id}/read endpoint added in v2.
-  const url = `${client.baseUrl}/api/v1/user/events/${encodeURIComponent(eventId)}/read`
-  // Mirror ApiClient: a mutating request needs the double-submit CSRF token
-  // (cookie value echoed in the X-CSRF-Token header), or the CSRF middleware
-  // 403s it and the event is never marked read.
-  const csrf = readCookie(CSRF_COOKIE_NAME)
-  await fetch(url, {
-    method: 'POST',
-    credentials: 'include',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(csrf ? { 'X-CSRF-Token': csrf } : {}),
+  await fetchWithClient(
+    client,
+    `/api/v1/user/events/${encodeURIComponent(eventId)}/read`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
     },
-  })
+    { skipWorkspaceRewrite: true },
+  )
   // No error inspection — fire-and-forget. Network blip / 5xx is fine, event
   // gets re-delivered next reconnect and the store dedupes.
 }

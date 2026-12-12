@@ -1,6 +1,6 @@
 import type { AgentEvent, ReasoningControl } from '../types'
-import { toApiError, type ApiClient } from './client'
-import { CSRF_COOKIE_NAME } from './cookieNames'
+import { fetchWithClient, toApiError, type ApiClient } from './client'
+import type { ExecutionTargetType } from './desktopDevices'
 import { streamRun } from './runStreams'
 
 /**
@@ -18,6 +18,8 @@ export interface SendMessageRequest {
   attachments?: string[]
   model_key?: string | null
   reasoning?: ReasoningControl | null
+  execution_target_type?: ExecutionTargetType
+  execution_device_id?: string | null
 }
 
 export interface CancelRunResponse {
@@ -192,12 +194,6 @@ async function* readLines(reader: ReadableStreamDefaultReader<Uint8Array>): Asyn
   if (buffer) yield buffer
 }
 
-function readCookie(name: string): string {
-  if (typeof document === 'undefined') return ''
-  const match = document.cookie.split('; ').find((c) => c.startsWith(`${name}=`))
-  return match ? decodeURIComponent(match.slice(name.length + 1)) : ''
-}
-
 export async function* streamMessages(
   client: ApiClient,
   conversationId: string,
@@ -208,6 +204,8 @@ export async function* streamMessages(
     client_message_id?: string
     model_key?: string | null
     reasoning?: ReasoningControl | null
+    execution_target_type?: ExecutionTargetType
+    execution_device_id?: string | null
     /**
      * Fires as soon as the POST returns a run id, BEFORE any event is
      * yielded — only on the JSON-then-tail path (the production path
@@ -225,10 +223,7 @@ export async function* streamMessages(
     Accept: 'text/event-stream',
     'Cache-Control': 'no-cache',
   }
-  const csrf = readCookie(CSRF_COOKIE_NAME)
-  if (csrf) headers['X-CSRF-Token'] = csrf
 
-  const path = client.resolvePath(`/api/v1/conversations/${conversationId}/messages`)
   const requestBody: SendMessageRequest = {
     client_message_id: options?.client_message_id ?? globalThis.crypto.randomUUID(),
     content,
@@ -239,10 +234,15 @@ export async function* streamMessages(
   // user's "no model chosen" choice when the prior turn had one.
   if (options?.model_key !== undefined) requestBody.model_key = options.model_key
   if (options?.reasoning !== undefined) requestBody.reasoning = options.reasoning
+  if (options?.execution_target_type !== undefined) {
+    requestBody.execution_target_type = options.execution_target_type
+  }
+  if (options?.execution_device_id !== undefined) {
+    requestBody.execution_device_id = options.execution_device_id
+  }
   try {
-    const res = await fetch(`${client.baseUrl}${path}`, {
+    const res = await fetchWithClient(client, `/api/v1/conversations/${conversationId}/messages`, {
       method: 'POST',
-      credentials: 'include',
       headers,
       cache: 'no-store',
       body: JSON.stringify(requestBody),

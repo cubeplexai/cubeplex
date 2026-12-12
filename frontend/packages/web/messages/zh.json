@@ -68,7 +68,31 @@
     "surfaceFeatureControlDescription": "通过审批、作用域和审计记录控制任务边界。",
     "surfaceSignalRuns": "流式运行始终归属到工作区。",
     "surfaceSignalScopes": "组织和工作区作用域保持隔离。",
-    "surfaceSignalAudit": "成果、引用和决策过程可追溯。"
+    "surfaceSignalAudit": "成果、引用和决策过程可追溯。",
+    "desktopAuthorize": {
+      "title": "授权 CubePlex 桌面客户端",
+      "subtitle": "使用当前浏览器登录态完成桌面端授权登录。",
+      "loading": "正在检查登录状态…",
+      "accountLabel": "账号",
+      "emailLabel": "邮箱",
+      "callbackLabel": "回调地址",
+      "scopeNotice": "CubePlex 桌面端将获得此服务器上的工作区、对话及本地桥接设备访问权限。你可以随时在设置中撤销设备授权。",
+      "authorizeButton": "确认授权桌面端",
+      "authorizing": "正在授权…",
+      "cancelButton": "取消",
+      "authorizedTitle": "已完成桌面端授权",
+      "authorizedSubtitle": "正在返回 CubePlex 桌面客户端。",
+      "openDesktopApp": "打开 CubePlex 桌面端",
+      "closeTabHint": "桌面端打开后，你可以安全关闭此浏览器标签页。",
+      "cancelledTitle": "已取消授权",
+      "cancelledSubtitle": "未向 CubePlex 桌面端下发任何凭证。",
+      "errorTitle": "无法授权桌面客户端",
+      "invalidParams": "授权请求缺少必要参数，或回调地址不受支持。",
+      "genericError": "授权 CubePlex 桌面客户端时发生错误。",
+      "backToWeb": "返回 CubePlex 网页端",
+      "selectOrgTitle": "选择所属组织",
+      "selectOrgHint": "你的账号属于多个组织，请选择此桌面会话要连接的组织。"
+    }
   },
   "sidebar": {
     "newChat": "新建对话",
