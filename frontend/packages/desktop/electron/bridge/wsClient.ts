@@ -37,7 +37,7 @@ export class BridgeWsClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null
   private backoffMs = INITIAL_BACKOFF_MS
-  private activeRunIds = new Set<string>()
+  private activeRunIds = new Map<string, number>()
 
   constructor(opts: BridgeWsClientOptions) {
     this.opts = opts
@@ -65,6 +65,9 @@ export class BridgeWsClient {
     this.stopped = true
     this.connectGen += 1
     this.clearTimers()
+    this.opts.fsRunner.killAll()
+    this.opts.shellRunner.killAll()
+    this.activeRunIds.clear()
     if (this.ws) {
       const old = this.ws
       this.ws = null
@@ -93,12 +96,13 @@ export class BridgeWsClient {
 
   triggerEmergencyStop(): void {
     this.opts.policy.activateKillSwitch()
+    this.opts.fsRunner.killAll()
     this.opts.shellRunner.killAll()
     void this.opts.browserAdapter?.disconnectAll()
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.sendJson({
         type: 'emergency.stop',
-        run_ids: Array.from(this.activeRunIds),
+        run_ids: Array.from(this.activeRunIds.keys()),
         reason: 'user_kill_switch',
       })
     }
@@ -138,7 +142,13 @@ export class BridgeWsClient {
     if (this.stopped || myGen !== this.connectGen) return
     const info = await this.opts.getConnectionInfo()
     if (!info || this.stopped || myGen !== this.connectGen) {
-      if (myGen === this.connectGen) this.setStatus('disconnected')
+      if (myGen === this.connectGen) {
+        this.setStatus('disconnected')
+        // Transient offline / 5xx refresh returns null while !this.stopped; retry with backoff.
+        if (!this.stopped) {
+          this.scheduleReconnect(myGen)
+        }
+      }
       return
     }
 
@@ -212,6 +222,7 @@ export class BridgeWsClient {
         return
       }
       if (type === 'rpc.cancel' && typeof frame.request_id === 'string') {
+        this.opts.fsRunner.cancel(frame.request_id)
         this.opts.shellRunner.cancel(frame.request_id)
         this.opts.browserAdapter?.cancel(frame.request_id)
         return
@@ -260,12 +271,14 @@ export class BridgeWsClient {
         : {}
 
     if (!requestId) return
-    if (runId) this.activeRunIds.add(runId)
+    if (runId) {
+      this.activeRunIds.set(runId, (this.activeRunIds.get(runId) ?? 0) + 1)
+    }
 
     try {
       let result: Record<string, unknown>
       if (namespace === 'fs') {
-        result = await this.opts.fsRunner.handle(method, params)
+        result = await this.opts.fsRunner.handle(method, params, requestId)
       } else if (namespace === 'browser' && this.opts.browserAdapter) {
         result = await this.opts.browserAdapter.handle(method, params, requestId)
       } else if (namespace === 'shell' && method === 'execute') {
@@ -297,7 +310,14 @@ export class BridgeWsClient {
         error: { code, message, details },
       })
     } finally {
-      if (runId) this.activeRunIds.delete(runId)
+      if (runId) {
+        const nextCount = (this.activeRunIds.get(runId) ?? 1) - 1
+        if (nextCount <= 0) {
+          this.activeRunIds.delete(runId)
+        } else {
+          this.activeRunIds.set(runId, nextCount)
+        }
+      }
     }
   }
 }

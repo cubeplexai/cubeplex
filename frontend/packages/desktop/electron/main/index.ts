@@ -133,16 +133,19 @@ async function bootstrap(): Promise<void> {
     target: string
     summary: string
   }): Promise<boolean> => {
+    const allowTrustL1 = req.riskLevel === 'L1' && policy.getApprovalMode() === 'ask'
     const res = await dialog.showMessageBox({
       type: 'question',
-      buttons: ['Deny', 'Approve Once', 'Trust Session (L1)'],
+      buttons: allowTrustL1
+        ? ['Deny', 'Approve Once', 'Trust Session (L1)']
+        : ['Deny', 'Approve Once'],
       defaultId: 0,
       cancelId: 0,
       title: `CubePlex Local Action (${req.riskLevel})`,
       message: `Allow CubePlex agent to run ${req.namespace}.${req.method}?`,
       detail: req.summary,
     })
-    if (res.response === 2) {
+    if (allowTrustL1 && res.response === 2 && !policy.isKillSwitchActive()) {
       policy.setApprovalMode('trust_session')
       emitBridgeState()
       return true
@@ -214,11 +217,19 @@ async function bootstrap(): Promise<void> {
     onStatusChanged: () => emitBridgeState(),
   })
 
+  let activeBridgeKey: string | null = null
   const syncBridgeWithAuth = (state: AuthState) => {
     if (state.authenticated && state.deviceId) {
-      bridgeClient.stop()
-      bridgeClient.start()
+      const nextKey = `${state.profileId}:${state.deviceId}`
+      if (nextKey !== activeBridgeKey) {
+        activeBridgeKey = nextKey
+        bridgeClient.stop()
+        bridgeClient.start()
+      } else if (bridgeClient.getStatus() === 'disconnected') {
+        bridgeClient.start()
+      }
     } else {
+      activeBridgeKey = null
       bridgeClient.stop()
     }
   }
