@@ -280,7 +280,8 @@ export class BridgeWsClient {
       if (namespace === 'fs') {
         result = await this.opts.fsRunner.handle(method, params, requestId)
       } else if (namespace === 'browser' && this.opts.browserAdapter) {
-        result = await this.opts.browserAdapter.handle(method, params, requestId)
+        const timeoutMs = typeof frame.timeout_ms === 'number' ? frame.timeout_ms : undefined
+        result = await this.opts.browserAdapter.handle(method, params, requestId, timeoutMs)
       } else if (namespace === 'shell' && method === 'execute') {
         result = await this.opts.shellRunner.execute(requestId, params, (stream, data) => {
           this.sendJson({

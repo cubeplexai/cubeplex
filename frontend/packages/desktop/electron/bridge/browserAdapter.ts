@@ -27,6 +27,9 @@ interface PendingBrowserRpc {
 }
 
 const DEFAULT_BROWSER_RPC_TIMEOUT_MS = 30_000
+const SCREENSHOT_BROWSER_RPC_TIMEOUT_MS = 45_000
+const MIN_BROWSER_RPC_TIMEOUT_MS = 1_000
+const MAX_BROWSER_RPC_TIMEOUT_MS = 120_000
 
 function timingSafeEqualToken(a: string, b: string): boolean {
   const ba = Buffer.from(a, 'utf-8')
@@ -291,6 +294,7 @@ export class BrowserAdapter {
     method: string,
     params: Record<string, unknown>,
     externalRequestId?: string,
+    timeoutMs?: number,
   ): Promise<Record<string, unknown>> {
     if (this.policy.isKillSwitchActive()) {
       throw new BridgeRpcError('KILL_SWITCH_ACTIVE', 'Kill switch is active')
@@ -345,11 +349,17 @@ export class BrowserAdapter {
 
     const requestId = `brpc-${crypto.randomBytes(8).toString('hex')}`
     const socket = this.extSocket
+    const effectiveTimeoutMs =
+      typeof timeoutMs === 'number' && Number.isFinite(timeoutMs)
+        ? Math.min(MAX_BROWSER_RPC_TIMEOUT_MS, Math.max(MIN_BROWSER_RPC_TIMEOUT_MS, timeoutMs))
+        : method === 'screenshot'
+          ? SCREENSHOT_BROWSER_RPC_TIMEOUT_MS
+          : DEFAULT_BROWSER_RPC_TIMEOUT_MS
     return new Promise<Record<string, unknown>>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(requestId)
         reject(new BridgeRpcError('RPC_TIMEOUT', `Browser RPC ${method} timed out`))
-      }, DEFAULT_BROWSER_RPC_TIMEOUT_MS)
+      }, effectiveTimeoutMs)
 
       this.pending.set(requestId, {
         resolve,
