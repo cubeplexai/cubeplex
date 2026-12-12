@@ -273,26 +273,33 @@ async def _me_payload(
 ) -> dict[str, object]:
     from sqlalchemy import func, select
 
-    from cubeplex.models import Membership, OrganizationMembership
+    from cubeplex.auth.dependencies import get_desktop_org_id
+    from cubeplex.models import Membership, OrganizationMembership, Workspace
+
+    desktop_org_id = get_desktop_org_id()
 
     # needs_onboarding = user has no workspace membership yet (pending wizard).
-    ws_membership_count = (
-        await session.execute(
-            select(func.count()).select_from(Membership).where(Membership.user_id == user.id)  # type: ignore[arg-type]
+    ws_count_stmt = (
+        select(func.count())
+        .select_from(Membership)
+        .where(
+            Membership.user_id == user.id  # type: ignore[arg-type]
         )
-    ).scalar_one()
-    needs_onboarding = int(ws_membership_count) == 0
-    membership_rows = (
-        (
-            await session.execute(
-                select(OrganizationMembership).where(
-                    OrganizationMembership.user_id == user.id  # type: ignore[arg-type]
-                )
-            )
-        )
-        .scalars()
-        .all()
     )
+    if desktop_org_id is not None:
+        ws_count_stmt = ws_count_stmt.join(
+            Workspace,
+            Workspace.id == Membership.workspace_id,  # type: ignore[arg-type]
+        ).where(Workspace.org_id == desktop_org_id)  # type: ignore[arg-type]
+    ws_membership_count = (await session.execute(ws_count_stmt)).scalar_one()
+    needs_onboarding = int(ws_membership_count) == 0
+
+    om_stmt = select(OrganizationMembership).where(
+        OrganizationMembership.user_id == user.id  # type: ignore[arg-type]
+    )
+    if desktop_org_id is not None:
+        om_stmt = om_stmt.where(OrganizationMembership.org_id == desktop_org_id)  # type: ignore[arg-type]
+    membership_rows = (await session.execute(om_stmt)).scalars().all()
     org_memberships = [{"org_id": m.org_id, "role": m.role} for m in membership_rows]
     return {
         "id": user.id,
