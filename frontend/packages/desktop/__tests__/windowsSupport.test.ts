@@ -78,15 +78,18 @@ describe('Windows Desktop Support invariants', () => {
     })
   })
 
-  it('builds non-interactive PowerShell arguments and strips dangerous Windows/CLR env keys', () => {
-    expect(buildWindowsShellArgs('Get-ChildItem')).toEqual([
+  it('builds non-interactive PowerShell arguments with UTF-8 + LASTEXITCODE and strips dangerous Windows/CLR env keys', () => {
+    const args = buildWindowsShellArgs('Get-ChildItem')
+    expect(args.slice(0, 5)).toEqual([
       '-NoProfile',
       '-NonInteractive',
       '-ExecutionPolicy',
       'Bypass',
       '-Command',
-      'Get-ChildItem',
     ])
+    expect(args[5]).toContain('[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)')
+    expect(args[5]).toContain('Get-ChildItem')
+    expect(args[5]).toContain('$LASTEXITCODE')
 
     const sanitized = sanitizeExtraEnvs({
       SAFE_KEY: 'ok',
@@ -95,7 +98,10 @@ describe('Windows Desktop Support invariants', () => {
       COR_ENABLE_PROFILING: '1',
       COR_PROFILER: '{evil}',
       COMPLUS_Version: 'v4.0',
+      CORECLR_ENABLE_PROFILING: '1',
+      CORECLR_PROFILER_PATH: 'C:\\evil.dll',
       DOTNET_STARTUP_HOOKS: 'evil.dll',
+      DOTNET_ADDITIONAL_DEPS: 'C:\\evil.deps.json',
     })
     expect(sanitized).toEqual({ SAFE_KEY: 'ok' })
   })

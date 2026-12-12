@@ -21,7 +21,12 @@ export const BLOCKED_WINDOWS_ENV_KEYS = new Set([
 ])
 
 export function isBlockedWindowsEnvKey(upperKey: string): boolean {
-  return BLOCKED_WINDOWS_ENV_KEYS.has(upperKey) || upperKey.startsWith('COMPLUS_')
+  return (
+    BLOCKED_WINDOWS_ENV_KEYS.has(upperKey) ||
+    upperKey.startsWith('COMPLUS_') ||
+    upperKey.startsWith('CORECLR_') ||
+    upperKey.startsWith('DOTNET_')
+  )
 }
 
 /**
@@ -74,5 +79,13 @@ export function resolveWindowsSystemBinary(
 }
 
 export function buildWindowsShellArgs(command: string): string[] {
-  return ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', command]
+  const wrapped = [
+    '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
+    '$OutputEncoding = [Console]::OutputEncoding',
+    '$global:LASTEXITCODE = 0',
+    command,
+    'if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }',
+    'if (-not $?) { exit 1 }',
+  ].join('; ')
+  return ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', wrapped]
 }

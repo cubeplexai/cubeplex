@@ -9,7 +9,7 @@ CubePlex 桌面客户端支持通过后台无障碍自动化（`vercel-labs/agen
 
 ## 工作原理
 
-1. **默认关闭（按需开启）**：GUI 自动化默认处于**关闭**状态。需要 Agent 操作原生桌面应用时，在右侧面板切换到 **This Mac → Computer** 并开启 **Desktop GUI Control**。
+1. **默认关闭（按需开启）**：GUI 自动化默认处于**关闭**状态。需要 Agent 操作原生桌面应用时，在右侧面板切换到 **This Mac / This PC → Computer** 并开启 **Desktop GUI Control**。
 2. **默认后台无障碍模式**：`desktop_gui_snapshot`、`desktop_gui_click` 和 `desktop_gui_type` 默认通过系统无障碍 API（`@eN` 元素引用）执行，**不会抢占鼠标光标或窗口焦点**。
 3. **视觉兜底**：当目标应用未暴露无障碍树时，Agent 可截取窗口画面（`desktop_gui_screenshot`）或在必要时使用 `--headed` 坐标点击。
 

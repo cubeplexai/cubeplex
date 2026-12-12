@@ -11,7 +11,7 @@ CubePlex Desktop lets agents inspect and interact with **explicitly authorized t
 ## Pairing the CubePlex Browser Relay Extension
 
 1. Load the unpacked extension from `frontend/packages/browser-extension/` in `chrome://extensions` (or `edge://extensions`) with **Developer mode** enabled.
-2. Open the **This Mac -> Browser** tab in CubePlex Desktop and copy the **Relay Port** and **Pairing Token**.
+2. Open the **This Mac / This PC -> Browser** tab in CubePlex Desktop and copy the **Relay Port** and **Pairing Token**.
 3. Click the **CubePlex Browser Relay** extension icon, enter the port and token, and click **Connect to Desktop**.
 
 ## Tab Authorization & Safety

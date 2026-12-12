@@ -9,7 +9,7 @@ CubePlex Desktop lets agents inspect and interact with native desktop applicatio
 
 ## How It Works
 
-1. **Opt-in by default**: GUI automation starts **disabled**. Open the right panel, switch to **This Mac → Computer**, and enable **Desktop GUI Control** when you want an agent to interact with native apps.
+1. **Opt-in by default**: GUI automation starts **disabled**. Open the right panel, switch to **This Mac / This PC → Computer**, and enable **Desktop GUI Control** when you want an agent to interact with native apps.
 2. **Background accessibility first**: By default, `desktop_gui_snapshot`, `desktop_gui_click`, and `desktop_gui_type` operate through OS accessibility APIs (`@eN` element refs) without stealing your mouse cursor or window focus.
 3. **Visual fallback**: When an app does not expose accessibility elements, the agent can capture a window screenshot (`desktop_gui_screenshot`) or request a `--headed` coordinate click.
 

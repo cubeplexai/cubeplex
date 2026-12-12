@@ -8,7 +8,7 @@ description: 通过受本地策略保护的 Local Bridge，将 macOS 或 Windows
 
 CubePlex 桌面客户端通过主动出站的加密 WebSocket 反向通道（**Local Bridge**），将你的本地设备安全连接到 **CubePlex Cloud** 或**自托管 CubePlex 服务器**。
 
-Agent Harness、对话历史、记忆、Skills 与审批流始终运行在服务端；在每次发送消息时，你可以在输入框工具栏按轮选择使用 **Cloud Sandbox** 或 **This Mac**（已配对的本地设备）执行工具。
+Agent Harness、对话历史、记忆、Skills 与审批流始终运行在服务端；在每次发送消息时，你可以在输入框工具栏按轮选择使用 **Cloud Sandbox** 或 **This Mac / This PC**（已配对的本地设备）执行工具。
 
 ## 设备配对与登录
 
@@ -21,7 +21,7 @@ Agent Harness、对话历史、记忆、Skills 与审批流始终运行在服务
 
 Local Bridge 的所有安全边界均在桌面端本地强制执行：
 
-- **授权目录白名单**：Agent 只能访问你在右侧 **This Mac** 面板中显式授权的目录（`+ Add Folder`）。任何通过 `../` 或符号链接逃逸授权目录的路径都会被无条件拒绝（`PATH_OUT_OF_SCOPE`）。
+- **授权目录白名单**：Agent 只能访问你在右侧 **This Mac / This PC** 面板中显式授权的目录（`+ Add Folder`）。任何通过 `../` 或符号链接逃逸授权目录的路径都会被无条件拒绝（`PATH_OUT_OF_SCOPE`）。
 - **敏感路径黑名单**：`~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.kube`、macOS Keychains 以及浏览器配置目录即使在 `Full auto` 模式下也无条件禁止访问（`SENSITIVE_PATH_DENIED`）。
 - **审批模式**：
   - `Ask`（默认）：L0 只读操作自动放行；L1 文件修改与 L2 Shell 命令需要确认。
