@@ -194,7 +194,8 @@ export class PolicyEngine {
       !rawPath ||
       rawPath.includes('\0') ||
       rawPath.startsWith('\\\\') ||
-      rawPath.startsWith('//')
+      rawPath.startsWith('//') ||
+      (this.platform === 'win32' && isUnsafeWindowsPath(rawPath))
     ) {
       throw new Error('Invalid root directory path')
     }
@@ -310,6 +311,16 @@ export class PolicyEngine {
         riskLevel,
         denyCode: 'INVALID_PATH',
         reason: 'Unable to resolve canonical path',
+      }
+    }
+
+    if (this.platform === 'win32' && isUnsafeWindowsPath(canonical)) {
+      return {
+        allowed: false,
+        requiresApproval: false,
+        riskLevel,
+        denyCode: 'INVALID_PATH',
+        reason: 'Resolved Windows path is unsafe',
       }
     }
 

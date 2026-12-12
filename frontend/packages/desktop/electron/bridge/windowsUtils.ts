@@ -1,6 +1,7 @@
 import path from 'node:path'
 
-const WINDOWS_RESERVED_BASENAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i
+const WINDOWS_RESERVED_BASENAME_RE =
+  /^(con|prn|aux|nul|conin\$|conout\$|com[1-9]|lpt[1-9])(\..*)?$/i
 
 export const BLOCKED_WINDOWS_ENV_KEYS = new Set([
   'COMSPEC',
@@ -11,21 +12,37 @@ export const BLOCKED_WINDOWS_ENV_KEYS = new Set([
   'USERPROFILE',
   'APPDATA',
   'LOCALAPPDATA',
+  'HOMEDRIVE',
+  'HOMEPATH',
+  'COR_ENABLE_PROFILING',
+  'COR_PROFILER',
+  'COR_PROFILER_PATH',
+  'DOTNET_STARTUP_HOOKS',
 ])
+
+export function isBlockedWindowsEnvKey(upperKey: string): boolean {
+  return BLOCKED_WINDOWS_ENV_KEYS.has(upperKey) || upperKey.startsWith('COMPLUS_')
+}
 
 /**
  * Returns true if a path uses Windows UNC/device prefixes (`\\?\`, `\\.\`, `\\server\`),
- * Alternate Data Streams (`file.txt:stream`), or reserved DOS device names (`CON`, `NUL`, etc.).
+ * drive-relative paths (`C:foo`), Alternate Data Streams (`file.txt:stream`), or reserved
+ * DOS/console device names (`CON`, `NUL`, `CONIN$`, `CONOUT$`, `COM1`..`COM9`, `LPT1`..`LPT9`).
  */
 export function isUnsafeWindowsPath(rawPath: string): boolean {
   if (!rawPath || rawPath.includes('\0')) return true
   if (rawPath.startsWith('\\\\') || rawPath.startsWith('//')) return true
 
-  // Check Alternate Data Streams: colon allowed only at drive-letter index 1 (e.g. C:\...).
+  // Check Alternate Data Streams and drive-relative paths:
+  // colon is allowed only at index 1 as `<Drive>:\` or `<Drive>:/`.
   const colonIdx = rawPath.indexOf(':')
   if (colonIdx !== -1) {
-    const isDrivePrefix = colonIdx === 1 && /^[A-Za-z]$/.test(rawPath[0])
-    if (!isDrivePrefix || rawPath.indexOf(':', 2) !== -1) {
+    const isDriveRooted =
+      colonIdx === 1 &&
+      /^[A-Za-z]$/.test(rawPath[0]) &&
+      rawPath.length >= 3 &&
+      (rawPath[2] === '\\' || rawPath[2] === '/')
+    if (!isDriveRooted || rawPath.indexOf(':', 2) !== -1) {
       return true
     }
   }
@@ -34,23 +51,21 @@ export function isUnsafeWindowsPath(rawPath: string): boolean {
   for (let i = 0; i < segments.length; i += 1) {
     const seg = segments[i]
     if (i === 0 && /^[A-Za-z]:$/.test(seg)) continue
-    if (WINDOWS_RESERVED_BASENAME_RE.test(seg.trim())) {
+    const normalized = seg.trim().replace(/[. ]+$/, '')
+    if (WINDOWS_RESERVED_BASENAME_RE.test(normalized)) {
       return true
     }
   }
   return false
 }
 
-export function buildWindowsSensitivePaths(homeDir: string): string[] {
-  return [
-    path.win32.join(homeDir, 'AppData', 'Roaming', 'Microsoft', 'Protect'),
-    path.win32.join(homeDir, 'AppData', 'Roaming', 'Microsoft', 'Credentials'),
-    path.win32.join(homeDir, 'AppData', 'Local', 'Microsoft', 'Credentials'),
-    path.win32.join(homeDir, 'AppData', 'Local', 'Google', 'Chrome', 'User Data'),
-    path.win32.join(homeDir, 'AppData', 'Local', 'Microsoft', 'Edge', 'User Data'),
-    path.win32.join(homeDir, 'AppData', 'Roaming', 'Mozilla', 'Firefox', 'Profiles'),
-    path.win32.join(homeDir, 'NTUSER.DAT'),
-  ]
+export function resolveWindowsSystemBinary(
+  relativeUnderSystem32: string,
+  fallback: string,
+): string {
+  const sysRoot = process.env.SystemRoot || process.env.WINDIR
+  if (!sysRoot) return fallback
+  return path.win32.join(sysRoot, 'System32', relativeUnderSystem32)
 }
 
 export function buildWindowsShellArgs(command: string): string[] {

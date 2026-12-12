@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: 'Publish artifacts to GitHub Release'
+        description: 'Publish artifacts to GitHub Release (requires tag ref)'
         required: false
         default: 'false'
 
@@ -55,13 +55,7 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          if [ "${{ github.event_name }}" = "push" ] || [ "${{ inputs.publish }}" = "true" ]; then
-            pnpm exec electron-builder --mac --${{ matrix.arch }} --publish always
-          else
-            pnpm exec electron-builder --mac --${{ matrix.arch }} --publish never
-          fi
+        run: pnpm dlx electron-builder@25.1.8 --mac --${{ matrix.arch }} --publish never
 
       - name: Upload macOS build artifacts
         uses: actions/upload-artifact@v4
@@ -71,7 +65,6 @@ jobs:
             frontend/packages/desktop/release/*.dmg
             frontend/packages/desktop/release/*.zip
             frontend/packages/desktop/release/latest-mac.yml
-          if-no-files-found: warn
 
   build-windows:
     name: Build Windows (${{ matrix.arch }})
@@ -111,13 +104,7 @@ jobs:
         env:
           CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          if ("${{ github.event_name }}" -eq "push" -or "${{ inputs.publish }}" -eq "true") {
-            pnpm exec electron-builder --win --${{ matrix.arch }} --publish always
-          } else {
-            pnpm exec electron-builder --win --${{ matrix.arch }} --publish never
-          }
+        run: pnpm dlx electron-builder@25.1.8 --win --${{ matrix.arch }} --publish never
 
       - name: Upload Windows build artifacts
         uses: actions/upload-artifact@v4
@@ -126,4 +113,27 @@ jobs:
           path: |
             frontend/packages/desktop/release/*.exe
             frontend/packages/desktop/release/latest.yml
-          if-no-files-found: warn
+
+  publish-release:
+    name: Publish Desktop GitHub Release
+    needs: [build-macos, build-windows]
+    if: startsWith(github.ref, 'refs/tags/desktop-v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist-artifacts
+
+      - name: Publish artifacts to ${{ github.ref_name }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p release-files
+          find dist-artifacts -type f \( -name '*.dmg' -o -name '*.zip' -o -name '*.exe' \) -exec cp {} release-files/ \;
+          if gh release view "${{ github.ref_name }}" >/dev/null 2>&1; then
+            gh release upload "${{ github.ref_name }}" release-files/* --clobber
+          else
+            gh release create "${{ github.ref_name }}" release-files/* \
+              --title "CubePlex Desktop ${{ github.ref_name }}" \
+              --generate-notes
+          fi

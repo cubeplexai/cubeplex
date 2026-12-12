@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { Cloud, Laptop, PanelRight, Send, Shield, Square } from 'lucide-react'
 import { getTextContent, type ExecutionTargetType, type Message } from '@cubeplex/core'
+import type { DesktopPlatform } from '@shared/types'
 
 export type ApprovalMode = 'ask' | 'trust_session' | 'full_auto'
 
@@ -14,6 +15,7 @@ interface ChatWorkbenchProps {
   approvalMode: ApprovalMode
   onChangeApprovalMode: (mode: ApprovalMode) => void
   hasLocalDevice: boolean
+  platform: DesktopPlatform
   rightPanelOpen: boolean
   onToggleRightPanel: () => void
   onSend: (content: string) => Promise<boolean>
@@ -30,6 +32,7 @@ export function ChatWorkbench({
   approvalMode,
   onChangeApprovalMode,
   hasLocalDevice,
+  platform,
   rightPanelOpen,
   onToggleRightPanel,
   onSend,
@@ -77,7 +80,8 @@ export function ChatWorkbench({
             <div className="py-20 text-center">
               <p className="text-base font-medium text-foreground">Ready when you are</p>
               <p className="mt-1 text-xs text-muted-foreground">
-                Choose This Mac or Cloud Sandbox per turn in the composer bar below.
+                Choose {platform === 'windows' ? 'This PC' : 'This Mac'} or Cloud Sandbox per turn
+                in the composer bar below.
               </p>
             </div>
           ) : (
@@ -139,7 +143,7 @@ export function ChatWorkbench({
                   }`}
                 >
                   <Laptop className="size-3" />
-                  <span>This Mac</span>
+                  <span>{platform === 'windows' ? 'This PC' : 'This Mac'}</span>
                 </button>
                 <button
                   type="button"

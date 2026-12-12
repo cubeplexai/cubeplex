@@ -27,6 +27,8 @@ win:
     - target: nsis
       arch:
         - x64
+        - arm64
 nsis:
   oneClick: false
   allowToChangeInstallationDirectory: true
+  artifactName: '${productName}-${version}-${arch}-Setup.${ext}'
