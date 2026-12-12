@@ -83,6 +83,7 @@ class ConversationShareRepository:
         user_id: str,
         *,
         workspace_id: str | None = None,
+        org_id: str | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[list[ConversationShare], int]:
@@ -92,6 +93,10 @@ class ConversationShareRepository:
         if workspace_id is not None:
             base = base.where(
                 ConversationShare.workspace_id == workspace_id,  # type: ignore[arg-type]
+            )
+        if org_id is not None:
+            base = base.where(
+                ConversationShare.org_id == org_id,  # type: ignore[arg-type]
             )
         stmt = (
             base.order_by(desc(ConversationShare.created_at))  # type: ignore[arg-type]
@@ -111,11 +116,19 @@ class ConversationShareRepository:
             count_base = count_base.where(
                 ConversationShare.workspace_id == workspace_id,  # type: ignore[arg-type]
             )
+        if org_id is not None:
+            count_base = count_base.where(
+                ConversationShare.org_id == org_id,  # type: ignore[arg-type]
+            )
         total: int = (await self.session.execute(count_base)).scalar_one()
         return items, total
 
     async def list_by_conversation(
-        self, conversation_id: str, user_id: str | None
+        self,
+        conversation_id: str,
+        user_id: str | None,
+        *,
+        org_id: str | None = None,
     ) -> list[ConversationShare]:
         """List shares on a conversation.
 
@@ -130,6 +143,8 @@ class ConversationShareRepository:
         ]
         if user_id is not None:
             clauses.append(cast(Any, ConversationShare.creator_user_id) == user_id)
+        if org_id is not None:
+            clauses.append(cast(Any, ConversationShare.org_id) == org_id)
         stmt = (
             select(ConversationShare).where(*clauses).order_by(desc(ConversationShare.created_at))  # type: ignore[arg-type]
         )

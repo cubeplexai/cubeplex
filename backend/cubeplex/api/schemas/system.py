@@ -24,3 +24,7 @@ class SystemInfoResponse(BaseModel):
     # served from somewhere other than the API (local dev is :3000 vs :8000), and
     # a redirect_uri the IdP does not recognise fails the login.
     public_base_url: str = ""
+    # Desktop client capability probe: indicates whether this server supports
+    # desktop PKCE auth / Local Bridge and optional minimum desktop version.
+    desktop_bridge_enabled: bool = True
+    min_desktop_version: str | None = None

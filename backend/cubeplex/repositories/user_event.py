@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from sqlalchemy import collate
+from sqlalchemy import collate, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from cubeplex.models.user_event import UserEvent
+from cubeplex.models.workspace import Workspace
 
 
 class UserEventRepository:
@@ -26,8 +27,17 @@ class UserEventRepository:
         *,
         since_id: str | None,
         limit: int = 100,
+        org_id: str | None = None,
     ) -> list[UserEvent]:
         stmt = select(UserEvent).where(UserEvent.user_id == user_id)
+        if org_id is not None:
+            org_ws = select(Workspace.id).where(Workspace.org_id == org_id)
+            stmt = stmt.where(
+                or_(
+                    UserEvent.workspace_id.is_(None),  # type: ignore[union-attr]
+                    UserEvent.workspace_id.in_(org_ws),  # type: ignore[union-attr]
+                )
+            )
         if since_id is not None:
             # COLLATE "C": force byte-order comparison. Default locale-aware
             # collations (e.g. en_US.UTF-8) can put lowercase 's' < uppercase
@@ -49,6 +59,7 @@ class UserEventRepository:
         *,
         after_id: str | None = None,
         limit: int = 200,
+        org_id: str | None = None,
     ) -> list[UserEvent]:
         """Return unread events for this user in collated-id order.
 
@@ -69,6 +80,14 @@ class UserEventRepository:
             UserEvent.user_id == user_id,
             UserEvent.read_at.is_(None),  # type: ignore[union-attr]
         )
+        if org_id is not None:
+            org_ws = select(Workspace.id).where(Workspace.org_id == org_id)
+            stmt = stmt.where(
+                or_(
+                    UserEvent.workspace_id.is_(None),  # type: ignore[union-attr]
+                    UserEvent.workspace_id.in_(org_ws),  # type: ignore[union-attr]
+                )
+            )
         if after_id is not None:
             # COLLATE "C": same reason as list_for_user — force byte-order
             # comparison so our base62 IDs paginate in temporal order.
@@ -77,11 +96,25 @@ class UserEventRepository:
         result = await self.session.execute(stmt)
         return list(result.scalars().all())
 
-    async def mark_read(self, ev_id: str, user_id: str) -> UserEvent | None:
+    async def mark_read(
+        self,
+        ev_id: str,
+        user_id: str,
+        *,
+        org_id: str | None = None,
+    ) -> UserEvent | None:
         stmt = select(UserEvent).where(UserEvent.id == ev_id, UserEvent.user_id == user_id)
         row = (await self.session.execute(stmt)).scalars().first()
         if row is None:
             return None
+        if org_id is not None and row.workspace_id is not None:
+            ws_org_id = (
+                await self.session.execute(
+                    select(Workspace.org_id).where(Workspace.id == row.workspace_id)
+                )
+            ).scalar_one_or_none()
+            if ws_org_id != org_id:
+                raise PermissionError("Desktop session is scoped to a different organization")
         row.read_at = datetime.now(UTC)
         await self.session.flush()
         return row

@@ -132,6 +132,11 @@ async def remove_org_member(
                 ).revoke_actor_access(actor_user_id=user_id, now=now),
             )
         )
+    from cubeplex.repositories.desktop import DesktopAuthRepository
+
+    await DesktopAuthRepository(session).revoke_user_org_desktop_access(
+        user_id=user_id, org_id=org_id
+    )
     await om_repo.revoke(user_id=user_id, org_id=org_id)
     await session.commit()
     for workspace_id, revoked in revocations:

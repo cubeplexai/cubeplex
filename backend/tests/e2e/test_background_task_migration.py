@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest_asyncio
@@ -42,6 +43,42 @@ from tests.e2e.conftest import (
     DEFAULT_WS_ID,
     _ensure_default_user_and_membership,
 )
+
+
+async def _insert_legacy_conversation(
+    db_session: AsyncSession,
+    *,
+    org_id: str,
+    workspace_id: str,
+    creator_user_id: str,
+    title: str,
+    execution_generation: int = 0,
+) -> SimpleNamespace:
+    """Insert a conversation row compatible with schema revision 76a2d219d682."""
+    conv_id = f"conv_{uuid4().hex[:14]}"
+    now = datetime.now(UTC)
+    await db_session.execute(
+        text(
+            "INSERT INTO conversations ("
+            "id, org_id, workspace_id, creator_user_id, title, "
+            "has_messages, is_pinned, is_group_chat, reasoning, attributes, "
+            "execution_generation, created_at, updated_at"
+            ") VALUES ("
+            ":id, :org_id, :workspace_id, :creator_user_id, :title, "
+            "false, false, false, '{}'::json, '{}'::json, :execution_generation, :now, :now"
+            ")"
+        ),
+        {
+            "id": conv_id,
+            "org_id": org_id,
+            "workspace_id": workspace_id,
+            "creator_user_id": creator_user_id,
+            "title": title,
+            "execution_generation": execution_generation,
+            "now": now,
+        },
+    )
+    return SimpleNamespace(id=conv_id)
 
 
 def _migrate(target: str, *, downgrade: bool = False) -> None:
@@ -147,14 +184,13 @@ async def test_expand_preserves_legacy_handles_notices_and_unknown_instance(
             "now": now,
         },
     )
-    conv = Conversation(
+    conv = await _insert_legacy_conversation(
+        db_session,
         org_id=DEFAULT_ORG_ID,
         workspace_id=DEFAULT_WS_ID,
         creator_user_id=user.id,
         title="legacy lifecycle migration evidence",
     )
-    db_session.add(conv)
-    await db_session.flush()
     sandbox = UserSandbox(
         org_id=DEFAULT_ORG_ID,
         workspace_id=DEFAULT_WS_ID,
@@ -251,14 +287,13 @@ async def test_legacy_backfill_is_idempotent_and_does_not_reinterpret_monitors(
     user = (
         await db_session.execute(select(User).where(col(User.email) == DEFAULT_TEST_EMAIL))
     ).scalar_one()
-    conv = Conversation(
+    conv = await _insert_legacy_conversation(
+        db_session,
         org_id=DEFAULT_ORG_ID,
         workspace_id=DEFAULT_WS_ID,
         creator_user_id=user.id,
         title="legacy task backfill",
     )
-    db_session.add(conv)
-    await db_session.flush()
     sandbox = UserSandbox(
         org_id=DEFAULT_ORG_ID,
         workspace_id=DEFAULT_WS_ID,
@@ -682,15 +717,14 @@ async def test_legacy_backfill_preserves_original_execution_generation(
     user = (
         await db_session.execute(select(User).where(col(User.email) == DEFAULT_TEST_EMAIL))
     ).scalar_one()
-    conv = Conversation(
+    conv = await _insert_legacy_conversation(
+        db_session,
         org_id=DEFAULT_ORG_ID,
         workspace_id=DEFAULT_WS_ID,
         creator_user_id=user.id,
         title="reopened legacy generation",
         execution_generation=1,
     )
-    db_session.add(conv)
-    await db_session.flush()
     sandbox = UserSandbox(
         org_id=DEFAULT_ORG_ID,
         workspace_id=DEFAULT_WS_ID,
@@ -782,14 +816,13 @@ async def test_legacy_backfill_keeps_command_cancellation_evidence_local(
     user = (
         await db_session.execute(select(User).where(col(User.email) == DEFAULT_TEST_EMAIL))
     ).scalar_one()
-    conv = Conversation(
+    conv = await _insert_legacy_conversation(
+        db_session,
         org_id=DEFAULT_ORG_ID,
         workspace_id=DEFAULT_WS_ID,
         creator_user_id=user.id,
         title="legacy command-local cancellation",
     )
-    db_session.add(conv)
-    await db_session.flush()
     sandbox = UserSandbox(
         org_id=DEFAULT_ORG_ID,
         workspace_id=DEFAULT_WS_ID,

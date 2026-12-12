@@ -32,4 +32,6 @@ async def get_system_info(
         edition=get_edition(),
         features=get_features(),
         public_base_url=str(config.get("public_base_url", "")).rstrip("/"),
+        desktop_bridge_enabled=bool(config.get("desktop.bridge_enabled", True)),
+        min_desktop_version=config.get("desktop.min_version", None),
     )

@@ -15,9 +15,9 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from cubeplex.auth.dependencies import current_active_user
+from cubeplex.auth.dependencies import current_active_user, get_desktop_org_id
 from cubeplex.db import get_session
-from cubeplex.models import Membership, OrganizationMembership, User
+from cubeplex.models import Membership, OrganizationMembership, User, Workspace
 from cubeplex.sandbox.scope import WorkspaceSandboxMode
 
 router = APIRouter(prefix="/onboarding", tags=["onboarding"])
@@ -61,31 +61,33 @@ async def complete_onboarding(
     )
     from cubeplex.auth.users import _bootstrap_org_and_workspace, _bootstrap_workspace_in_org
 
+    desktop_org_id = get_desktop_org_id()
+
     # Any org membership?
-    org_rows = (
-        (
-            await session.execute(
-                select(OrganizationMembership).where(
-                    OrganizationMembership.user_id == user.id  # type: ignore[arg-type]
-                )
-            )
-        )
-        .scalars()
-        .all()
+    org_stmt = select(OrganizationMembership).where(
+        OrganizationMembership.user_id == user.id  # type: ignore[arg-type]
     )
+    if desktop_org_id is not None:
+        org_stmt = org_stmt.where(OrganizationMembership.org_id == desktop_org_id)  # type: ignore[arg-type]
+    org_rows = (await session.execute(org_stmt)).scalars().all()
+
     # Any workspace membership?
-    ws_rows = (
-        (
-            await session.execute(
-                select(Membership).where(Membership.user_id == user.id)  # type: ignore[arg-type]
-            )
-        )
-        .scalars()
-        .all()
-    )
+    ws_stmt = select(Membership).where(Membership.user_id == user.id)  # type: ignore[arg-type]
+    if desktop_org_id is not None:
+        ws_stmt = ws_stmt.join(
+            Workspace,
+            Workspace.id == Membership.workspace_id,  # type: ignore[arg-type]
+        ).where(Workspace.org_id == desktop_org_id)  # type: ignore[arg-type]
+    ws_rows = (await session.execute(ws_stmt)).scalars().all()
 
     if ws_rows:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="onboarding_not_required")
+
+    if desktop_org_id is not None and not org_rows:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Desktop session cannot create a new organization",
+        )
 
     try:
         if not org_rows:

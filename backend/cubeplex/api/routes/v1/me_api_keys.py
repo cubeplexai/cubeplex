@@ -14,7 +14,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from cubeplex.auth.dependencies import current_active_user
+from cubeplex.auth.dependencies import current_active_user, get_desktop_org_id
 from cubeplex.db import get_session
 from cubeplex.models import ApiKey, User
 from cubeplex.repositories import ApiKeyRepository
@@ -63,11 +63,20 @@ class ApiKeyCreatedResponse(BaseModel):
     token: str
 
 
+def _forbid_desktop_session() -> None:
+    if get_desktop_org_id() is not None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Personal API keys cannot be managed from an org-scoped desktop session",
+        )
+
+
 @router.get("", response_model=list[ApiKeyListItem])
 async def list_api_keys(
     user: Annotated[User, Depends(current_active_user)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> list[ApiKeyListItem]:
+    _forbid_desktop_session()
     repo = ApiKeyRepository(session)
     keys = await repo.list_by_user(user.id)
     return [
@@ -88,6 +97,7 @@ async def create_api_key(
     body: Annotated[CreateApiKeyRequest, Body()],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> ApiKeyCreatedResponse:
+    _forbid_desktop_session()
     repo = ApiKeyRepository(session)
     existing = await repo.count_by_user(user.id)
     if existing >= MAX_KEYS_PER_USER:
@@ -118,6 +128,7 @@ async def delete_api_key(
     key_id: str,
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> None:
+    _forbid_desktop_session()
     repo = ApiKeyRepository(session)
     deleted = await repo.delete(key_id=key_id, user_id=user.id)
     if not deleted:
