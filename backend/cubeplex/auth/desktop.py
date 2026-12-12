@@ -22,7 +22,7 @@ DESKTOP_ACCESS_TOKEN_TTL_SECONDS = 3600
 DESKTOP_REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 3600
 _PKCE_VERIFIER_RE = re.compile(r"^[A-Za-z0-9._~-]{43,128}$")
 _PKCE_CHALLENGE_RE = re.compile(r"^[A-Za-z0-9_-]{43,128}$")
-_LOOPBACK_REDIRECT_RE = re.compile(r"^http://127\.0\.0\.1:([1-9]\d{3,4})/callback$")
+_LOOPBACK_REDIRECT_RE = re.compile(r"^http://127\.0\.0\.1:([1-9][0-9]{3,4})/callback$")
 
 
 @dataclass(frozen=True)

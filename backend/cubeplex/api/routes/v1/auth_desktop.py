@@ -111,11 +111,18 @@ async def _resolve_desktop_org_id(
 
 @router.post("/authorize", response_model=DesktopAuthorizeOut)
 async def authorize_desktop(
+    request: Request,
     body: DesktopAuthorizeIn,
     user: Annotated[User, Depends(current_active_user)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> DesktopAuthorizeOut:
     """Issue a 60s single-use PKCE authorization code for an already-authenticated browser user."""
+    auth_header = request.headers.get("authorization") or request.headers.get("Authorization")
+    if auth_header and auth_header.lower().startswith("bearer "):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Browser cookie session required to authorize desktop client",
+        )
     if not validate_desktop_redirect_uri(body.redirect_uri):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -234,7 +241,12 @@ async def refresh_desktop_token(
     del request
     repo = DesktopAuthRepository(session)
     result = await repo.rotate_refresh_token(body.refresh_token)
-    if result.status != "ok" or result.session is None or result.device is None:
+    if (
+        result.status != "ok"
+        or result.session is None
+        or result.device is None
+        or result.new_refresh_token is None
+    ):
         # Persist revocation on replay/revoked-device/inactive-user before returning 401.
         await session.commit()
         detail = (
@@ -245,7 +257,6 @@ async def refresh_desktop_token(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail)
 
     await session.commit()
-    assert result.new_refresh_token is not None
     access_token, expires_in = mint_desktop_access_token(
         user_id=result.session.user_id,
         org_id=result.session.org_id,

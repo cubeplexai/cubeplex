@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import secrets
 from urllib.parse import parse_qs, urlparse
 
@@ -327,3 +328,148 @@ async def test_authorize_rejects_disallowed_redirect_uri(
         },
     )
     assert resp.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_concurrent_refresh_race_cannot_double_rotate(
+    async_client: httpx.AsyncClient,
+) -> None:
+    """Two simultaneous /refresh requests with the same token must never both succeed."""
+    tokens = await _issue_desktop_tokens(async_client)
+    refresh1 = str(tokens["refresh_token"])
+
+    async def _do_refresh() -> httpx.Response:
+        async with httpx.AsyncClient(
+            transport=async_client._transport,  # type: ignore[attr-defined]
+            base_url=async_client.base_url,
+        ) as client:
+            return await client.post(
+                "/api/v1/auth/desktop/refresh",
+                json={"refresh_token": refresh1},
+            )
+
+    r_a, r_b = await asyncio.gather(_do_refresh(), _do_refresh())
+    statuses = sorted([r_a.status_code, r_b.status_code])
+    assert statuses == [200, 401], (r_a.status_code, r_b.status_code)
+
+
+@pytest.mark.asyncio
+async def test_remove_org_member_revokes_desktop_tokens(
+    async_client: httpx.AsyncClient,
+) -> None:
+    from tests.e2e.helpers import csrf_cookie_name
+
+    email = f"desktop-rm-{secrets.token_hex(6)}@example.com"
+    password = "StrongPassword123!"
+
+    async with httpx.AsyncClient(
+        transport=async_client._transport,  # type: ignore[attr-defined]
+        base_url=async_client.base_url,
+    ) as member_client:
+        reg = await member_client.post(
+            "/api/v1/auth/register", json={"email": email, "password": password}
+        )
+        assert reg.status_code == 201, reg.text
+        member_id = reg.json()["id"]
+
+        await member_client.get("/api/v1/auth/me")
+        csrf_name = csrf_cookie_name()
+        csrf = member_client.cookies.get(csrf_name) or ""
+        login = await member_client.post(
+            "/api/v1/auth/login",
+            data={"username": email, "password": password},
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert login.status_code in (200, 204), login.text
+        member_client.headers["X-CSRF-Token"] = member_client.cookies.get(csrf_name) or csrf
+
+        inv = await async_client.post(
+            "/api/v1/admin/orgs/invites",
+            json={"email": email, "role": "member"},
+        )
+        assert inv.status_code in (200, 201), inv.text
+        acc = await member_client.post(
+            "/api/v1/orgs/invites/accept",
+            json={"token": inv.json()["token"]},
+        )
+        assert acc.status_code == 200, acc.text
+
+        tokens = await _issue_desktop_tokens(member_client)
+        access = str(tokens["access_token"])
+        refresh = str(tokens["refresh_token"])
+
+    # Admin removes member from the org.
+    rm = await async_client.delete(f"/api/v1/admin/members/{member_id}")
+    assert rm.status_code == 200, rm.text
+
+    # Both the member's desktop Bearer JWT and refresh token must immediately fail with 401.
+    async with httpx.AsyncClient(
+        transport=async_client._transport,  # type: ignore[attr-defined]
+        base_url=async_client.base_url,
+    ) as public_client:
+        me = await public_client.get(
+            "/api/v1/auth/me", headers={"Authorization": f"Bearer {access}"}
+        )
+        assert me.status_code == 401
+        ref = await public_client.post(
+            "/api/v1/auth/desktop/refresh", json={"refresh_token": refresh}
+        )
+        assert ref.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_authorize_rejects_desktop_bearer_and_redirect_mismatch(
+    async_client: httpx.AsyncClient,
+) -> None:
+    tokens = await _issue_desktop_tokens(async_client)
+    access = str(tokens["access_token"])
+    verifier = secrets.token_urlsafe(48)
+    challenge = compute_pkce_s256(verifier)
+
+    # Desktop Bearer token must not be allowed to mint new PKCE authorization codes.
+    async with httpx.AsyncClient(
+        transport=async_client._transport,  # type: ignore[attr-defined]
+        base_url=async_client.base_url,
+        headers={"Authorization": f"Bearer {access}"},
+    ) as desktop_client:
+        resp = await desktop_client.post(
+            "/api/v1/auth/desktop/authorize",
+            json={
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "redirect_uri": "cubeplex://auth/callback",
+                "state": "s",
+            },
+        )
+        assert resp.status_code == 403
+
+    # redirect_uri mismatch between /authorize and /token must return 401.
+    auth_resp = await async_client.post(
+        "/api/v1/auth/desktop/authorize",
+        json={
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "redirect_uri": "cubeplex://auth/callback",
+            "state": "s",
+        },
+    )
+    assert auth_resp.status_code == 200
+    code = parse_qs(urlparse(auth_resp.json()["redirect_url"]).query)["code"][0]
+    async with httpx.AsyncClient(
+        transport=async_client._transport,  # type: ignore[attr-defined]
+        base_url=async_client.base_url,
+    ) as public_client:
+        tok = await public_client.post(
+            "/api/v1/auth/desktop/token",
+            json={
+                "grant_type": "authorization_code",
+                "code": code,
+                "code_verifier": verifier,
+                "redirect_uri": "http://127.0.0.1:49210/callback",
+                "device_name": "MacBook Pro",
+                "platform": "macos",
+                "arch": "arm64",
+                "app_version": "0.12.0",
+            },
+        )
+        assert tok.status_code == 401

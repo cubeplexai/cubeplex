@@ -8,6 +8,7 @@ from typing import Literal
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import col
 
 from cubeplex.auth.desktop import (
     DESKTOP_AUTH_CODE_TTL_SECONDS,
@@ -170,26 +171,33 @@ class DesktopAuthRepository:
         now = datetime.now(UTC)
         token_hash = hash_secret_token(raw_refresh_token)
 
-        tok_lookup = select(DesktopRefreshToken).where(
-            DesktopRefreshToken.token_hash == token_hash  # type: ignore[arg-type]
+        # Select scalar session_id only so no DesktopRefreshToken ORM entity enters
+        # identity_map before we acquire FOR UPDATE on DesktopSession.
+        tok_lookup = select(col(DesktopRefreshToken.session_id)).where(
+            col(DesktopRefreshToken.token_hash) == token_hash
         )
-        found_tok = (await self._session.execute(tok_lookup)).scalar_one_or_none()
-        if found_tok is None:
+        session_id = (await self._session.execute(tok_lookup)).scalar_one_or_none()
+        if session_id is None:
             return RefreshRotationResult(status="invalid")
 
         # Lock the parent DesktopSession to serialize concurrent refresh attempts in this family.
         sess_stmt = (
-            select(DesktopSession)
-            .where(DesktopSession.id == found_tok.session_id)  # type: ignore[arg-type]
-            .with_for_update()
+            select(DesktopSession).where(col(DesktopSession.id) == session_id).with_for_update()
         )
         desktop_session = (await self._session.execute(sess_stmt)).scalar_one_or_none()
         if desktop_session is None:
             return RefreshRotationResult(status="invalid")
 
-        token_stmt = select(DesktopRefreshToken).where(
-            DesktopRefreshToken.token_hash == token_hash,  # type: ignore[arg-type]
-            DesktopRefreshToken.session_id == desktop_session.id,  # type: ignore[arg-type]
+        # populate_existing=True guarantees we read post-lock committed state even if
+        # DesktopRefreshToken was already cached in this session's identity_map.
+        token_stmt = (
+            select(DesktopRefreshToken)
+            .where(
+                col(DesktopRefreshToken.token_hash) == token_hash,
+                col(DesktopRefreshToken.session_id) == desktop_session.id,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
         token_row = (await self._session.execute(token_stmt)).scalar_one_or_none()
         if token_row is None:

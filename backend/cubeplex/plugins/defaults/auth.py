@@ -42,10 +42,13 @@ class DefaultAuthProvider:
         auth_header = request.headers.get("authorization") or request.headers.get("Authorization")
         if auth_header:
             scheme, _, raw_token = auth_header.partition(" ")
-            if scheme.lower() == "bearer" and raw_token.strip():
-                # Explicit Bearer credentials must never silently fall back to
-                # a browser cookie session when invalid, expired, or revoked.
-                return await self._authenticate_bearer_token(request, raw_token.strip())
+            if scheme.lower() == "bearer":
+                # Explicit Bearer credentials (including malformed empty Bearer)
+                # must never silently fall back to a browser cookie session.
+                bearer_token = raw_token.strip()
+                if not bearer_token:
+                    return None
+                return await self._authenticate_bearer_token(request, bearer_token)
 
         from fastapi_users_db_sqlalchemy import SQLAlchemyUserDatabase
 
@@ -118,6 +121,7 @@ class DefaultAuthProvider:
                 return None
             request.state.desktop_session_id = claims.session_id
             request.state.desktop_device_id = claims.device_id
+            request.state.desktop_org_id = claims.org_id
             return user
 
     @staticmethod

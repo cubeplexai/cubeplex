@@ -42,6 +42,7 @@ async def optional_current_user(request: Request) -> User | None:
 
 
 async def request_context(
+    request: Request,
     workspace_id: Annotated[str, Path()],
     user: Annotated[User, Depends(current_active_user)],
     session: Annotated[AsyncSession, Depends(get_session)],
@@ -59,6 +60,13 @@ async def request_context(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Workspace '{workspace_id}' not found",
+        )
+
+    desktop_org_id = getattr(request.state, "desktop_org_id", None)
+    if isinstance(desktop_org_id, str) and workspace.org_id != desktop_org_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Desktop session is scoped to a different organization",
         )
 
     mem_repo = MembershipRepository(session)
@@ -185,13 +193,19 @@ async def resolve_current_org_id(user: User, session: AsyncSession) -> str:
 
 
 async def require_org_admin(
+    request: Request,
     user: Annotated[User, Depends(current_active_user)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> User:
     """Require one unambiguous org-level admin or owner membership."""
     from cubeplex.repositories import OrganizationMembershipRepository
 
-    org_id = await resolve_unambiguous_admin_org_id(user, session)
+    desktop_org_id = getattr(request.state, "desktop_org_id", None)
+    org_id = (
+        desktop_org_id
+        if isinstance(desktop_org_id, str) and desktop_org_id
+        else await resolve_unambiguous_admin_org_id(user, session)
+    )
     is_admin = await OrganizationMembershipRepository(session).is_admin(
         user_id=user.id, org_id=org_id
     )
