@@ -4502,6 +4502,22 @@ class RunManager:
         except Exception as _exc:
             logger.warning("show_widget unavailable for cubeloop run: {}", _exc)
 
+        # desktop_browser_* — statically attached when this turn targets a
+        # paired Desktop device so the tool prefix stays prompt-cache stable.
+        if ctx.execution_target_type == "desktop_device" and ctx.execution_device_id:
+            _bridge_router = getattr(self._app.state, "desktop_device_router", None)
+            if _bridge_router is not None:
+                from cubeplex.tools.builtin.desktop_browser import make_desktop_browser_tools
+
+                _builtin_tools.extend(
+                    make_desktop_browser_tools(
+                        router=_bridge_router,
+                        device_id=ctx.execution_device_id,
+                        run_id=run_id,
+                        conversation_id=conversation_id,
+                    )
+                )
+
         # create_scheduled_task — per-run DI: org/workspace/user/conversation.
         # Detect IM origin via IMThreadLink on the current conversation so
         # "remind me every morning" inside an IM thread defaults to posting
