@@ -2,13 +2,23 @@
 
 from __future__ import annotations
 
+import base64
+import io
 from typing import Any
 
 import pytest
 from cubeloop.providers.base import ImageContent, TextContent
+from PIL import Image
+from pydantic import ValidationError
 
 from cubeplex.desktop.registry import DesktopBridgeError
 from cubeplex.tools.builtin.desktop_browser import make_desktop_browser_tools
+
+
+def _make_png_b64(width: int = 8, height: int = 8) -> str:
+    buf = io.BytesIO()
+    Image.new("RGB", (width, height), color=(10, 20, 30)).save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
 class _StubRouter:
@@ -44,6 +54,14 @@ class _StubRouter:
         return self.next_result
 
 
+class _StubCapabilities:
+    def __init__(self, image: bool) -> None:
+        self._image = image
+
+    def supports_image(self) -> bool:
+        return self._image
+
+
 @pytest.mark.asyncio
 async def test_desktop_browser_tools_order_dispatch_and_errors() -> None:
     router = _StubRouter()
@@ -52,6 +70,7 @@ async def test_desktop_browser_tools_order_dispatch_and_errors() -> None:
         device_id="ddev-1",
         run_id="run-1",
         conversation_id="conv-1",
+        capabilities=_StubCapabilities(True),  # type: ignore[arg-type]
     )
     names = [t.name for t in tools]
     assert names == [
@@ -83,16 +102,28 @@ async def test_desktop_browser_tools_order_dispatch_and_errors() -> None:
     assert router.calls[-1]["method"] == "snapshot"
     assert router.calls[-1]["params"] == {"tab_id": "tab-1"}
 
-    # Screenshot returns ImageContent.
+    # Missing yamlSnapshot returns is_error=True.
+    router.next_result = {}
+    bad_snap = await by_name["desktop_browser_snapshot"].execute("tc-1b", snap_args)
+    assert bad_snap.is_error is True
+
+    # Screenshot decodes, normalizes to JPEG, and returns ImageContent.
     router.next_result = {
-        "image_b64": "iVBORw0KGgo=",
+        "image_b64": _make_png_b64(),
         "mime_type": "image/png",
         "url": "https://example.com",
     }
     shot_args = by_name["desktop_browser_screenshot"].parameters()
     shot_res = await by_name["desktop_browser_screenshot"].execute("tc-2", shot_args)
+    assert not shot_res.is_error
     assert isinstance(shot_res.content[0], ImageContent)
-    assert shot_res.content[0].source == "iVBORw0KGgo="
+    assert shot_res.content[0].media_type == "image/jpeg"
+    assert len(shot_res.content[0].source) > 10
+
+    # Malformed base64 / data URI prefix returns is_error=True.
+    router.next_result = {"image_b64": "data:image/png;base64,abc", "mime_type": "image/png"}
+    bad_shot = await by_name["desktop_browser_screenshot"].execute("tc-2b", shot_args)
+    assert bad_shot.is_error is True
 
     # Unauthorized tab error surfaces cleanly as is_error=True without raising.
     router.next_error = DesktopBridgeError("TAB_NOT_AUTHORIZED", "Tab not approved by user")
@@ -101,3 +132,33 @@ async def test_desktop_browser_tools_order_dispatch_and_errors() -> None:
     assert err_res.is_error is True
     assert isinstance(err_res.content[0], TextContent)
     assert "[TAB_NOT_AUTHORIZED]" in err_res.content[0].text
+
+
+@pytest.mark.asyncio
+async def test_desktop_browser_validation_and_image_capability_gate() -> None:
+    router = _StubRouter()
+    tools = make_desktop_browser_tools(
+        router=router,  # type: ignore[arg-type]
+        device_id="ddev-1",
+        run_id="run-1",
+        conversation_id="conv-1",
+        capabilities=_StubCapabilities(False),  # type: ignore[arg-type]
+    )
+    by_name = {t.name: t for t in tools}
+
+    # Unsafe schemes rejected by Pydantic schema.
+    with pytest.raises(ValidationError):
+        by_name["desktop_browser_open_tab"].parameters(url="file:///etc/passwd")
+    with pytest.raises(ValidationError):
+        by_name["desktop_browser_navigate"].parameters(url="javascript:alert(1)")
+    with pytest.raises(ValidationError):
+        by_name["desktop_browser_click"].parameters(ref="   ", tab_id="tab-1")
+    with pytest.raises(ValidationError):
+        by_name["desktop_browser_snapshot"].parameters(tab_id="   ")
+
+    # Non-vision model gets clear error without calling RPC.
+    shot_res = await by_name["desktop_browser_screenshot"].execute(
+        "tc-no-img", by_name["desktop_browser_screenshot"].parameters()
+    )
+    assert shot_res.is_error is True
+    assert router.calls == []

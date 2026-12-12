@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import ValidationError
@@ -552,3 +553,278 @@ async def test_run_manager_build_run_sandbox_selects_desktop_bridge() -> None:
     sb = await rm._build_run_sandbox(ctx, run_id="run-99", skill_catalog=None)
     assert isinstance(sb, DesktopBridgeSandbox)
     assert sb.id == "desktop:ddev-abc12345678901"
+
+
+@pytest.mark.asyncio
+async def test_desktop_bridge_sandbox_full_surface() -> None:
+    import base64
+    from datetime import UTC, datetime
+
+    from cubeplex.sandbox.providers.desktop_bridge import _parse_iso_dt
+
+    assert _parse_iso_dt(None).tzinfo == UTC
+    assert _parse_iso_dt("not-a-date").tzinfo == UTC
+    parsed_dt = _parse_iso_dt("2026-12-11T12:00:00Z")
+    assert parsed_dt == datetime(2026, 12, 11, 12, 0, 0, tzinfo=UTC)
+
+    router = _StubRouter()
+    sb = DesktopBridgeSandbox(
+        router=router,  # type: ignore[arg-type]
+        device_id="ddev-full",
+        run_id="run-full",
+        conversation_id="conv-full",
+    )
+
+    started_refs: list[str] = []
+
+    async def _on_started(ref: str) -> None:
+        started_refs.append(ref)
+
+    router.next_result = {
+        "provider_ref": "proc-1",
+        "command_id": "cmd-1",
+        "log_cursor": "0",
+    }
+    handle = await sb.start("echo hi", timeout=10, envs={"FOO": "bar"}, on_started=_on_started)
+    assert handle.provider_ref == "proc-1"
+    assert handle.command_id == "cmd-1"
+    assert started_refs == ["proc-1"]
+
+    router.next_result = {"status": "running", "exit_code": None}
+    obs = await sb.observe(handle)
+    assert obs.status == "running"
+    assert obs.exit_code is None
+
+    router.next_result = {
+        "status": "exited",
+        "exit_code": 0,
+        "new_output": "hi\n",
+        "log_cursor": "3",
+    }
+    polled = await sb.poll(handle)
+    assert polled.status == "exited"
+    assert polled.exit_code == 0
+    assert polled.new_output == "hi\n"
+
+    router.next_result = {"ok": True}
+    await sb.kill(handle)
+
+    router.next_result = {
+        "entries": [
+            {
+                "path": "/ws/a.txt",
+                "name": "a.txt",
+                "is_dir": False,
+                "size": 12,
+                "modified_at": "2026-12-11T12:00:00Z",
+            }
+        ]
+    }
+    entries = await sb.list_dir("/ws")
+    assert len(entries) == 1
+    assert entries[0].name == "a.txt"
+
+    router.next_result = {
+        "path": "/ws/a.txt",
+        "name": "a.txt",
+        "is_dir": False,
+        "size": 12,
+        "modified_at": "2026-12-11T12:00:00Z",
+    }
+    stat = await sb.stat_file("/ws/a.txt")
+    assert stat.size == 12
+
+    router.next_result = {"content": "hello world"}
+    txt = await sb.read_text("/ws/a.txt", max_bytes=1024)
+    assert txt == "hello world"
+
+    router.next_result = {"content_b64": base64.b64encode(b"stream-bytes").decode("ascii")}
+    chunks: list[bytes] = []
+    async with sb.stream_file("/ws/a.txt") as stream:
+        async for chunk in stream:
+            chunks.append(chunk)
+    assert b"".join(chunks) == b"stream-bytes"
+
+    router.is_device_online = AsyncMock(return_value=True)  # type: ignore[attr-defined]
+    assert await sb.is_healthy() is True
+    await sb.close()
+
+
+@pytest.mark.asyncio
+async def test_gateway_ws_auth_keepalive_capabilities_and_eviction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    from datetime import UTC, datetime, timedelta
+
+    from cubeplex.desktop import gateway as gw_mod
+
+    # _extract_bearer_token branches
+    assert gw_mod._extract_bearer_token(_FakeWebSocket({})) is None  # type: ignore[arg-type]
+    assert (
+        gw_mod._extract_bearer_token(_FakeWebSocket({"Authorization": "Basic abc"}))  # type: ignore[arg-type]
+        is None
+    )
+    assert (
+        gw_mod._extract_bearer_token(_FakeWebSocket({"Authorization": "Bearer   "}))  # type: ignore[arg-type]
+        is None
+    )
+    assert (
+        gw_mod._extract_bearer_token(_FakeWebSocket({"Authorization": "Bearer tok-123"}))  # type: ignore[arg-type]
+        == "tok-123"
+    )
+
+    # Unauthenticated WS closes with 4401 immediately.
+    fake_redis = _FakeRedis()
+    router = DesktopDeviceRouter(fake_redis, key_prefix="test")  # type: ignore[arg-type]
+    monkeypatch.setattr(gw_mod, "_authenticate_ws", AsyncMock(return_value=None))
+    ws_unauth = _FakeWebSocket()
+    await gw_mod.handle_desktop_bridge_ws(ws_unauth, router=router)  # type: ignore[arg-type]
+    assert ws_unauth.closed_code == 4401
+
+    # Authenticated session: ping/pong, capabilities.update, bad JSON, rpc.chunk, disconnect eviction.
+    auth_tuple = (
+        "ddev-gw2",
+        "usr-1",
+        "org-1",
+        "dsess-2",
+        datetime.now(UTC) + timedelta(minutes=5),
+    )
+    monkeypatch.setattr(gw_mod, "_authenticate_ws", AsyncMock(return_value=auth_tuple))
+    monkeypatch.setattr(gw_mod, "_validate_active_access", AsyncMock(return_value=True))
+    cap_updates: list[dict[str, Any]] = []
+
+    async def _fake_update_device(device_id: str, **kwargs: Any) -> None:
+        del device_id
+        cap_updates.append(kwargs)
+
+    monkeypatch.setattr(gw_mod, "_update_device_record", _fake_update_device)
+
+    ws = _FakeWebSocket()
+    gw_task = asyncio.create_task(
+        gw_mod.handle_desktop_bridge_ws(ws, router=router)  # type: ignore[arg-type]
+    )
+    await asyncio.sleep(0.02)
+    await ws.inbound.put("not-json")
+    await ws.inbound.put(json.dumps({"type": "ping", "ts": 123}))
+    await ws.inbound.put(json.dumps({"type": "pong", "ts": 123}))
+    await ws.inbound.put(
+        json.dumps(
+            {
+                "type": "capabilities.update",
+                "capabilities": {"fs": True, "shell": True, "browser": True, "gui": False},
+                "authorized_roots": [{"id": "r1", "label": "Proj"}],
+            }
+        )
+    )
+    await asyncio.sleep(0.03)
+    assert any('"type":"pong"' in out or '"type": "pong"' in out for out in ws.outbound)
+    assert any(u.get("capabilities_json") is not None for u in cap_updates)
+
+    # Evict device via router.disconnect_device -> closes WS with 4001.
+    await router.disconnect_device("ddev-gw2", reason="revoked")
+    await asyncio.wait_for(gw_task, timeout=2.0)
+    assert ws.closed_code == 4001
+
+    # Device ID mismatch in hello frame -> closes WS with 4403.
+    ws_mismatch = _FakeWebSocket()
+    gw_task2 = asyncio.create_task(
+        gw_mod.handle_desktop_bridge_ws(ws_mismatch, router=router)  # type: ignore[arg-type]
+    )
+    await asyncio.sleep(0.02)
+    await ws_mismatch.inbound.put(
+        json.dumps(
+            {
+                "type": "hello",
+                "device_id": "ddev-wrong",
+                "app_version": "0.11.0",
+                "platform": "macos",
+                "arch": "arm64",
+            }
+        )
+    )
+    await asyncio.wait_for(gw_task2, timeout=2.0)
+    assert ws_mismatch.closed_code == 4403
+
+
+@pytest.mark.asyncio
+async def test_gateway_ws_keepalive_and_authenticate_branches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+
+    from cubeplex.desktop import gateway as gw_mod
+
+    # _authenticate_ws branches: missing token, bad token, revoked session, valid session.
+    assert await gw_mod._authenticate_ws(_FakeWebSocket({})) is None  # type: ignore[arg-type]
+    monkeypatch.setattr(gw_mod, "decode_desktop_access_token", lambda _t: None)
+    assert (
+        await gw_mod._authenticate_ws(_FakeWebSocket({"Authorization": "Bearer bad"}))  # type: ignore[arg-type]
+        is None
+    )
+    fake_claims = SimpleNamespace(
+        device_id="ddev-auth",
+        user_id="usr-1",
+        org_id="org-1",
+        session_id="dsess-1",
+        expires_at=datetime.now(UTC) + timedelta(minutes=5),
+    )
+    monkeypatch.setattr(gw_mod, "decode_desktop_access_token", lambda _t: fake_claims)
+    monkeypatch.setattr(gw_mod, "_validate_active_access", AsyncMock(return_value=False))
+    assert (
+        await gw_mod._authenticate_ws(_FakeWebSocket({"Authorization": "Bearer rev"}))  # type: ignore[arg-type]
+        is None
+    )
+    monkeypatch.setattr(gw_mod, "_validate_active_access", AsyncMock(return_value=True))
+    authed = await gw_mod._authenticate_ws(_FakeWebSocket({"Authorization": "Bearer ok"}))  # type: ignore[arg-type]
+    assert authed is not None and authed[0] == "ddev-auth"
+
+    # Keepalive loop branches with fast 10ms interval.
+    fake_redis = _FakeRedis()
+    router = DesktopDeviceRouter(fake_redis, key_prefix="test")  # type: ignore[arg-type]
+    monkeypatch.setattr(gw_mod, "KEEPALIVE_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr(gw_mod, "_update_device_record", AsyncMock())
+
+    # 1. Expired token closes with 4401.
+    expired_auth = (
+        "ddev-exp",
+        "usr-1",
+        "org-1",
+        "dsess-exp",
+        datetime.now(UTC) - timedelta(seconds=1),
+    )
+    monkeypatch.setattr(gw_mod, "_authenticate_ws", AsyncMock(return_value=expired_auth))
+    ws_exp = _FakeWebSocket()
+    await asyncio.wait_for(
+        gw_mod.handle_desktop_bridge_ws(ws_exp, router=router),  # type: ignore[arg-type]
+        timeout=2.0,
+    )
+    assert ws_exp.closed_code == 4401
+
+    # 2. Heartbeat timeout (missed_pongs >= 2) closes with 4000.
+    live_auth = (
+        "ddev-hb",
+        "usr-1",
+        "org-1",
+        "dsess-hb",
+        datetime.now(UTC) + timedelta(minutes=5),
+    )
+    monkeypatch.setattr(gw_mod, "_authenticate_ws", AsyncMock(return_value=live_auth))
+    monkeypatch.setattr(gw_mod, "_validate_active_access", AsyncMock(return_value=True))
+    ws_hb = _FakeWebSocket()
+    await asyncio.wait_for(
+        gw_mod.handle_desktop_bridge_ws(ws_hb, router=router),  # type: ignore[arg-type]
+        timeout=2.0,
+    )
+    assert ws_hb.closed_code == 4000
+    assert any('"ping"' in out for out in ws_hb.outbound)
+
+    # 3. Revoked mid-connection closes with 4001.
+    monkeypatch.setattr(gw_mod, "_validate_active_access", AsyncMock(return_value=False))
+    ws_rev = _FakeWebSocket()
+    await asyncio.wait_for(
+        gw_mod.handle_desktop_bridge_ws(ws_rev, router=router),  # type: ignore[arg-type]
+        timeout=2.0,
+    )
+    assert ws_rev.closed_code == 4001

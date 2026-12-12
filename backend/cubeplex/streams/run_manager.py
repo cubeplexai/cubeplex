@@ -4523,6 +4523,7 @@ class RunManager:
                         device_id=ctx.execution_device_id,
                         run_id=run_id,
                         conversation_id=conversation_id,
+                        capabilities=_llm_capabilities,
                     )
                 )
                 _builtin_tools.extend(
