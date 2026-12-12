@@ -265,3 +265,25 @@ async def test_desktop_gui_screenshot_catches_decompression_bomb(
     assert res.is_error is True
     assert isinstance(res.content[0], TextContent)
     assert "[INVALID_RESULT]" in res.content[0].text
+
+
+@pytest.mark.asyncio
+async def test_desktop_gui_snapshot_truncates_oversized_tree() -> None:
+    router = _StubRouter()
+    tools = {
+        t.name: t
+        for t in make_desktop_gui_tools(
+            router=router,  # type: ignore[arg-type]
+            device_id="ddev-1",
+            run_id="run-1",
+            conversation_id="conv-1",
+        )
+    }
+    router.next_result = {"snapshot": "A" * (140 * 1024)}
+    res = await tools["desktop_gui_snapshot"].execute(
+        "tc-big", tools["desktop_gui_snapshot"].parameters()
+    )
+    assert not res.is_error
+    assert isinstance(res.content[0], TextContent)
+    assert "[truncated " in res.content[0].text
+    assert len(res.content[0].text) < 132 * 1024

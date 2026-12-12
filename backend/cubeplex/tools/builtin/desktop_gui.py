@@ -9,6 +9,7 @@ preserve prompt-cache stability.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import json
@@ -29,6 +30,7 @@ _SCREENSHOT_MAX_B64_CHARS = 20 * 1024 * 1024
 _SCREENSHOT_TARGET_LONG_EDGE = 1568
 _SCREENSHOT_JPEG_QUALITY = 85
 _MAX_COORD = 100_000
+_MAX_SNAPSHOT_CHARS = 128 * 1024
 
 
 def _validate_non_blank(raw: str) -> str:
@@ -93,9 +95,8 @@ class _GuiClickArgs(BaseModel):
         default=False,
         description="Use physical cursor fallback only when background accessibility click fails.",
     )
-    app: str | None = Field(default=None, min_length=1, max_length=128, description="Target app.")
 
-    @field_validator("ref", "app")
+    @field_validator("ref")
     @classmethod
     def _check_opt_str(cls, v: str | None) -> str | None:
         return _validate_optional_non_blank(v)
@@ -176,7 +177,18 @@ class _FocusWindowArgs(BaseModel):
         return _validate_optional_non_blank(v)
 
 
-def _format_screenshot_result(result: dict[str, Any]) -> AgentToolResult:
+def _decode_and_resize_screenshot(cleaned_b64: str) -> bytes:
+    raw_bytes = base64.b64decode(cleaned_b64, validate=True)
+    if not raw_bytes:
+        raise ValueError("empty image bytes")
+    return resize_to_long_edge(
+        raw_bytes,
+        target=_SCREENSHOT_TARGET_LONG_EDGE,
+        jpeg_quality=_SCREENSHOT_JPEG_QUALITY,
+    )
+
+
+async def _format_screenshot_result(result: dict[str, Any]) -> AgentToolResult:
     raw_b64 = result.get("image_b64")
     if not isinstance(raw_b64, str) or not raw_b64.strip():
         return AgentToolResult(
@@ -196,14 +208,7 @@ def _format_screenshot_result(result: dict[str, Any]) -> AgentToolResult:
             is_error=True,
         )
     try:
-        raw_bytes = base64.b64decode(cleaned_b64, validate=True)
-        if not raw_bytes:
-            raise ValueError("empty image bytes")
-        normalized_jpeg = resize_to_long_edge(
-            raw_bytes,
-            target=_SCREENSHOT_TARGET_LONG_EDGE,
-            jpeg_quality=_SCREENSHOT_JPEG_QUALITY,
-        )
+        normalized_jpeg = await asyncio.to_thread(_decode_and_resize_screenshot, cleaned_b64)
     except (
         binascii.Error,
         ValueError,
@@ -234,7 +239,7 @@ def _format_screenshot_result(result: dict[str, Any]) -> AgentToolResult:
     return AgentToolResult(content=blocks)
 
 
-def _format_gui_result(method: str, result: dict[str, Any]) -> AgentToolResult:
+async def _format_gui_result(method: str, result: dict[str, Any]) -> AgentToolResult:
     if method == "snapshot":
         snap = result.get("snapshot")
         if not isinstance(snap, str):
@@ -242,9 +247,14 @@ def _format_gui_result(method: str, result: dict[str, Any]) -> AgentToolResult:
                 content=[TextContent(text="[INVALID_RESULT] GUI snapshot missing snapshot text.")],
                 is_error=True,
             )
+        if len(snap) > _MAX_SNAPSHOT_CHARS:
+            snap = (
+                snap[:_MAX_SNAPSHOT_CHARS]
+                + f"\n... [truncated {len(snap) - _MAX_SNAPSHOT_CHARS} chars]"
+            )
         return AgentToolResult(content=[TextContent(text=snap)])
     if method == "screenshot":
-        return _format_screenshot_result(result)
+        return await _format_screenshot_result(result)
     return AgentToolResult(
         content=[TextContent(text=json.dumps(result, ensure_ascii=False, sort_keys=True))]
     )
@@ -273,7 +283,7 @@ def make_desktop_gui_tools(
                 params={k: v for k, v in params.items() if v is not None},
                 timeout_ms=timeout_ms,
             )
-            return _format_gui_result(method, res)
+            return await _format_gui_result(method, res)
         except DesktopBridgeError as exc:
             return AgentToolResult(
                 content=[TextContent(text=f"[{exc.code}] {exc.message}")],
@@ -317,7 +327,7 @@ def make_desktop_gui_tools(
     async def _click(_id: str, args: _GuiClickArgs, **_kw: Any) -> AgentToolResult:
         return await _call(
             "click",
-            {"ref": args.ref, "x": args.x, "y": args.y, "headed": args.headed, "app": args.app},
+            {"ref": args.ref, "x": args.x, "y": args.y, "headed": args.headed},
         )
 
     async def _type(_id: str, args: _GuiTypeArgs, **_kw: Any) -> AgentToolResult:
