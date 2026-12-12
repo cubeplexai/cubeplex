@@ -59,7 +59,6 @@ async def optional_current_user(request: Request) -> User | None:
 
 
 async def request_context(
-    request: Request,
     workspace_id: Annotated[str, Path()],
     user: Annotated[User, Depends(current_active_user)],
     session: Annotated[AsyncSession, Depends(get_session)],

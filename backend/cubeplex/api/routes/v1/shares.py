@@ -221,11 +221,8 @@ async def list_shares(
     desktop_org_id = get_desktop_org_id()
     repo = ConversationShareRepository(session)
     items, total = await repo.list_by_creator(
-        user.id, workspace_id=workspace_id, limit=limit, offset=offset
+        user.id, workspace_id=workspace_id, org_id=desktop_org_id, limit=limit, offset=offset
     )
-    if desktop_org_id is not None:
-        items = [s for s in items if s.org_id == desktop_org_id]
-        total = len(items)
     return {
         "items": [_serialize(s) for s in items],
         "total": total,
@@ -267,7 +264,10 @@ async def list_conversation_shares(
             )
             if (await session.execute(part_stmt)).scalar_one_or_none() is not None:
                 visible_to = None
-    shares = await repo.list_by_conversation(conversation_id, visible_to)
+    from cubeplex.auth.dependencies import get_desktop_org_id
+
+    desktop_org_id = get_desktop_org_id()
+    shares = await repo.list_by_conversation(conversation_id, visible_to, org_id=desktop_org_id)
     return [_serialize(s) for s in shares]
 
 
@@ -290,7 +290,7 @@ async def get_share(
 
     desktop_org_id = get_desktop_org_id()
     if (
-        share.scope == ShareScope.org
+        share.scope != ShareScope.public
         and desktop_org_id is not None
         and share.org_id != desktop_org_id
     ):
@@ -327,8 +327,17 @@ async def revoke_share(
     desktop_org_id = get_desktop_org_id()
     repo = ConversationShareRepository(session)
     if desktop_org_id is not None:
-        existing_check = await repo.get_active(share_id)
-        if existing_check is not None and existing_check.org_id != desktop_org_id:
+        existing_any = await session.get(ConversationShare, share_id)
+        if existing_any is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Share not found")
+        is_creator = existing_any.creator_user_id == user.id
+        is_widened = existing_any.is_active and (
+            await _is_topic_owner_of_conversation(session, existing_any.conversation_id, user.id)
+            or await _is_conv_participant_of_share(session, existing_any.conversation_id, user.id)
+        )
+        if not (is_creator or is_widened):
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Share not found")
+        if existing_any.org_id != desktop_org_id:
             raise HTTPException(
                 status.HTTP_403_FORBIDDEN,
                 "Desktop session is scoped to a different organization",
@@ -381,7 +390,7 @@ async def get_share_artifact(
 
     desktop_org_id = get_desktop_org_id()
     if (
-        share.scope == ShareScope.org
+        share.scope != ShareScope.public
         and desktop_org_id is not None
         and share.org_id != desktop_org_id
     ):

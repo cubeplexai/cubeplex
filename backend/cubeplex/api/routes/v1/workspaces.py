@@ -192,6 +192,11 @@ async def leave_workspace(
     from cubeplex.models import Membership
     from cubeplex.plugins.audit import audit_log
 
+    mem_repo = MembershipRepository(session)
+    role = await mem_repo.get_role(user_id=user.id, workspace_id=workspace_id)
+    if role is None:
+        raise HTTPException(status_code=404, detail="not a member")
+
     desktop_org_id = get_desktop_org_id()
     if desktop_org_id is not None:
         ws = await WorkspaceRepository(session).get(workspace_id)
@@ -200,11 +205,6 @@ async def leave_workspace(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Desktop session is scoped to a different organization",
             )
-
-    mem_repo = MembershipRepository(session)
-    role = await mem_repo.get_role(user_id=user.id, workspace_id=workspace_id)
-    if role is None:
-        raise HTTPException(status_code=404, detail="not a member")
 
     if role == Role.ADMIN:
         members = await mem_repo.list_workspace_members(workspace_id)
