@@ -192,6 +192,7 @@ export function RightPanel({
                     </div>
                     <button
                       type="button"
+                      aria-pressed={bridgeState.gui.enabled}
                       onClick={() => onToggleGuiEnabled(!bridgeState.gui.enabled)}
                       disabled={!bridgeState.gui.available}
                       className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50 ${

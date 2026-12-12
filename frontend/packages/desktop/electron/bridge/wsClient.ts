@@ -67,6 +67,7 @@ export class BridgeWsClient {
     this.stopped = true
     this.connectGen += 1
     this.clearTimers()
+    this.opts.guiAdapter?.killAll()
     if (this.ws) {
       const old = this.ws
       this.ws = null
