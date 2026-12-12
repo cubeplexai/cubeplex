@@ -41,6 +41,11 @@ const bridge: CubeplexDesktopBridge = {
     disconnectBrowserTab: (tabId: string) =>
       ipcRenderer.invoke('cubeplex:bridge:browser-disconnect-tab', tabId),
     disconnectAllBrowserTabs: () => ipcRenderer.invoke('cubeplex:bridge:browser-disconnect-all'),
+    setGuiEnabled: (enabled: boolean) =>
+      ipcRenderer.invoke('cubeplex:bridge:set-gui-enabled', enabled),
+    refreshGuiStatus: () => ipcRenderer.invoke('cubeplex:bridge:refresh-gui-status'),
+    openPrivacySettings: (pane: 'accessibility' | 'screen') =>
+      ipcRenderer.invoke('cubeplex:bridge:open-privacy-settings', pane),
     onStateChanged: (cb: (snapshot: BridgeStateSnapshot) => void) => {
       const listener = (_event: Electron.IpcRendererEvent, snap: BridgeStateSnapshot) => cb(snap)
       ipcRenderer.on('cubeplex:bridge-changed', listener)

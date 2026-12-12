@@ -59,6 +59,15 @@ export function App() {
       pairingToken: '',
       authorizedTabs: [],
     },
+    gui: {
+      enabled: false,
+      available: false,
+      binaryPath: null,
+      permissions: {
+        accessibility: 'unknown',
+        screenRecording: 'unknown',
+      },
+    },
   })
 
   const abortRef = useRef<AbortController | null>(null)
@@ -540,6 +549,14 @@ export function App() {
           onDisconnectAllBrowserTabs={() =>
             void bridge.bridge.disconnectAllBrowserTabs().catch(() => {})
           }
+          onToggleGuiEnabled={(enabled) =>
+            void bridge.bridge.setGuiEnabled(enabled).catch(() => {})
+          }
+          onRefreshGuiStatus={() => void bridge.bridge.refreshGuiStatus().catch(() => {})}
+          onOpenPrivacySettings={(pane) =>
+            void bridge.bridge.openPrivacySettings(pane).catch(() => {})
+          }
+          platform={bridge.platform}
         />
       )}
 

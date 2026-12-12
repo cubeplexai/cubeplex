@@ -1,6 +1,7 @@
 import WebSocket from 'ws'
 import type { BrowserAdapter } from './browserAdapter'
 import { BridgeRpcError, type FsRunner } from './fsRunner'
+import type { GuiAutomationAdapter } from './guiAdapter'
 import type { PolicyEngine } from './policyEngine'
 import type { ShellRunner } from './shellRunner'
 import type { DesktopPlatform } from '../shared/types'
@@ -14,6 +15,7 @@ interface BridgeWsClientOptions {
   fsRunner: FsRunner
   shellRunner: ShellRunner
   browserAdapter?: BrowserAdapter
+  guiAdapter?: GuiAutomationAdapter
   getConnectionInfo: () => Promise<{
     baseUrl: string
     deviceId: string
@@ -67,6 +69,7 @@ export class BridgeWsClient {
     this.clearTimers()
     this.opts.fsRunner.killAll()
     this.opts.shellRunner.killAll()
+    this.opts.guiAdapter?.killAll()
     this.activeRunIds.clear()
     if (this.ws) {
       const old = this.ws
@@ -88,7 +91,7 @@ export class BridgeWsClient {
         fs: true,
         shell: true,
         browser: Boolean(this.opts.browserAdapter?.isConnected()),
-        gui: false,
+        gui: Boolean(this.opts.guiAdapter?.isEnabled()),
       },
       authorized_roots: this.opts.policy.listRootMetadata(),
     })
@@ -98,6 +101,7 @@ export class BridgeWsClient {
     this.opts.policy.activateKillSwitch()
     this.opts.fsRunner.killAll()
     this.opts.shellRunner.killAll()
+    this.opts.guiAdapter?.killAll()
     void this.opts.browserAdapter?.disconnectAll()
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.sendJson({
@@ -189,7 +193,7 @@ export class BridgeWsClient {
           fs: true,
           shell: true,
           browser: Boolean(this.opts.browserAdapter?.isConnected()),
-          gui: false,
+          gui: Boolean(this.opts.guiAdapter?.isEnabled()),
         },
         authorized_roots: this.opts.policy.listRootMetadata(),
       })
@@ -225,6 +229,7 @@ export class BridgeWsClient {
         this.opts.fsRunner.cancel(frame.request_id)
         this.opts.shellRunner.cancel(frame.request_id)
         this.opts.browserAdapter?.cancel(frame.request_id)
+        this.opts.guiAdapter?.cancel(frame.request_id)
         return
       }
       if (type === 'rpc.request') {
@@ -282,6 +287,8 @@ export class BridgeWsClient {
       } else if (namespace === 'browser' && this.opts.browserAdapter) {
         const timeoutMs = typeof frame.timeout_ms === 'number' ? frame.timeout_ms : undefined
         result = await this.opts.browserAdapter.handle(method, params, requestId, timeoutMs)
+      } else if (namespace === 'gui' && this.opts.guiAdapter) {
+        result = await this.opts.guiAdapter.handle(requestId, method, params)
       } else if (namespace === 'shell' && method === 'execute') {
         result = await this.opts.shellRunner.execute(requestId, params, (stream, data) => {
           this.sendJson({

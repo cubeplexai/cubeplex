@@ -4,15 +4,18 @@ import {
   FolderOpen,
   FolderPlus,
   Globe,
+  Monitor,
   OctagonX,
   Play,
+  RefreshCw,
+  ShieldCheck,
   Trash2,
   ExternalLink,
   Unplug,
   X,
 } from 'lucide-react'
 import type { ExecutionTargetType } from '@cubeplex/core'
-import type { BridgeStateSnapshot } from '@shared/types'
+import type { BridgeStateSnapshot, DesktopPlatform } from '@shared/types'
 
 export type RightPanelTab = 'environment' | 'artifacts'
 
@@ -30,6 +33,10 @@ interface RightPanelProps {
   onResumeKillSwitch: () => void
   onDisconnectBrowserTab: (tabId: string) => void
   onDisconnectAllBrowserTabs: () => void
+  onToggleGuiEnabled: (enabled: boolean) => void
+  onRefreshGuiStatus: () => void
+  onOpenPrivacySettings: (pane: 'accessibility' | 'screen') => void
+  platform: DesktopPlatform
 }
 
 export function RightPanel({
@@ -46,8 +53,12 @@ export function RightPanel({
   onResumeKillSwitch,
   onDisconnectBrowserTab,
   onDisconnectAllBrowserTabs,
+  onToggleGuiEnabled,
+  onRefreshGuiStatus,
+  onOpenPrivacySettings,
+  platform,
 }: RightPanelProps) {
-  const [envSubTab, setEnvSubTab] = useState<'files' | 'browser'>('files')
+  const [envSubTab, setEnvSubTab] = useState<'files' | 'browser' | 'computer'>('files')
   const statusColor =
     bridgeState.status === 'connected'
       ? 'bg-emerald-500'
@@ -130,7 +141,7 @@ export function RightPanel({
               )}
             </div>
 
-            {/* Sub-tabs: Files | Browser */}
+            {/* Sub-tabs: Files | Browser | Computer */}
             <div className="flex items-center gap-1 rounded-md border border-border bg-muted/40 p-0.5">
               <button
                 type="button"
@@ -154,9 +165,100 @@ export function RightPanel({
               >
                 Browser ({bridgeState.browser.authorizedTabs.length})
               </button>
+              <button
+                type="button"
+                onClick={() => setEnvSubTab('computer')}
+                className={`flex-1 rounded px-2 py-1 text-xs font-medium transition-colors ${
+                  envSubTab === 'computer'
+                    ? 'bg-background text-foreground shadow-xs'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                Computer
+              </button>
             </div>
 
-            {envSubTab === 'browser' ? (
+            {envSubTab === 'computer' ? (
+              <div className="space-y-3">
+                <div className="space-y-2.5 rounded-md border border-border bg-card p-3">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-1.5 font-medium text-foreground">
+                      <Monitor className="size-3.5" />
+                      <span>Desktop GUI Control</span>
+                    </div>
+                    <button
+                      type="button"
+                      aria-pressed={bridgeState.gui.enabled}
+                      onClick={() => onToggleGuiEnabled(!bridgeState.gui.enabled)}
+                      disabled={!bridgeState.gui.available}
+                      className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                        bridgeState.gui.enabled
+                          ? 'bg-primary text-primary-foreground'
+                          : 'border border-border bg-muted text-foreground hover:bg-muted/80'
+                      }`}
+                    >
+                      {bridgeState.gui.enabled ? 'Enabled' : 'Disabled'}
+                    </button>
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-muted-foreground">
+                    Uses background accessibility automation by default without stealing your mouse
+                    cursor or window focus.
+                  </p>
+                  <div className="flex items-center justify-between border-t border-border pt-2">
+                    <span className="font-mono text-[11px] text-muted-foreground">
+                      agent-desktop: {bridgeState.gui.available ? 'ready' : 'not found'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={onRefreshGuiStatus}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline"
+                    >
+                      <RefreshCw className="size-3" />
+                      <span>Refresh</span>
+                    </button>
+                  </div>
+                </div>
+
+                {platform === 'macos' && (
+                  <div className="space-y-2 rounded-md border border-border bg-card p-3">
+                    <div className="flex items-center gap-1.5 font-medium text-foreground">
+                      <ShieldCheck className="size-3.5" />
+                      <span>macOS Permissions</span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <div className="font-medium text-foreground">Accessibility</div>
+                        <div className="font-mono text-[10px] text-muted-foreground">
+                          {bridgeState.gui.permissions.accessibility}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => onOpenPrivacySettings('accessibility')}
+                        className="rounded-md border border-border px-2 py-1 text-[11px] hover:bg-muted"
+                      >
+                        Open Settings
+                      </button>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <div className="font-medium text-foreground">Screen Recording</div>
+                        <div className="font-mono text-[10px] text-muted-foreground">
+                          {bridgeState.gui.permissions.screenRecording}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => onOpenPrivacySettings('screen')}
+                        className="rounded-md border border-border px-2 py-1 text-[11px] hover:bg-muted"
+                      >
+                        Open Settings
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : envSubTab === 'browser' ? (
               <div className="space-y-3">
                 <div className="space-y-1.5 rounded-md border border-border bg-card p-3">
                   <div className="flex items-center justify-between">
