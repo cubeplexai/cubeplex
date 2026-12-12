@@ -18,14 +18,32 @@
 
 import { CSRF_COOKIE_NAME } from './cookieNames'
 
+export type AuthMode = 'cookie' | 'bearer'
+
+export interface ApiClientConfig {
+  /** 'cookie' (web default) sends credentials + X-CSRF-Token; 'bearer' (desktop) sends Authorization: Bearer and omits cookies. */
+  authMode?: AuthMode
+  /** Async token provider used when authMode === 'bearer'. */
+  getAccessToken?: () => Promise<string | null>
+  /** Optional single-flight refresh hook called once on 401 before notifying unauthorized handlers. */
+  refreshAccessToken?: () => Promise<boolean>
+}
+
 export interface ApiClient {
   baseUrl: string
+  authMode: AuthMode
   workspaceId: string | null
   setWorkspaceId(id: string | null): void
   locale: string | null
   setLocale(locale: string | null): void
   /** Rewrite a path by injecting the workspace segment when applicable. */
   resolvePath(path: string): string
+  /** Low-level fetch wrapper sharing auth headers, credentials mode, and 401 refresh/retry. */
+  fetchRaw(
+    path: string,
+    init?: RequestInit,
+    options?: { skipWorkspaceRewrite?: boolean },
+  ): Promise<Response>
   get(
     path: string,
     options?: { headers?: Record<string, string>; cache?: RequestCache },
@@ -60,6 +78,9 @@ const WS_NEUTRAL_PREFIXES = [
   '/api/v1/workspaces',
   '/api/v1/admin',
   '/api/v1/shares',
+  '/api/v1/me',
+  '/api/v1/system',
+  '/api/v1/desktop',
 ]
 const SCOPED_ROOT = '/api/v1/'
 
@@ -81,7 +102,9 @@ export function readCookie(name: string): string {
   return match ? decodeURIComponent(match.slice(name.length + 1)) : ''
 }
 
-export function createApiClient(baseUrl: string): ApiClient {
+export function createApiClient(baseUrl: string, config: ApiClientConfig = {}): ApiClient {
+  const normalizedBaseUrl = baseUrl.replace(/\/+$/, '')
+  const authMode: AuthMode = config.authMode ?? 'cookie'
   let workspaceId: string | null = null
   let locale: string | null = readCookie('NEXT_LOCALE') || null
   const unauthorizedHandlers = new Set<() => void>()
@@ -89,7 +112,10 @@ export function createApiClient(baseUrl: string): ApiClient {
   const resolvePath = (path: string): string =>
     workspaceId ? injectWorkspace(path, workspaceId) : path
 
-  const buildHeaders = (method: string, base: Record<string, string>) => {
+  const buildCookieHeaders = (
+    method: string,
+    base: Record<string, string>,
+  ): Record<string, string> => {
     const headers: Record<string, string> = { ...base }
     if (locale) headers['Accept-Language'] = locale
     if (method !== 'GET') {
@@ -99,11 +125,71 @@ export function createApiClient(baseUrl: string): ApiClient {
     return headers
   }
 
-  const doFetch = async (path: string, init: RequestInit): Promise<Response> => {
-    const res = await fetch(`${baseUrl}${resolvePath(path)}`, {
-      ...init,
-      credentials: 'include',
-    })
+  const buildBearerHeaders = async (
+    base: Record<string, string>,
+  ): Promise<Record<string, string>> => {
+    const headers: Record<string, string> = { ...base }
+    if (locale) headers['Accept-Language'] = locale
+    const token = config.getAccessToken ? await config.getAccessToken() : null
+    if (token) headers['Authorization'] = `Bearer ${token}`
+    return headers
+  }
+
+  const toHeaderRecord = (headersInit?: HeadersInit): Record<string, string> => {
+    if (!headersInit) return {}
+    if (headersInit instanceof Headers) {
+      const out: Record<string, string> = {}
+      headersInit.forEach((v, k) => {
+        out[k] = v
+      })
+      return out
+    }
+    if (Array.isArray(headersInit)) {
+      return Object.fromEntries(headersInit)
+    }
+    return { ...headersInit }
+  }
+
+  const doFetch = async (
+    path: string,
+    init: RequestInit,
+    options?: { skipWorkspaceRewrite?: boolean },
+  ): Promise<Response> => {
+    const method = (init.method ?? 'GET').toUpperCase()
+    const targetPath = options?.skipWorkspaceRewrite ? path : resolvePath(path)
+    const url = `${normalizedBaseUrl}${targetPath}`
+    const baseHeaders = toHeaderRecord(init.headers)
+    const credentials: RequestCredentials = authMode === 'bearer' ? 'omit' : 'include'
+
+    let res: Response
+    if (authMode === 'bearer') {
+      const executeBearer = async (): Promise<Response> => {
+        const headers = await buildBearerHeaders(baseHeaders)
+        return fetch(url, {
+          ...init,
+          method,
+          headers,
+          credentials,
+        })
+      }
+      res = await executeBearer()
+      if (res.status === 401 && config.refreshAccessToken) {
+        const refreshed = await config.refreshAccessToken()
+        if (refreshed) {
+          res = await executeBearer()
+        }
+      }
+    } else {
+      // Keep cookie-mode fetch synchronous up to the network call so StrictMode
+      // effect deduplication and synchronous fetch assertions observe it immediately.
+      const headers = buildCookieHeaders(method, baseHeaders)
+      res = await fetch(url, {
+        ...init,
+        method,
+        headers,
+        credentials,
+      })
+    }
     // 401 surfaces everywhere EXCEPT on initial auth/login (which returns 400 for
     // bad creds — 401 from login means cookies are malformed, still valid to fire).
     if (res.status === 401) {
@@ -113,7 +199,8 @@ export function createApiClient(baseUrl: string): ApiClient {
   }
 
   const client: ApiClient = {
-    baseUrl,
+    baseUrl: normalizedBaseUrl,
+    authMode,
     get workspaceId() {
       return workspaceId
     },
@@ -127,10 +214,13 @@ export function createApiClient(baseUrl: string): ApiClient {
       locale = l
     },
     resolvePath,
+    fetchRaw(path, init = {}, options) {
+      return doFetch(path, init, options)
+    },
     get(path, options) {
       return doFetch(path, {
         method: 'GET',
-        headers: buildHeaders('GET', options?.headers ?? {}),
+        headers: options?.headers ?? {},
         ...(options?.cache ? { cache: options.cache } : {}),
       })
     },
@@ -138,7 +228,7 @@ export function createApiClient(baseUrl: string): ApiClient {
       return doFetch(path, {
         method: 'POST',
         signal,
-        headers: buildHeaders('POST', { 'Content-Type': 'application/json' }),
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       })
     },
@@ -147,16 +237,16 @@ export function createApiClient(baseUrl: string): ApiClient {
         method: 'POST',
         signal,
         body: JSON.stringify(body),
-        headers: buildHeaders('POST', { 'Content-Type': 'application/json', ...(headers ?? {}) }),
+        headers: { 'Content-Type': 'application/json', ...(headers ?? {}) },
       })
     },
     postForm(path, form) {
       const body = new URLSearchParams(form).toString()
       return doFetch(path, {
         method: 'POST',
-        headers: buildHeaders('POST', {
+        headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
-        }),
+        },
         body,
       })
     },
@@ -164,21 +254,21 @@ export function createApiClient(baseUrl: string): ApiClient {
       const isFormData = body instanceof FormData
       return doFetch(path, {
         method: 'PUT',
-        headers: buildHeaders('PUT', isFormData ? {} : { 'Content-Type': 'application/json' }),
+        headers: isFormData ? {} : { 'Content-Type': 'application/json' },
         body: isFormData ? body : JSON.stringify(body),
       })
     },
     patch(path, body) {
       return doFetch(path, {
         method: 'PATCH',
-        headers: buildHeaders('PATCH', { 'Content-Type': 'application/json' }),
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       })
     },
     del(path) {
       return doFetch(path, {
         method: 'DELETE',
-        headers: buildHeaders('DELETE', {}),
+        headers: {},
       })
     },
     onUnauthorized(handler) {
@@ -223,6 +313,30 @@ export class ApiError extends Error {
     this.detail = detail
     this.data = data
   }
+}
+
+export async function fetchWithClient(
+  client: ApiClient,
+  path: string,
+  init: RequestInit,
+  options?: { skipWorkspaceRewrite?: boolean },
+): Promise<Response> {
+  if (typeof client.fetchRaw === 'function') {
+    return client.fetchRaw(path, init, options)
+  }
+  const targetPath = options?.skipWorkspaceRewrite
+    ? path
+    : typeof client.resolvePath === 'function'
+      ? client.resolvePath(path)
+      : path
+  const res = await fetch(`${client.baseUrl}${targetPath}`, {
+    credentials: 'include',
+    ...init,
+  })
+  if (res.status === 401 && typeof client.notifyUnauthorized === 'function') {
+    client.notifyUnauthorized()
+  }
+  return res
 }
 
 export async function toApiError(res: Response): Promise<ApiError> {

@@ -68,7 +68,31 @@
     "surfaceFeatureControlDescription": "Use approvals, scopes, and audit trails before work leaves the box.",
     "surfaceSignalRuns": "Streaming runs stay attached to their workspace.",
     "surfaceSignalScopes": "Org and workspace scopes stay separate.",
-    "surfaceSignalAudit": "Artifacts, citations, and decisions stay reviewable."
+    "surfaceSignalAudit": "Artifacts, citations, and decisions stay reviewable.",
+    "desktopAuthorize": {
+      "title": "Authorize CubePlex Desktop",
+      "subtitle": "Sign in to the desktop app using your current browser session.",
+      "loading": "Checking your session…",
+      "accountLabel": "Account",
+      "emailLabel": "Email",
+      "callbackLabel": "Return to",
+      "scopeNotice": "CubePlex Desktop will be able to access your workspaces, conversations, and local bridge devices on this server. You can revoke access anytime from Settings.",
+      "authorizeButton": "Authorize CubePlex Desktop",
+      "authorizing": "Authorizing…",
+      "cancelButton": "Cancel",
+      "authorizedTitle": "Desktop client authorized",
+      "authorizedSubtitle": "Returning you to CubePlex Desktop now.",
+      "openDesktopApp": "Open CubePlex Desktop",
+      "closeTabHint": "You can safely close this browser tab once the desktop app opens.",
+      "cancelledTitle": "Authorization cancelled",
+      "cancelledSubtitle": "No credentials were shared with CubePlex Desktop.",
+      "errorTitle": "Unable to authorize desktop client",
+      "invalidParams": "This authorization request is missing required parameters or uses an unsupported callback address.",
+      "genericError": "Something went wrong while authorizing CubePlex Desktop.",
+      "backToWeb": "Return to CubePlex Web",
+      "selectOrgTitle": "Select an organization",
+      "selectOrgHint": "Your account belongs to multiple organizations. Choose which organization this desktop session should connect to."
+    }
   },
   "sidebar": {
     "newChat": "New Chat",
