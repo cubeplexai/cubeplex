@@ -11,12 +11,14 @@ import {
   nativeImage,
   safeStorage,
   shell,
+  systemPreferences,
   Tray,
 } from 'electron'
 import { DesktopAuthManager, type TokenCipher } from './auth'
 import { ProfileStore } from './profiles'
 import { BrowserAdapter } from '../bridge/browserAdapter'
 import { FsRunner } from '../bridge/fsRunner'
+import { GuiAutomationAdapter } from '../bridge/guiAdapter'
 import { PolicyEngine } from '../bridge/policyEngine'
 import { ShellRunner } from '../bridge/shellRunner'
 import { BridgeWsClient } from '../bridge/wsClient'
@@ -128,21 +130,23 @@ async function bootstrap(): Promise<void> {
 
   const requestLocalApproval = async (req: {
     riskLevel: 'L1' | 'L2'
-    namespace: 'fs' | 'shell'
+    namespace: 'fs' | 'shell' | 'gui'
     method: string
     target: string
     summary: string
   }): Promise<boolean> => {
+    const isL2 = req.riskLevel === 'L2'
+    const buttons = isL2 ? ['Deny', 'Approve Once'] : ['Deny', 'Approve Once', 'Trust Session (L1)']
     const res = await dialog.showMessageBox({
       type: 'question',
-      buttons: ['Deny', 'Approve Once', 'Trust Session (L1)'],
+      buttons,
       defaultId: 0,
       cancelId: 0,
       title: `CubePlex Local Action (${req.riskLevel})`,
       message: `Allow CubePlex agent to run ${req.namespace}.${req.method}?`,
       detail: req.summary,
     })
-    if (res.response === 2) {
+    if (!isL2 && res.response === 2) {
       policy.setApprovalMode('trust_session')
       emitBridgeState()
       return true
@@ -157,6 +161,8 @@ async function bootstrap(): Promise<void> {
   const shellRunner = new ShellRunner(policy, {
     requestApproval: requestLocalApproval,
   })
+  let bridgeClient: BridgeWsClient | null = null
+
   const browserAdapter = new BrowserAdapter(policy, {
     onStateChanged: () => {
       bridgeClient?.sendCapabilitiesUpdate()
@@ -164,6 +170,35 @@ async function bootstrap(): Promise<void> {
     },
   })
   void browserAdapter.startRelay().catch(() => {})
+
+  const checkMacPermissions = () => {
+    if (process.platform !== 'darwin') {
+      return {
+        accessibility: 'granted' as const,
+        screenRecording: 'granted' as const,
+      }
+    }
+    const accessibility = systemPreferences.isTrustedAccessibilityClient(false)
+      ? ('granted' as const)
+      : ('denied' as const)
+    const screenStatus = systemPreferences.getMediaAccessStatus('screen')
+    const screenRecording =
+      screenStatus === 'granted'
+        ? ('granted' as const)
+        : screenStatus === 'denied' || screenStatus === 'restricted'
+          ? ('denied' as const)
+          : ('unknown' as const)
+    return { accessibility, screenRecording }
+  }
+
+  const guiAdapter = new GuiAutomationAdapter(policy, {
+    checkPermissions: checkMacPermissions,
+    requestApproval: requestLocalApproval,
+    onStateChanged: () => {
+      bridgeClient?.sendCapabilitiesUpdate()
+      emitBridgeState()
+    },
+  })
 
   const auth = new DesktopAuthManager({
     dataDir,
@@ -179,25 +214,27 @@ async function bootstrap(): Promise<void> {
   })
 
   const buildBridgeSnapshot = (): BridgeStateSnapshot => ({
-    status: bridgeClient.getStatus(),
+    status: bridgeClient?.getStatus() ?? 'disconnected',
     killSwitchActive: policy.isKillSwitchActive(),
     approvalMode: policy.getApprovalMode(),
     roots: policy.listRoots(),
     changedFiles: fsRunner.getChangedFiles(),
     browser: browserAdapter.getSnapshot(),
+    gui: guiAdapter.getSnapshot(),
   })
 
   emitBridgeState = () => {
     sendToWindow('cubeplex:bridge-changed', buildBridgeSnapshot())
   }
 
-  const bridgeClient = new BridgeWsClient({
+  bridgeClient = new BridgeWsClient({
     appVersion: app.getVersion(),
     platform: resolvePlatform(),
     policy,
     fsRunner,
     shellRunner,
     browserAdapter,
+    guiAdapter,
     getConnectionInfo: async () => {
       const activeProfile = profiles.getActive()
       const state = auth.getState(activeProfile.id)
@@ -265,6 +302,21 @@ async function bootstrap(): Promise<void> {
   ipcMain.handle('cubeplex:bridge:browser-disconnect-all', async () => {
     await browserAdapter.disconnectAll()
   })
+  ipcMain.handle('cubeplex:bridge:set-gui-enabled', (_ev, enabled: boolean) => {
+    guiAdapter.setEnabled(Boolean(enabled))
+  })
+  ipcMain.handle('cubeplex:bridge:refresh-gui-status', () => guiAdapter.refreshAvailability())
+  ipcMain.handle(
+    'cubeplex:bridge:open-privacy-settings',
+    async (_ev, pane: 'accessibility' | 'screen') => {
+      if (process.platform !== 'darwin') return
+      const target =
+        pane === 'accessibility'
+          ? 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility'
+          : 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture'
+      await shell.openExternal(target)
+    },
+  )
 
   ipcMain.handle('cubeplex:profiles:list', () => profiles.list())
   ipcMain.handle('cubeplex:profiles:add', async (_ev, url: string, label?: string) => {
@@ -432,6 +484,7 @@ async function bootstrap(): Promise<void> {
     globalShortcut.unregisterAll()
     bridgeClient.stop()
     shellRunner.killAll()
+    guiAdapter.killAll()
     void browserAdapter.close()
     auth.dispose()
   })

@@ -1,0 +1,482 @@
+import { spawn, type ChildProcess } from 'node:child_process'
+import fs from 'node:fs'
+import path from 'node:path'
+import { BridgeRpcError } from './fsRunner'
+import type { PolicyEngine } from './policyEngine'
+import type { GuiBridgeState, GuiPermissionStatus } from '../shared/types'
+
+export type GuiApprovalRequest = {
+  riskLevel: 'L1' | 'L2'
+  namespace: 'gui'
+  method: string
+  target: string
+  summary: string
+}
+
+export type GuiCommandRunner = (
+  binary: string,
+  args: string[],
+  opts: { timeoutMs: number; onSpawn?: (child: ChildProcess) => void },
+) => Promise<{ stdout: string; stderr: string; exitCode: number }>
+
+export interface GuiAdapterOptions {
+  binaryPath?: string
+  enabled?: boolean
+  platform?: NodeJS.Platform
+  checkPermissions?: () => GuiBridgeState['permissions']
+  requestApproval?: (req: GuiApprovalRequest) => Promise<boolean>
+  runCommand?: GuiCommandRunner
+  onStateChanged?: () => void
+}
+
+const MAX_STDOUT_BYTES = 8 * 1024 * 1024
+const DEFAULT_TIMEOUT_MS = 30_000
+const SCREENSHOT_TIMEOUT_MS = 45_000
+const ALLOWED_DIRECTIONS = new Set(['up', 'down', 'left', 'right'])
+
+function assertSafeArgValue(value: unknown, field: string, maxLen: number): string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > maxLen) {
+    throw new BridgeRpcError('INVALID_PARAMS', `${field} must be a non-empty string`)
+  }
+  if (value.includes('\0') || value.startsWith('-')) {
+    throw new BridgeRpcError('INVALID_PARAMS', `${field} contains disallowed characters`)
+  }
+  return value
+}
+
+function optionalSafeArgValue(value: unknown, field: string, maxLen: number): string | null {
+  if (value === undefined || value === null || value === '') return null
+  return assertSafeArgValue(value, field, maxLen)
+}
+
+function defaultRunCommand(
+  binary: string,
+  args: string[],
+  opts: { timeoutMs: number; onSpawn?: (child: ChildProcess) => void },
+): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(binary, args, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      shell: false,
+      windowsHide: true,
+    })
+    opts.onSpawn?.(child)
+
+    let stdout = ''
+    let stderr = ''
+    let settled = false
+    let stdoutBytes = 0
+
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      try {
+        child.kill('SIGKILL')
+      } catch {
+        // ignore
+      }
+      reject(new BridgeRpcError('TIMEOUT', `agent-desktop timed out after ${opts.timeoutMs}ms`))
+    }, opts.timeoutMs)
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdoutBytes += chunk.length
+      if (stdoutBytes > MAX_STDOUT_BYTES) {
+        if (!settled) {
+          settled = true
+          clearTimeout(timer)
+          try {
+            child.kill('SIGKILL')
+          } catch {
+            // ignore
+          }
+          reject(new BridgeRpcError('INTERNAL_ERROR', 'agent-desktop output exceeded limit'))
+        }
+        return
+      }
+      stdout += chunk.toString('utf-8')
+    })
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (stderr.length < 16_384) {
+        stderr += chunk.toString('utf-8')
+      }
+    })
+
+    child.on('error', (err) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      const code = (err as NodeJS.ErrnoException).code
+      if (code === 'ENOENT') {
+        reject(
+          new BridgeRpcError(
+            'CAPABILITY_UNAVAILABLE',
+            `agent-desktop binary not found (${binary}). Install agent-desktop to enable GUI automation.`,
+          ),
+        )
+        return
+      }
+      reject(new BridgeRpcError('INTERNAL_ERROR', `Failed to run agent-desktop: ${err.message}`))
+    })
+
+    child.on('close', (code) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve({ stdout, stderr, exitCode: code ?? -1 })
+    })
+  })
+}
+
+export class GuiAutomationAdapter {
+  private readonly policy: PolicyEngine
+  private readonly opts: GuiAdapterOptions
+  private readonly platform: NodeJS.Platform
+  private readonly activeChildren = new Map<string, ChildProcess>()
+  private readonly cancelledRequests = new Set<string>()
+  private enabled: boolean
+  private binaryPath: string | null = null
+  private available = false
+
+  constructor(policy: PolicyEngine, opts: GuiAdapterOptions = {}) {
+    this.policy = policy
+    this.opts = opts
+    this.platform = opts.platform ?? process.platform
+    this.enabled = opts.enabled ?? false
+    this.binaryPath = this.resolveBinaryPath()
+    this.available = this.binaryPath !== null
+  }
+
+  private resolveBinaryPath(): string | null {
+    if (this.opts.binaryPath) return this.opts.binaryPath
+    const envBin = process.env.CUBEPLEX_AGENT_DESKTOP_BIN?.trim()
+    if (envBin) return envBin
+
+    const exeName = this.platform === 'win32' ? 'agent-desktop.exe' : 'agent-desktop'
+    const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath
+    if (resourcesPath) {
+      const bundled = path.join(resourcesPath, 'bin', exeName)
+      if (fs.existsSync(bundled)) return bundled
+    }
+
+    const pathEnv = process.env.PATH ?? ''
+    for (const dir of pathEnv.split(path.delimiter)) {
+      if (!dir) continue
+      const candidate = path.join(dir, exeName)
+      if (fs.existsSync(candidate)) return candidate
+    }
+    return null
+  }
+
+  isEnabled(): boolean {
+    return this.enabled && this.available && !this.policy.isKillSwitchActive()
+  }
+
+  setEnabled(next: boolean): void {
+    if (this.enabled === next) return
+    this.enabled = next
+    if (!next) {
+      this.killAll()
+    }
+    this.opts.onStateChanged?.()
+  }
+
+  refreshAvailability(): GuiBridgeState {
+    this.binaryPath = this.resolveBinaryPath()
+    this.available = this.binaryPath !== null
+    this.opts.onStateChanged?.()
+    return this.getSnapshot()
+  }
+
+  getSnapshot(): GuiBridgeState {
+    const permissions = this.opts.checkPermissions?.() ?? {
+      accessibility: 'unknown' as GuiPermissionStatus,
+      screenRecording: 'unknown' as GuiPermissionStatus,
+    }
+    return {
+      enabled: this.enabled,
+      available: this.available,
+      binaryPath: this.binaryPath,
+      permissions,
+    }
+  }
+
+  cancel(requestId: string): void {
+    this.cancelledRequests.add(requestId)
+    const child = this.activeChildren.get(requestId)
+    if (child) {
+      this.activeChildren.delete(requestId)
+      try {
+        child.kill('SIGKILL')
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  killAll(): void {
+    for (const [id, child] of this.activeChildren.entries()) {
+      this.cancelledRequests.add(id)
+      try {
+        child.kill('SIGKILL')
+      } catch {
+        // ignore
+      }
+    }
+    this.activeChildren.clear()
+  }
+
+  private async ensureInteractiveApproval(
+    requestId: string,
+    method: string,
+    target: string,
+    summary: string,
+  ): Promise<void> {
+    if (this.policy.getApprovalMode() !== 'ask') return
+    if (!this.opts.requestApproval) {
+      throw new BridgeRpcError(
+        'PERMISSION_DENIED',
+        `Approval handler unavailable for gui.${method}`,
+      )
+    }
+    const approved = await this.opts.requestApproval({
+      riskLevel: 'L1',
+      namespace: 'gui',
+      method,
+      target,
+      summary,
+    })
+    if (!approved) {
+      throw new BridgeRpcError('PERMISSION_DENIED', `User denied gui.${method}`)
+    }
+    if (
+      this.policy.isKillSwitchActive() ||
+      !this.enabled ||
+      this.cancelledRequests.has(requestId)
+    ) {
+      throw new BridgeRpcError('CANCELLED', 'GUI action cancelled after approval')
+    }
+  }
+
+  private async execAgentDesktop(
+    requestId: string,
+    args: string[],
+    timeoutMs: number = DEFAULT_TIMEOUT_MS,
+  ): Promise<{ stdout: string; stderr: string }> {
+    if (this.cancelledRequests.has(requestId)) {
+      throw new BridgeRpcError('CANCELLED', 'GUI request was cancelled')
+    }
+    const binary = this.binaryPath ?? this.resolveBinaryPath()
+    if (!binary) {
+      throw new BridgeRpcError(
+        'CAPABILITY_UNAVAILABLE',
+        'agent-desktop binary is not installed on this device.',
+      )
+    }
+    const runner = this.opts.runCommand ?? defaultRunCommand
+    try {
+      const res = await runner(binary, args, {
+        timeoutMs,
+        onSpawn: (child) => {
+          if (this.cancelledRequests.has(requestId) || this.policy.isKillSwitchActive()) {
+            try {
+              child.kill('SIGKILL')
+            } catch {
+              // ignore
+            }
+            return
+          }
+          this.activeChildren.set(requestId, child)
+        },
+      })
+      if (this.cancelledRequests.has(requestId)) {
+        throw new BridgeRpcError('CANCELLED', 'GUI request was cancelled')
+      }
+      if (res.exitCode !== 0) {
+        const msg = res.stderr.trim() || `agent-desktop exited with status ${res.exitCode}`
+        throw new BridgeRpcError('INTERNAL_ERROR', msg)
+      }
+      return { stdout: res.stdout, stderr: res.stderr }
+    } finally {
+      this.activeChildren.delete(requestId)
+      this.cancelledRequests.delete(requestId)
+    }
+  }
+
+  async handle(
+    requestId: string,
+    method: string,
+    params: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    if (this.policy.isKillSwitchActive()) {
+      throw new BridgeRpcError('PERMISSION_DENIED', 'Local bridge kill switch is active')
+    }
+    if (!this.enabled) {
+      throw new BridgeRpcError(
+        'PERMISSION_DENIED',
+        'Computer control is disabled on this device. Enable it in the Computer tab.',
+      )
+    }
+
+    switch (method) {
+      case 'list_windows': {
+        const { stdout } = await this.execAgentDesktop(requestId, ['list-windows', '--json'])
+        try {
+          const parsed = JSON.parse(stdout) as unknown
+          return { windows: Array.isArray(parsed) ? parsed : [] }
+        } catch {
+          return { windows: [], raw: stdout.trim() }
+        }
+      }
+
+      case 'snapshot': {
+        const args = ['snapshot']
+        const app = optionalSafeArgValue(params.app, 'app', 128)
+        const windowId = optionalSafeArgValue(params.window_id, 'window_id', 64)
+        const maxDepth =
+          typeof params.max_depth === 'number' &&
+          Number.isInteger(params.max_depth) &&
+          params.max_depth >= 1 &&
+          params.max_depth <= 20
+            ? params.max_depth
+            : 6
+        if (app) args.push('--app', app)
+        if (windowId) args.push('--window', windowId)
+        args.push('--max-depth', String(maxDepth))
+        const { stdout } = await this.execAgentDesktop(requestId, args)
+        return { snapshot: stdout }
+      }
+
+      case 'screenshot': {
+        const args = ['screenshot', '--base64']
+        const app = optionalSafeArgValue(params.app, 'app', 128)
+        const windowId = optionalSafeArgValue(params.window_id, 'window_id', 64)
+        if (app) args.push('--app', app)
+        if (windowId) args.push('--window', windowId)
+        const { stdout } = await this.execAgentDesktop(requestId, args, SCREENSHOT_TIMEOUT_MS)
+        return { image_b64: stdout.trim(), mime_type: 'image/png' }
+      }
+
+      case 'click': {
+        const ref = optionalSafeArgValue(params.ref, 'ref', 64)
+        const app = optionalSafeArgValue(params.app, 'app', 128)
+        const headed = params.headed === true
+        const hasCoords =
+          typeof params.x === 'number' &&
+          typeof params.y === 'number' &&
+          Number.isInteger(params.x) &&
+          Number.isInteger(params.y) &&
+          params.x >= 0 &&
+          params.y >= 0
+        if (!ref && !hasCoords) {
+          throw new BridgeRpcError('INVALID_PARAMS', 'click requires either ref or (x, y)')
+        }
+        const target = ref ?? `(${String(params.x)},${String(params.y)})`
+        await this.ensureInteractiveApproval(
+          requestId,
+          'click',
+          target,
+          `Click ${target}${app ? ` in ${app}` : ''}${headed ? ' (headed cursor)' : ' (background)'}`,
+        )
+        const args = ['click']
+        if (ref) {
+          args.push('--ref', ref)
+        } else {
+          args.push('--x', String(params.x), '--y', String(params.y))
+        }
+        if (app) args.push('--app', app)
+        if (headed) args.push('--headed')
+        await this.execAgentDesktop(requestId, args)
+        return { ok: true }
+      }
+
+      case 'type': {
+        if (typeof params.text !== 'string' || params.text.length > 16_384) {
+          throw new BridgeRpcError('INVALID_PARAMS', 'text must be a string <= 16384 chars')
+        }
+        if (params.text.includes('\0')) {
+          throw new BridgeRpcError('INVALID_PARAMS', 'text must not contain null bytes')
+        }
+        const ref = optionalSafeArgValue(params.ref, 'ref', 64)
+        const app = optionalSafeArgValue(params.app, 'app', 128)
+        const headed = params.headed === true
+        await this.ensureInteractiveApproval(
+          requestId,
+          'type',
+          ref ?? app ?? 'active window',
+          `Type ${params.text.length} characters into ${ref ?? app ?? 'active window'}`,
+        )
+        const args = ['type']
+        if (ref) args.push('--ref', ref)
+        if (app) args.push('--app', app)
+        if (headed) args.push('--headed')
+        args.push('--', params.text)
+        await this.execAgentDesktop(requestId, args)
+        return { ok: true }
+      }
+
+      case 'press_key': {
+        const key = assertSafeArgValue(params.key, 'key', 64)
+        const app = optionalSafeArgValue(params.app, 'app', 128)
+        await this.ensureInteractiveApproval(
+          requestId,
+          'press_key',
+          key,
+          `Press key ${key}${app ? ` in ${app}` : ''}`,
+        )
+        const args = ['press-key', '--key', key]
+        if (app) args.push('--app', app)
+        await this.execAgentDesktop(requestId, args)
+        return { ok: true }
+      }
+
+      case 'scroll': {
+        const direction =
+          typeof params.direction === 'string' && ALLOWED_DIRECTIONS.has(params.direction)
+            ? params.direction
+            : null
+        if (!direction) {
+          throw new BridgeRpcError('INVALID_PARAMS', 'direction must be up, down, left, or right')
+        }
+        const amount =
+          typeof params.amount === 'number' &&
+          Number.isInteger(params.amount) &&
+          params.amount >= 1 &&
+          params.amount <= 50
+            ? params.amount
+            : 3
+        const ref = optionalSafeArgValue(params.ref, 'ref', 64)
+        const app = optionalSafeArgValue(params.app, 'app', 128)
+        await this.ensureInteractiveApproval(
+          requestId,
+          'scroll',
+          ref ?? app ?? 'window',
+          `Scroll ${direction} (${amount})${app ? ` in ${app}` : ''}`,
+        )
+        const args = ['scroll', '--direction', direction, '--amount', String(amount)]
+        if (ref) args.push('--ref', ref)
+        if (app) args.push('--app', app)
+        await this.execAgentDesktop(requestId, args)
+        return { ok: true }
+      }
+
+      case 'focus_window': {
+        const app = assertSafeArgValue(params.app, 'app', 128)
+        const windowId = optionalSafeArgValue(params.window_id, 'window_id', 64)
+        await this.ensureInteractiveApproval(
+          requestId,
+          'focus_window',
+          app,
+          `Focus window for ${app}`,
+        )
+        const args = ['focus-window', '--app', app]
+        if (windowId) args.push('--window', windowId)
+        await this.execAgentDesktop(requestId, args)
+        return { ok: true }
+      }
+
+      default:
+        throw new BridgeRpcError('INVALID_PARAMS', `Unsupported gui method: ${method}`)
+    }
+  }
+}

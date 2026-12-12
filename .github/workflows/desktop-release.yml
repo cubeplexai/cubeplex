@@ -1,0 +1,74 @@
+name: Desktop Release
+
+on:
+  push:
+    tags:
+      - 'desktop-v*'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish artifacts to GitHub Release'
+        required: false
+        default: 'false'
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: Build macOS (${{ matrix.arch }})
+    runs-on: macos-14
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Install dependencies
+        working-directory: frontend
+        run: pnpm install --frozen-lockfile
+
+      - name: Build @cubeplex/core and @cubeplex/desktop
+        working-directory: frontend
+        run: |
+          pnpm --filter @cubeplex/core build
+          pnpm --filter @cubeplex/desktop type-check
+          pnpm --filter @cubeplex/desktop test
+          pnpm --filter @cubeplex/desktop build
+
+      - name: Package macOS installer
+        working-directory: frontend/packages/desktop
+        env:
+          CSC_LINK: ${{ secrets.MACOS_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.MACOS_CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "${{ github.event_name }}" = "push" ] || [ "${{ inputs.publish }}" = "true" ]; then
+            pnpm exec electron-builder --mac --${{ matrix.arch }} --publish always
+          else
+            pnpm exec electron-builder --mac --${{ matrix.arch }} --publish never
+          fi
+
+      - name: Upload macOS build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cubeplex-desktop-macos-${{ matrix.arch }}
+          path: |
+            frontend/packages/desktop/release/*.dmg
+            frontend/packages/desktop/release/*.zip
+            frontend/packages/desktop/release/latest-mac.yml
+          if-no-files-found: warn

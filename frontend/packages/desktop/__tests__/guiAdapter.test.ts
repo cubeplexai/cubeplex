@@ -1,0 +1,140 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { BridgeRpcError } from '../electron/bridge/fsRunner'
+import { GuiAutomationAdapter, type GuiCommandRunner } from '../electron/bridge/guiAdapter'
+import { PolicyEngine } from '../electron/bridge/policyEngine'
+
+const tempDirs: string[] = []
+
+function makePolicy(): PolicyEngine {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cubeplex-gui-test-'))
+  tempDirs.push(dir)
+  return new PolicyEngine({ dataDir: dir })
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+describe('GuiAutomationAdapter', () => {
+  it('blocks calls when disabled or when kill switch is active', async () => {
+    const policy = makePolicy()
+    const runCommand = vi.fn<GuiCommandRunner>()
+    const adapter = new GuiAutomationAdapter(policy, {
+      binaryPath: '/usr/local/bin/agent-desktop',
+      enabled: false,
+      runCommand,
+    })
+
+    await expect(adapter.handle('req-1', 'list_windows', {})).rejects.toMatchObject({
+      code: 'PERMISSION_DENIED',
+    })
+
+    adapter.setEnabled(true)
+    policy.activateKillSwitch()
+    await expect(adapter.handle('req-2', 'list_windows', {})).rejects.toMatchObject({
+      code: 'PERMISSION_DENIED',
+    })
+    expect(runCommand).not.toHaveBeenCalled()
+  })
+
+  it('rejects CLI flag injection in app/ref/key parameters', async () => {
+    const policy = makePolicy()
+    policy.setApprovalMode('full_auto')
+    const runCommand = vi.fn<GuiCommandRunner>()
+    const adapter = new GuiAutomationAdapter(policy, {
+      binaryPath: '/usr/local/bin/agent-desktop',
+      enabled: true,
+      runCommand,
+    })
+
+    await expect(adapter.handle('req-1', 'snapshot', { app: '--headed' })).rejects.toBeInstanceOf(
+      BridgeRpcError,
+    )
+    await expect(adapter.handle('req-2', 'click', { ref: '-x' })).rejects.toMatchObject({
+      code: 'INVALID_PARAMS',
+    })
+    await expect(adapter.handle('req-3', 'press_key', { key: '--evil' })).rejects.toMatchObject({
+      code: 'INVALID_PARAMS',
+    })
+    expect(runCommand).not.toHaveBeenCalled()
+  })
+
+  it('runs background snapshot and click by default, passing --headed only when requested', async () => {
+    const policy = makePolicy()
+    policy.setApprovalMode('trust_session')
+    const runCommand = vi.fn<GuiCommandRunner>(async (_bin, args) => {
+      if (args[0] === 'snapshot') {
+        return { stdout: '[Window] @e1 Button("Save")', stderr: '', exitCode: 0 }
+      }
+      if (args[0] === 'screenshot') {
+        return { stdout: 'iVBORw0KGgo=\n', stderr: '', exitCode: 0 }
+      }
+      return { stdout: '', stderr: '', exitCode: 0 }
+    })
+
+    const adapter = new GuiAutomationAdapter(policy, {
+      binaryPath: '/usr/local/bin/agent-desktop',
+      enabled: true,
+      runCommand,
+    })
+
+    const snap = await adapter.handle('req-1', 'snapshot', { app: 'Finder', max_depth: 4 })
+    expect(snap).toEqual({ snapshot: '[Window] @e1 Button("Save")' })
+    expect(runCommand).toHaveBeenLastCalledWith(
+      '/usr/local/bin/agent-desktop',
+      ['snapshot', '--app', 'Finder', '--max-depth', '4'],
+      expect.any(Object),
+    )
+
+    const shot = await adapter.handle('req-2', 'screenshot', { app: 'Finder' })
+    expect(shot).toEqual({ image_b64: 'iVBORw0KGgo=', mime_type: 'image/png' })
+
+    await adapter.handle('req-3', 'click', { ref: '@e1', app: 'Finder' })
+    expect(runCommand).toHaveBeenLastCalledWith(
+      '/usr/local/bin/agent-desktop',
+      ['click', '--ref', '@e1', '--app', 'Finder'],
+      expect.any(Object),
+    )
+
+    await adapter.handle('req-4', 'click', { x: 100, y: 200, headed: true })
+    expect(runCommand).toHaveBeenLastCalledWith(
+      '/usr/local/bin/agent-desktop',
+      ['click', '--x', '100', '--y', '200', '--headed'],
+      expect.any(Object),
+    )
+  })
+
+  it('requires L1 approval in ask mode and aborts if cancelled while awaiting approval', async () => {
+    const policy = makePolicy()
+    policy.setApprovalMode('ask')
+    const runCommand = vi.fn<GuiCommandRunner>(async () => ({
+      stdout: '',
+      stderr: '',
+      exitCode: 0,
+    }))
+
+    let resolveApproval!: (approved: boolean) => void
+    const adapter = new GuiAutomationAdapter(policy, {
+      binaryPath: '/usr/local/bin/agent-desktop',
+      enabled: true,
+      runCommand,
+      requestApproval: () =>
+        new Promise<boolean>((resolve) => {
+          resolveApproval = resolve
+        }),
+    })
+
+    const promise = adapter.handle('req-cancel', 'type', { text: 'hello', ref: '@e2' })
+    adapter.cancel('req-cancel')
+    resolveApproval(true)
+
+    await expect(promise).rejects.toMatchObject({ code: 'CANCELLED' })
+    expect(runCommand).not.toHaveBeenCalled()
+  })
+})

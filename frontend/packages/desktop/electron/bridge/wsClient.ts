@@ -1,6 +1,7 @@
 import WebSocket from 'ws'
 import type { BrowserAdapter } from './browserAdapter'
 import { BridgeRpcError, type FsRunner } from './fsRunner'
+import type { GuiAutomationAdapter } from './guiAdapter'
 import type { PolicyEngine } from './policyEngine'
 import type { ShellRunner } from './shellRunner'
 import type { DesktopPlatform } from '../shared/types'
@@ -14,6 +15,7 @@ interface BridgeWsClientOptions {
   fsRunner: FsRunner
   shellRunner: ShellRunner
   browserAdapter?: BrowserAdapter
+  guiAdapter?: GuiAutomationAdapter
   getConnectionInfo: () => Promise<{
     baseUrl: string
     deviceId: string
@@ -85,7 +87,7 @@ export class BridgeWsClient {
         fs: true,
         shell: true,
         browser: Boolean(this.opts.browserAdapter?.isConnected()),
-        gui: false,
+        gui: Boolean(this.opts.guiAdapter?.isEnabled()),
       },
       authorized_roots: this.opts.policy.listRootMetadata(),
     })
@@ -94,6 +96,7 @@ export class BridgeWsClient {
   triggerEmergencyStop(): void {
     this.opts.policy.activateKillSwitch()
     this.opts.shellRunner.killAll()
+    this.opts.guiAdapter?.killAll()
     void this.opts.browserAdapter?.disconnectAll()
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.sendJson({
@@ -179,7 +182,7 @@ export class BridgeWsClient {
           fs: true,
           shell: true,
           browser: Boolean(this.opts.browserAdapter?.isConnected()),
-          gui: false,
+          gui: Boolean(this.opts.guiAdapter?.isEnabled()),
         },
         authorized_roots: this.opts.policy.listRootMetadata(),
       })
@@ -213,6 +216,7 @@ export class BridgeWsClient {
       }
       if (type === 'rpc.cancel' && typeof frame.request_id === 'string') {
         this.opts.shellRunner.cancel(frame.request_id)
+        this.opts.guiAdapter?.cancel(frame.request_id)
         return
       }
       if (type === 'rpc.request') {
@@ -267,6 +271,8 @@ export class BridgeWsClient {
         result = await this.opts.fsRunner.handle(method, params)
       } else if (namespace === 'browser' && this.opts.browserAdapter) {
         result = await this.opts.browserAdapter.handle(method, params)
+      } else if (namespace === 'gui' && this.opts.guiAdapter) {
+        result = await this.opts.guiAdapter.handle(requestId, method, params)
       } else if (namespace === 'shell' && method === 'execute') {
         result = await this.opts.shellRunner.execute(requestId, params, (stream, data) => {
           this.sendJson({
