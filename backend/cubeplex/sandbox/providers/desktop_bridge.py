@@ -1,0 +1,278 @@
+"""DesktopBridgeSandbox — Sandbox implementation backed by a remote Desktop Local Bridge."""
+
+from __future__ import annotations
+
+import base64
+from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from datetime import UTC, datetime
+from typing import Any
+
+from cubeplex.desktop.registry import DesktopBridgeError, DesktopDeviceRouter
+from cubeplex.sandbox.base import (
+    ExecuteResult,
+    FileEntry,
+    ProcessHandle,
+    ProcessHandleNotFoundError,
+    ProcessSnapshot,
+    Sandbox,
+    SandboxCapabilities,
+    SandboxError,
+    SandboxFileTooLargeError,
+)
+
+
+def _parse_iso_dt(value: Any) -> datetime:
+    if isinstance(value, str) and value:
+        try:
+            dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+        except ValueError:
+            pass
+    return datetime.now(UTC)
+
+
+def _translate_bridge_error(exc: DesktopBridgeError) -> Exception:
+    code = exc.code
+    if code == "FILE_NOT_FOUND":
+        return FileNotFoundError(exc.message)
+    if code in {"PATH_OUT_OF_SCOPE", "SENSITIVE_PATH_DENIED", "PERMISSION_DENIED"}:
+        return PermissionError(f"[{code}] {exc.message}")
+    if code == "FILE_TOO_LARGE":
+        return SandboxFileTooLargeError(exc.message)
+    if code == "PROCESS_NOT_FOUND":
+        return ProcessHandleNotFoundError(str(exc.details.get("provider_ref") or exc.message))
+    return SandboxError(f"[{code}] {exc.message}")
+
+
+class DesktopBridgeSandbox(Sandbox):
+    """Routes Sandbox FS and Shell operations to a user's Desktop client over Local Bridge."""
+
+    def __init__(
+        self,
+        *,
+        device_id: str,
+        router: DesktopDeviceRouter,
+        run_id: str,
+        conversation_id: str,
+        workdir: str = ".",
+    ) -> None:
+        self._device_id = device_id
+        self._router = router
+        self._run_id = run_id
+        self._conversation_id = conversation_id
+        self._workdir = workdir
+        self._run_env: dict[str, str] = {}
+
+    @property
+    def id(self) -> str:
+        return f"desktop:{self._device_id}"
+
+    @property
+    def workdir(self) -> str:
+        return self._workdir
+
+    @property
+    def provider_name(self) -> str:
+        return "desktop_bridge"
+
+    @property
+    def capabilities(self) -> SandboxCapabilities:
+        return SandboxCapabilities(
+            background=True,
+            reconnect=False,
+            persistent_volume=True,
+            pause=False,
+            reset_rootfs=False,
+            terminal=False,
+            browser=False,
+            egress_proxy=False,
+            network_policy=False,
+        )
+
+    def set_run_env(self, env: dict[str, str]) -> None:
+        self._run_env = dict(env)
+
+    async def _call(
+        self,
+        namespace: str,
+        method: str,
+        params: dict[str, Any],
+        *,
+        timeout_ms: int = 30_000,
+        on_chunk: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        async def _chunk_bridge(_stream: str, data: str) -> None:
+            if on_chunk is not None:
+                on_chunk(data)
+
+        try:
+            return await self._router.call_rpc(
+                self._device_id,
+                run_id=self._run_id,
+                conversation_id=self._conversation_id,
+                namespace=namespace,  # type: ignore[arg-type]
+                method=method,
+                params=params,
+                timeout_ms=timeout_ms,
+                on_chunk=_chunk_bridge if on_chunk is not None else None,
+            )
+        except DesktopBridgeError as exc:
+            raise _translate_bridge_error(exc) from exc
+
+    async def execute(
+        self,
+        command: str,
+        *,
+        timeout: int | None = None,
+        envs: dict[str, str] | None = None,
+        as_root: bool = False,
+        on_chunk: Callable[[str], None] | None = None,
+    ) -> ExecuteResult:
+        del as_root
+        merged_envs = {**self._run_env, **(envs or {})}
+        timeout_ms = max(1_000, int((timeout or 60) * 1000))
+        res = await self._call(
+            "shell",
+            "execute",
+            {
+                "command": command,
+                "cwd": self._workdir,
+                "timeout_ms": timeout_ms,
+                "envs": merged_envs,
+            },
+            timeout_ms=min(timeout_ms + 5_000, 600_000),
+            on_chunk=on_chunk,
+        )
+        return ExecuteResult(
+            output=str(res.get("output", "")),
+            exit_code=int(res["exit_code"]) if res.get("exit_code") is not None else None,
+        )
+
+    async def start(
+        self,
+        command: str,
+        *,
+        timeout: int | None = None,
+        provider_timeout: bool = False,
+        envs: dict[str, str] | None = None,
+        as_root: bool = False,
+        on_chunk: Callable[[str], None] | None = None,
+        on_started: Callable[[str], Any] | None = None,
+    ) -> ProcessHandle:
+        del provider_timeout, as_root, on_chunk
+        merged_envs = {**self._run_env, **(envs or {})}
+        res = await self._call(
+            "shell",
+            "start",
+            {
+                "command": command,
+                "cwd": self._workdir,
+                "timeout_ms": int(timeout * 1000) if timeout is not None else None,
+                "envs": merged_envs,
+            },
+        )
+        provider_ref = str(res["provider_ref"])
+        command_id = str(res.get("command_id") or provider_ref)
+        if on_started is not None:
+            maybe = on_started(provider_ref)
+            if hasattr(maybe, "__await__"):
+                await maybe
+        return ProcessHandle(
+            command_id=command_id,
+            provider_ref=provider_ref,
+            log_cursor=str(res.get("log_cursor")) if res.get("log_cursor") is not None else None,
+        )
+
+    async def poll(self, handle: ProcessHandle) -> ProcessSnapshot:
+        res = await self._call(
+            "shell",
+            "poll",
+            {
+                "provider_ref": handle.provider_ref,
+                "log_cursor": handle.log_cursor,
+            },
+        )
+        raw_status = str(res.get("status", "running"))
+        status_lit = raw_status if raw_status in {"running", "exited", "killed"} else "running"
+        return ProcessSnapshot(
+            status=status_lit,  # type: ignore[arg-type]
+            exit_code=int(res["exit_code"]) if res.get("exit_code") is not None else None,
+            new_output=str(res.get("new_output", "")),
+            log_cursor=str(res.get("log_cursor")) if res.get("log_cursor") is not None else None,
+            error=str(res["error"]) if res.get("error") is not None else None,
+        )
+
+    async def kill(self, handle: ProcessHandle) -> None:
+        await self._call("shell", "kill", {"provider_ref": handle.provider_ref})
+
+    async def upload(self, files: list[tuple[str, bytes]]) -> None:
+        for path, content in files:
+            await self._call(
+                "fs",
+                "write_bytes",
+                {
+                    "path": path,
+                    "content_b64": base64.b64encode(content).decode("ascii"),
+                },
+            )
+
+    async def download(self, paths: list[str]) -> list[tuple[str, bytes]]:
+        results: list[tuple[str, bytes]] = []
+        for path in paths:
+            res = await self._call("fs", "read_bytes", {"path": path})
+            raw_b64 = str(res.get("content_b64", ""))
+            results.append((path, base64.b64decode(raw_b64)))
+        return results
+
+    async def list_dir(self, path: str) -> list[FileEntry]:
+        res = await self._call("fs", "list_dir", {"path": path})
+        entries: list[FileEntry] = []
+        for item in res.get("entries", []):
+            entries.append(
+                FileEntry(
+                    path=str(item["path"]),
+                    name=str(item["name"]),
+                    is_dir=bool(item.get("is_dir", False)),
+                    size=int(item.get("size", 0)),
+                    modified_at=_parse_iso_dt(item.get("modified_at")),
+                )
+            )
+        return entries
+
+    async def stat_file(self, path: str) -> FileEntry:
+        res = await self._call("fs", "stat_file", {"path": path})
+        return FileEntry(
+            path=str(res.get("path", path)),
+            name=str(res.get("name", path.rsplit("/", 1)[-1])),
+            is_dir=bool(res.get("is_dir", False)),
+            size=int(res.get("size", 0)),
+            modified_at=_parse_iso_dt(res.get("modified_at")),
+        )
+
+    async def read_text(self, path: str, *, max_bytes: int | None = None) -> str:
+        params: dict[str, Any] = {"path": path}
+        if max_bytes is not None:
+            params["max_bytes"] = max_bytes
+        res = await self._call("fs", "read_text", params)
+        return str(res.get("content", ""))
+
+    def stream_file(self, path: str) -> AbstractAsyncContextManager[AsyncIterator[bytes]]:
+        @asynccontextmanager
+        async def _stream() -> AsyncIterator[AsyncIterator[bytes]]:
+            res = await self._call("fs", "read_bytes", {"path": path})
+            data = base64.b64decode(str(res.get("content_b64", "")))
+
+            async def _gen() -> AsyncIterator[bytes]:
+                if data:
+                    yield data
+
+            yield _gen()
+
+        return _stream()
+
+    async def is_healthy(self) -> bool:
+        return await self._router.is_device_online(self._device_id)
+
+    async def close(self) -> None:
+        return

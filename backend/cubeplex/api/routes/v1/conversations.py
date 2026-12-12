@@ -1079,6 +1079,8 @@ class SendMessageRequest(BaseModel):
     attachments: list[str] = []
     model_key: str | None = None
     reasoning: ReasoningControl | None = None
+    execution_target_type: Literal["cloud_sandbox", "desktop_device"] | None = None
+    execution_device_id: str | None = Field(default=None, max_length=20)
 
 
 class SendMessageResponse(BaseModel):
@@ -1616,6 +1618,81 @@ async def send_message(
                 if row is None or row.status not in {"pending", "attached"}:
                     raise AttachmentReferenceInvalidError(fid)
 
+    if request_obj.execution_target_type == "cloud_sandbox" and request_obj.execution_device_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="execution_device_id cannot be set when execution_target_type is cloud_sandbox",
+        )
+    if (
+        request_obj.execution_target_type == "desktop_device"
+        and not request_obj.execution_device_id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="execution_device_id is required when execution_target_type is desktop_device",
+        )
+    if request_obj.execution_target_type is None and request_obj.execution_device_id is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="execution_target_type is required when execution_device_id is provided",
+        )
+
+    effective_target_type = request_obj.execution_target_type
+    effective_device_id = request_obj.execution_device_id
+    if effective_target_type == "desktop_device" and effective_device_id is not None:
+        from sqlalchemy import select
+
+        from cubeplex.models.desktop import DesktopDevice
+
+        async with async_session_maker() as _dev_session:
+            dev = (
+                (
+                    await _dev_session.execute(
+                        select(DesktopDevice).where(
+                            DesktopDevice.id == effective_device_id,  # type: ignore[arg-type]
+                            DesktopDevice.org_id == ctx.org_id,  # type: ignore[arg-type]
+                        )
+                    )
+                )
+                .scalars()
+                .first()
+            )
+            if dev is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Desktop device not found",
+                )
+            if dev.user_id != ctx.user.id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="You do not own this desktop device",
+                )
+            if dev.status == "revoked":
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Desktop device has been revoked",
+                )
+
+    if effective_target_type is not None:
+        from sqlalchemy import update
+
+        async with async_session_maker() as _pref_session:
+            await _pref_session.execute(
+                update(Conversation)
+                .where(
+                    Conversation.id == conversation_id,  # type: ignore[arg-type]
+                    Conversation.org_id == ctx.org_id,  # type: ignore[arg-type]
+                    Conversation.workspace_id == ctx.workspace_id,  # type: ignore[arg-type]
+                )
+                .values(
+                    last_execution_target_type=effective_target_type,
+                    last_execution_device_id=(
+                        effective_device_id if effective_target_type == "desktop_device" else None
+                    ),
+                )
+            )
+            await _pref_session.commit()
+
     # Load the model catalog before admission. Preset resolution itself happens
     # in the admission transaction so an invalid selection cannot attach files
     # or mutate the conversation.
@@ -1680,6 +1757,8 @@ async def send_message(
         sandbox_mode=_sandbox_mode,
         topic_creator_user_id=_topic_creator_user_id,
         conversation_creator_user_id=conversation.creator_user_id,
+        execution_target_type=effective_target_type,
+        execution_device_id=effective_device_id,
     )
 
     try:
