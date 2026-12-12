@@ -319,7 +319,13 @@ export class DesktopAuthManager {
   async handleDeepLinkCallback(rawUrl: string): Promise<void> {
     try {
       const parsed = new URL(rawUrl)
-      if (parsed.protocol !== 'cubeplex:' || parsed.host !== 'auth') return
+      if (
+        parsed.protocol !== 'cubeplex:' ||
+        parsed.host !== 'auth' ||
+        parsed.pathname !== '/callback'
+      ) {
+        return
+      }
       const code = parsed.searchParams.get('code') ?? ''
       const state = parsed.searchParams.get('state') ?? ''
       await this.handleCallbackParams(code, state)
@@ -331,9 +337,8 @@ export class DesktopAuthManager {
   private async handleCallbackParams(code: string, state: string): Promise<void> {
     const flow = this.pendingFlow
     if (!flow) return
+    // Ignore mismatched/forged callbacks without cancelling the active login flow.
     if (!code || !state || !timingSafeEqualString(state, flow.state)) {
-      this.clearPendingFlow()
-      this.emitState(flow.profileId, 'Sign-in state mismatch. Please retry.')
       return
     }
     this.clearPendingFlow()

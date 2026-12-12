@@ -239,4 +239,52 @@ describe('DesktopAuthManager & ProfileStore', () => {
     expect(auth.getState().authenticated).toBe(true)
     expect(fs.existsSync(path.join(dir, 'auth-tokens.json'))).toBe(false)
   })
+
+  it('ignores deep-link callbacks with wrong pathname or mismatched state without aborting login', async () => {
+    const dir = makeTempDir()
+    const profiles = new ProfileStore(dir)
+    let openedUrl = ''
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          access_token: 'tok-ok',
+          refresh_token: 'rt-ok',
+          expires_in: 900,
+          device_id: 'ddev-12345678901234',
+          session_id: 'dsess-12345678901234',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    )
+
+    const auth = new DesktopAuthManager({
+      dataDir: dir,
+      appVersion: '0.11.0',
+      platform: 'macos',
+      cipher: testCipher,
+      getProfile: (id) => profiles.getById(id),
+      getActiveProfileId: () => profiles.list().activeProfileId,
+      openExternalUrl: async (url) => {
+        openedUrl = url
+      },
+      fetchImpl: fetchMock,
+    })
+
+    await auth.startLogin(DEFAULT_CLOUD_PROFILE_ID)
+    const realState = new URL(openedUrl).searchParams.get('state')
+    expect(realState).toBeTruthy()
+
+    // Forged pathname and mismatched state must be ignored without clearing pendingFlow.
+    await auth.handleDeepLinkCallback(`cubeplex://auth/other?code=abc&state=${realState}`)
+    await auth.handleDeepLinkCallback('cubeplex://auth/callback?code=abc&state=wrong-state')
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(auth.getState().authenticated).toBe(false)
+    expect(auth.getState().error).toBeNull()
+
+    // Real callback still succeeds.
+    await auth.handleDeepLinkCallback(`cubeplex://auth/callback?code=real-code&state=${realState}`)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(auth.getState().authenticated).toBe(true)
+    auth.dispose()
+  })
 })
