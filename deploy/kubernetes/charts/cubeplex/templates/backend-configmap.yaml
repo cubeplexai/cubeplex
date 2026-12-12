@@ -7,6 +7,10 @@
 {{- if .Values.tempo.enabled -}}
 {{- $overrides = omit $overrides "tracing" -}}
 {{- end -}}
+{{- $drainTimeout := int (dig "gracefulDrain" "timeoutSeconds" 21600 .Values.backend) -}}
+{{- $lifecycleOverrides := dig "lifecycle" dict $overrides -}}
+{{- $lifecycle := merge (deepCopy $lifecycleOverrides) (dict "graceful_drain_timeout_seconds" $drainTimeout) -}}
+{{- $overrides = omit $overrides "lifecycle" -}}
 {{- $sandboxCfg := .Values.backend.sandbox | default dict -}}
 {{- $sandboxProvider := (dig "provider" "cubepod" $sandboxCfg) | default "cubepod" -}}
 {{- $cubepodCfg := (dig "cubepod" dict $sandboxCfg) | default dict -}}
@@ -30,6 +34,8 @@ data:
       {{- with $overrides }}
       {{- toYaml . | nindent 6 }}
       {{- end }}
+      lifecycle:
+        {{- toYaml $lifecycle | nindent 8 }}
       database:
         host: {{ $pgHost | quote }}
         port: 5432

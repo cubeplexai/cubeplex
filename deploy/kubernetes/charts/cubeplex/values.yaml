@@ -29,6 +29,22 @@ image:
 
 backend:
   replicaCount: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      # Allow multiple older pods to stay Terminating in the background while
+      # draining long-running agent runs without blocking subsequent upgrades.
+      maxSurge: 5
+  gracefulDrain:
+    # Hard cap for RunManager.drain() (written to lifecycle.graceful_drain_timeout_seconds).
+    timeoutSeconds: 21600
+    # Extra Kubernetes terminationGracePeriodSeconds headroom above timeoutSeconds
+    # for preStop, HTTP/SSE transport shutdown, and DB/Redis/tracing teardown.
+    terminationHeadroomSeconds: 120
+    # Delay before SIGTERM reaches uvicorn so kube-proxy/Ingress finishes
+    # removing the Pod from Service Endpoints (prevents transient 502s).
+    preStopSleepSeconds: 5
   lifecycleMaintenance:
     # One release transition needs an explicit, single-writer data backfill.
     # Keep false for installs and ordinary upgrades; follow the upgrade guide.
@@ -87,6 +103,12 @@ backend:
 
 frontend:
   replicaCount: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  preStopSleepSeconds: 5
   service:
     port: 3000
   resources:

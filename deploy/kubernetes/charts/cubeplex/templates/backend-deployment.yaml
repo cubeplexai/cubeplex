@@ -1,3 +1,6 @@
+{{- $drainTimeout := int (dig "gracefulDrain" "timeoutSeconds" 21600 .Values.backend) -}}
+{{- $drainHeadroom := int (dig "gracefulDrain" "terminationHeadroomSeconds" 120 .Values.backend) -}}
+{{- $preStopSleep := int (dig "gracefulDrain" "preStopSleepSeconds" 5 .Values.backend) -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -7,6 +10,10 @@ metadata:
     app.kubernetes.io/component: backend
 spec:
   replicas: {{ .Values.backend.replicaCount }}
+  {{- with .Values.backend.strategy }}
+  strategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: {{ include "cubeplex.name" . }}
@@ -24,6 +31,7 @@ spec:
         prometheus.io/path: "/metrics"
         prometheus.io/port: "8000"
     spec:
+      terminationGracePeriodSeconds: {{ add $drainTimeout $drainHeadroom }}
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -78,6 +86,12 @@ spec:
               containerPort: 8443
               protocol: TCP
             {{- end }}
+          {{- if gt $preStopSleep 0 }}
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep {{ $preStopSleep }}"]
+          {{- end }}
           livenessProbe:
             httpGet:
               path: /health/live

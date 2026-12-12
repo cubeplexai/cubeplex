@@ -756,9 +756,74 @@ helm dependency update deploy/kubernetes/charts/cubeplex
 helm upgrade --install cubeplex deploy/kubernetes/charts/cubeplex \
   --namespace cubeplex --create-namespace \
   -f deploy/kubernetes/charts/cubeplex/values.yaml \
-  -f deploy/kubernetes/charts/cubeplex/values.local.yaml \
-  --wait --timeout 10m
+  -f deploy/kubernetes/charts/cubeplex/values.local.yaml
 ```
+
+### Upgrading without interrupting running conversations
+
+The chart configures zero-downtime rolling upgrades so long-running agent runs
+finish naturally without blocking releases:
+
+- **Rolling surge (`maxUnavailable: 0`, `maxSurge: 5`)**: Kubernetes starts the
+  new backend Pod and waits for `/health/ready` before removing the old Pod from
+  `Service` endpoints. Setting `maxSurge: 5` lets up to five older Pods stay
+  `Terminating` in the background while draining, so consecutive upgrades are
+  not blocked.
+- **Aligned long drain (`backend.gracefulDrain.timeoutSeconds: 21600`)**: The
+  chart writes `lifecycle.graceful_drain_timeout_seconds` to the backend
+  ConfigMap and automatically sets `terminationGracePeriodSeconds` to
+  `timeoutSeconds + terminationHeadroomSeconds` (`21720s` / ~6h by default).
+  Increase `timeoutSeconds` if your agent runs regularly exceed 6 hours.
+- **Endpoint drain grace (`preStopSleepSeconds: 5`)**: Both backend and frontend
+  containers sleep briefly before receiving `SIGTERM` so kube-proxy and Ingress
+  finish removing the old Pod from endpoints, preventing transient 502s.
+- **Seamless SSE resume**: Once the old backend Pod closes its HTTP/SSE
+  transport (`transport_shutdown_timeout_seconds: 10`), browsers automatically
+  reconnect to the new Pod and resume reading the same Redis Stream via
+  `Last-Event-ID` while the old Pod keeps executing to completion.
+
+**Upgrade procedure (best practices):**
+
+1. **Do not pass `--wait` to `helm upgrade`** during normal upgrades. Helm's
+   `--wait` waits for old `Terminating` backend Pods to disappear, which will
+   block and time out whenever an in-flight agent run is draining.
+2. **Wait for the new ReplicaSet to become Ready**, not for old Pods to exit.
+   `deploy/kubernetes/scripts/helm-install.sh` does this automatically. If you
+   upgrade directly from the OCI chart:
+
+   ```bash
+   helm upgrade --install cubeplex oci://ghcr.io/cubeplexai/charts/cubeplex \
+     --version <new-version> \
+     --namespace cubeplex --create-namespace \
+     --values values.local.yaml
+
+   # Verify the new Pod is Running & Ready (old Pods may stay Terminating while draining)
+   kubectl -n cubeplex get pods -l app.kubernetes.io/instance=cubeplex
+   ```
+
+3. **Monitor draining Pods (optional)**: Check how many runs remain on a
+   `Terminating` backend Pod via its logs (`Still draining: N run(s) remaining`):
+
+   ```bash
+   kubectl -n cubeplex logs <terminating-backend-pod> --tail=20
+   ```
+
+4. **Force-exit only when necessary**: If you must abort a stuck drain
+   immediately (for example, an emergency rollback), force-delete that Pod.
+   In-flight runs on that Pod will stop and be marked `stale` after
+   `lifecycle.stale_run_threshold_seconds` (default `180s`):
+
+   ```bash
+   kubectl -n cubeplex delete pod <terminating-backend-pod> --grace-period=0 --force
+   ```
+
+5. **Keep database migrations backward-compatible**: Because the new Pod's
+   `migrate` init container runs before old Pods finish draining, custom
+   deployments or patches should follow expand-and-contract migrations (add new
+   columns/tables before dropping old ones in a later release).
+6. **Frontend-only upgrades**: Restarting the frontend Pod never interrupts
+   agent runs; browsers briefly show `reconnecting` and resume from
+   `Last-Event-ID` once the new frontend Pod is Ready.
 
 ### Upgrading a database from before the task-lifecycle cutover
 
@@ -956,6 +1021,13 @@ image:
 
 backend:
   replicaCount: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 5 }
+  gracefulDrain:
+    timeoutSeconds: 21600           # RunManager.drain() cap (6h)
+    terminationHeadroomSeconds: 120 # added to terminationGracePeriodSeconds
+    preStopSleepSeconds: 5          # endpoint removal grace before SIGTERM
   service: { port: 8000 }
   sandbox:                          # see §4.5
     provider: "cubepod"             # "cubepod" | "opensandbox" | "local"
@@ -977,6 +1049,10 @@ backend:
 
 frontend:
   replicaCount: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  preStopSleepSeconds: 5
   service: { port: 3000 }
   resources: { ... }
 

@@ -717,9 +717,47 @@ helm dependency update deploy/kubernetes/charts/cubeplex
 helm upgrade --install cubeplex deploy/kubernetes/charts/cubeplex \
   --namespace cubeplex --create-namespace \
   -f deploy/kubernetes/charts/cubeplex/values.yaml \
-  -f deploy/kubernetes/charts/cubeplex/values.local.yaml \
-  --wait --timeout 10m
+  -f deploy/kubernetes/charts/cubeplex/values.local.yaml
 ```
+
+### 不中断在途对话的优雅升级最佳实践
+
+chart 默认配置了零停机滚动升级参数，让长时间运行的 Agent 对话可以在后台自然排空，同时不阻塞新版本发版：
+
+- **滚动并发排空（`maxUnavailable: 0`、`maxSurge: 5`）**：Kubernetes 会先启动新版本 backend Pod 并等其通过 `/health/ready`，再将老 Pod 从 `Service` Endpoints 摘除。`maxSurge: 5` 允许最多 5 个历史版本 Pod 在后台保持 `Terminating` 慢慢收尾，连续发版互不阻塞。
+- **自动对齐的长排空超时（`backend.gracefulDrain.timeoutSeconds: 21600`）**：chart 会将该值写入 backend ConfigMap 的 `lifecycle.graceful_drain_timeout_seconds`，并自动将 Pod 的 `terminationGracePeriodSeconds` 设为 `timeoutSeconds + terminationHeadroomSeconds`（默认 `21720s`，约 6 小时）。如果你的 Agent 经常运行超过 6 小时，按需调大 `timeoutSeconds` 即可。
+- **摘流缓冲（`preStopSleepSeconds: 5`）**：backend 和 frontend 容器在收到 `SIGTERM` 前默认先等待 5 秒，确保 kube-proxy 和 Ingress 已将老 Pod 从转发列表摘除，避免切换瞬间的短暂 502。
+- **SSE 无缝续接**：老 backend Pod 在关闭 HTTP/SSE 传输层（`transport_shutdown_timeout_seconds: 10`）后，浏览器会自动重连到**新 Pod**，并通过 `Last-Event-ID` 从共享 Redis Stream 持续读取老 Pod 正在输出的实时事件。
+
+**升级操作最佳实践：**
+
+1. **常规升级不要给 `helm upgrade` 加 `--wait`**：Helm 的 `--wait` 会死等所有 `Terminating` 的老 Pod 彻底消失；只要有长跑对话在排空，`--wait` 就会一直卡住直到超时。
+2. **只等待新版本 ReplicaSet Ready，不等老 Pod 退出**：仓库自带的 `deploy/kubernetes/scripts/helm-install.sh` 已自动按此方式校验。如果直接用 OCI chart 升级：
+
+   ```bash
+   helm upgrade --install cubeplex oci://ghcr.io/cubeplexai/charts/cubeplex \
+     --version <new-version> \
+     --namespace cubeplex --create-namespace \
+     --values values.local.yaml
+
+   # 确认新 Pod 已 Running 且 Ready（老 Pod 在排空期间保持 Terminating 属于正常现象）
+   kubectl -n cubeplex get pods -l app.kubernetes.io/instance=cubeplex
+   ```
+
+3. **观察后台排空进度（可选）**：查看 `Terminating` 状态的 backend Pod 日志（每 30 秒打印一次 `Still draining: N run(s) remaining`）：
+
+   ```bash
+   kubectl -n cubeplex logs <terminating-backend-pod> --tail=20
+   ```
+
+4. **仅在必要时强制终止**：如遇紧急回滚等情况需要立即终止排空，可强制删除该 Pod；该 Pod 上未完成的对话会中断，并在超过 `lifecycle.stale_run_threshold_seconds`（默认 `180s`）后自动标记为 `stale` 并解锁：
+
+   ```bash
+   kubectl -n cubeplex delete pod <terminating-backend-pod> --grace-period=0 --force
+   ```
+
+5. **保持数据库迁移向后兼容**：新 Pod 的 `migrate` init 容器会在老 Pod 排空结束前执行迁移，定制发版时应遵循扩展-收缩（expand-and-contract）原则，避免在老 Pod 仍在运行时直接删除旧列或旧表。
+6. **仅升级前端**：重启 frontend Pod 不会中断任何正在运行的对话；浏览器会短暂显示 `reconnecting`，新 frontend Pod Ready 后即通过 `Last-Event-ID` 无缝续接。
 
 ### 升级任务生命周期切换前的数据库 {#upgrading-a-database-from-before-the-task-lifecycle-cutover}
 
@@ -907,6 +945,13 @@ image:
 
 backend:
   replicaCount: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 5 }
+  gracefulDrain:
+    timeoutSeconds: 21600           # RunManager.drain() 上限（6 小时）
+    terminationHeadroomSeconds: 120 # 叠加到 terminationGracePeriodSeconds 的缓冲时间
+    preStopSleepSeconds: 5          # 收到 SIGTERM 前的摘流缓冲
   service: { port: 8000 }
   sandbox:                          # 见 §4.5
     provider: "cubepod"             # "cubepod" | "opensandbox" | "local"
@@ -928,6 +973,10 @@ backend:
 
 frontend:
   replicaCount: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  preStopSleepSeconds: 5
   service: { port: 3000 }
   resources: { ... }
 
