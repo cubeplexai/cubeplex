@@ -11,10 +11,11 @@ import asyncio
 import json
 from collections.abc import Collection, Mapping
 from dataclasses import asdict, dataclass
-from typing import Literal
+from typing import Any, Literal, cast
 
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 from sqlmodel import col
 
 from cubeplex.models.background_task import (
@@ -575,8 +576,15 @@ async def migrate_legacy_commands(
     checkpointed_notice_ids: Mapping[str, Collection[str]] | None = None,
 ) -> LegacyMigrationReport:
     """Plan or backfill legacy rows without committing the caller's transaction."""
+    conv_cols = load_only(
+        cast(Any, Conversation.id),
+        cast(Any, Conversation.deleted_at),
+        cast(Any, Conversation.execution_closed_at),
+        cast(Any, Conversation.execution_generation),
+    )
     statement = (
         select(SandboxCommand, Conversation)
+        .options(conv_cols)
         .join(Conversation, col(Conversation.id) == col(SandboxCommand.conversation_id))
         .where(col(SandboxCommand.task_id).is_(None))
         .order_by(col(SandboxCommand.created_at), col(SandboxCommand.id))
@@ -609,6 +617,7 @@ async def migrate_legacy_commands(
             migrated += 1
         managed_statement = (
             select(SandboxCommand, Conversation, BackgroundTask)
+            .options(conv_cols)
             .join(Conversation, col(Conversation.id) == col(SandboxCommand.conversation_id))
             .join(BackgroundTask, col(BackgroundTask.id) == col(SandboxCommand.task_id))
             .order_by(col(SandboxCommand.created_at), col(SandboxCommand.id))
