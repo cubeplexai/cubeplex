@@ -1,5 +1,26 @@
 const authorizedTabIds = new Set()
 let socket = null
+let keepaliveTimer = null
+let detachEpoch = 0
+
+function isSafeBrowserUrl(raw, allowAboutBlank) {
+  if (typeof raw !== 'string' || raw.trim().length === 0) return false
+  const trimmed = raw.trim()
+  if (allowAboutBlank && trimmed === 'about:blank') return true
+  try {
+    const parsed = new URL(trimmed)
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
+function stopKeepalive() {
+  if (keepaliveTimer) {
+    clearInterval(keepaliveTimer)
+    keepaliveTimer = null
+  }
+}
 
 async function broadcastTabs() {
   if (!socket || socket.readyState !== WebSocket.OPEN) return
@@ -17,17 +38,21 @@ async function broadcastTabs() {
       authorizedTabIds.delete(tabId)
     }
   }
-  socket.send(JSON.stringify({ type: 'tabs.update', tabs }))
+  if (socket && socket.readyState === WebSocket.OPEN) {
+    socket.send(JSON.stringify({ type: 'tabs.update', tabs }))
+  }
 }
 
 async function detachAllTabs() {
-  for (const tabId of Array.from(authorizedTabIds)) {
+  detachEpoch += 1
+  const toDetach = Array.from(authorizedTabIds)
+  authorizedTabIds.clear()
+  for (const tabId of toDetach) {
     try {
       await chrome.debugger.detach({ tabId })
     } catch {
       // Already detached.
     }
-    authorizedTabIds.delete(tabId)
   }
   await broadcastTabs()
 }
@@ -42,42 +67,97 @@ async function ensureAttached(tabId) {
   }
 }
 
+chrome.debugger.onDetach.addListener((source) => {
+  if (source.tabId != null && authorizedTabIds.has(source.tabId)) {
+    authorizedTabIds.delete(source.tabId)
+    void broadcastTabs()
+  }
+})
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  if (authorizedTabIds.has(tabId)) {
+    authorizedTabIds.delete(tabId)
+    void broadcastTabs()
+  }
+})
+
+function sendRpcError(requestId, code, message) {
+  if (socket && socket.readyState === WebSocket.OPEN) {
+    socket.send(
+      JSON.stringify({
+        type: 'rpc.response',
+        request_id: requestId,
+        ok: false,
+        error: { code, message },
+      }),
+    )
+  }
+}
+
 async function handleRpc(frame) {
   const { request_id: requestId, method, params = {} } = frame
+  const startEpoch = detachEpoch
   try {
-    let tabId = params.tab_id ? Number(params.tab_id) : Array.from(authorizedTabIds)[0]
     if (method === 'open_tab') {
-      const created = await chrome.tabs.create({ url: String(params.url || 'about:blank') })
-      if (created.id != null) {
-        authorizedTabIds.add(created.id)
-        await broadcastTabs()
+      const url =
+        params.url === undefined || params.url === null || params.url === ''
+          ? 'about:blank'
+          : params.url
+      if (!isSafeBrowserUrl(url, true)) {
+        sendRpcError(requestId, 'PERMISSION_DENIED', 'Disallowed URL scheme for open_tab')
+        return
       }
-      socket?.send(
-        JSON.stringify({
-          type: 'rpc.response',
-          request_id: requestId,
-          ok: true,
-          result: { tabId: String(created.id ?? ''), url: created.url ?? '' },
-        }),
-      )
+      const created = await chrome.tabs.create({ url: String(url) })
+      if (socket && socket.readyState === WebSocket.OPEN) {
+        socket.send(
+          JSON.stringify({
+            type: 'rpc.response',
+            request_id: requestId,
+            ok: true,
+            result: {
+              tabId: String(created.id ?? ''),
+              url: created.url ?? String(url),
+              authorized: false,
+            },
+          }),
+        )
+      }
       return
     }
 
-    if (tabId == null || !authorizedTabIds.has(tabId)) {
-      socket?.send(
-        JSON.stringify({
-          type: 'rpc.response',
-          request_id: requestId,
-          ok: false,
-          error: { code: 'TAB_NOT_AUTHORIZED', message: 'Tab is not authorized by user' },
-        }),
-      )
+    let tabId
+    if (params.tab_id !== undefined && params.tab_id !== null) {
+      if (typeof params.tab_id !== 'string' || params.tab_id.trim().length === 0) {
+        sendRpcError(requestId, 'TAB_NOT_AUTHORIZED', 'Invalid tab_id')
+        return
+      }
+      tabId = Number(params.tab_id)
+    } else {
+      tabId = Array.from(authorizedTabIds)[0]
+    }
+
+    if (!Number.isInteger(tabId) || !authorizedTabIds.has(tabId)) {
+      sendRpcError(requestId, 'TAB_NOT_AUTHORIZED', 'Tab is not authorized by user')
       return
     }
 
     await ensureAttached(tabId)
+    if (detachEpoch !== startEpoch || !authorizedTabIds.has(tabId)) {
+      try {
+        await chrome.debugger.detach({ tabId })
+      } catch {
+        // ignore
+      }
+      sendRpcError(requestId, 'USER_ABORTED', 'Tab authorization was revoked')
+      return
+    }
+
     let result = {}
     if (method === 'navigate') {
+      if (!isSafeBrowserUrl(params.url, false)) {
+        sendRpcError(requestId, 'PERMISSION_DENIED', 'Disallowed URL scheme for navigate')
+        return
+      }
       await chrome.debugger.sendCommand({ tabId }, 'Page.navigate', { url: String(params.url) })
       result = { ok: true, tabId: String(tabId) }
     } else if (method === 'screenshot') {
@@ -95,78 +175,138 @@ async function handleRpc(frame) {
       )
       result = { url: tab.url || '', title: tab.title || '', yamlSnapshot: lines.join('\n') }
     } else {
-      result = { ok: true, method, tabId: String(tabId) }
+      sendRpcError(requestId, 'INVALID_PARAMS', `Unsupported browser method: ${String(method)}`)
+      return
     }
 
-    socket?.send(
-      JSON.stringify({
-        type: 'rpc.response',
-        request_id: requestId,
-        ok: true,
-        result,
-      }),
-    )
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      socket.send(
+        JSON.stringify({
+          type: 'rpc.response',
+          request_id: requestId,
+          ok: true,
+          result,
+        }),
+      )
+    }
   } catch (err) {
-    socket?.send(
-      JSON.stringify({
-        type: 'rpc.response',
-        request_id: requestId,
-        ok: false,
-        error: { code: 'INTERNAL_ERROR', message: String(err?.message || err) },
-      }),
-    )
+    sendRpcError(requestId, 'INTERNAL_ERROR', String(err?.message || err))
   }
 }
 
 function connectRelay(port, token) {
-  if (socket) {
-    try {
-      socket.close()
-    } catch {
-      // ignore
+  return new Promise((resolve) => {
+    stopKeepalive()
+    if (socket) {
+      const prior = socket
+      socket = null
+      try {
+        prior.close()
+      } catch {
+        // ignore
+      }
     }
-  }
-  socket = new WebSocket(`ws://127.0.0.1:${port}/relay?token=${encodeURIComponent(token)}`)
-  socket.addEventListener('open', () => {
-    void broadcastTabs()
-  })
-  socket.addEventListener('message', (event) => {
-    let msg
-    try {
-      msg = JSON.parse(String(event.data))
-    } catch {
-      return
+
+    let settled = false
+    const finish = (ok, error) => {
+      if (settled) return
+      settled = true
+      resolve(ok ? { ok: true } : { ok: false, error })
     }
-    if (msg.type === 'disconnect_all') {
-      void detachAllTabs()
-    } else if (msg.type === 'tab.disconnect' && msg.tab_id) {
-      const id = Number(msg.tab_id)
-      authorizedTabIds.delete(id)
-      void chrome.debugger.detach({ tabId: id }).catch(() => {})
+
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/relay?token=${encodeURIComponent(token)}`)
+    socket = ws
+
+    ws.addEventListener('open', () => {
+      if (socket !== ws) return
       void broadcastTabs()
-    } else if (msg.type === 'rpc.request') {
-      void handleRpc(msg)
-    }
+      keepaliveTimer = setInterval(() => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }))
+        }
+      }, 20_000)
+      // Allow immediate 4401 rejection to surface before confirming open.
+      setTimeout(() => {
+        if (socket === ws && ws.readyState === WebSocket.OPEN) {
+          finish(true)
+        }
+      }, 150)
+    })
+
+    ws.addEventListener('close', (ev) => {
+      if (socket === ws) {
+        socket = null
+        stopKeepalive()
+        void detachAllTabs()
+      }
+      if (!settled) {
+        const reason = ev.code === 4401 ? 'Invalid pairing token' : `Relay closed (${ev.code})`
+        finish(false, reason)
+      }
+    })
+
+    ws.addEventListener('error', () => {
+      finish(false, `Could not connect to 127.0.0.1:${port}`)
+    })
+
+    ws.addEventListener('message', (event) => {
+      if (socket !== ws) return
+      let msg
+      try {
+        msg = JSON.parse(String(event.data))
+      } catch {
+        return
+      }
+      if (msg.type === 'pong') {
+        return
+      }
+      if (msg.type === 'disconnect_all') {
+        void detachAllTabs()
+      } else if (msg.type === 'tab.disconnect' && msg.tab_id) {
+        const id = Number(msg.tab_id)
+        authorizedTabIds.delete(id)
+        void chrome.debugger.detach({ tabId: id }).catch(() => {})
+        void broadcastTabs()
+      } else if (msg.type === 'rpc.request') {
+        void handleRpc(msg)
+      }
+    })
   })
 }
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message.type === 'pair') {
-    void chrome.storage.local.set({ port: message.port, token: message.token })
-    connectRelay(message.port, message.token)
-    sendResponse({ ok: true })
-  } else if (message.type === 'authorize_active_tab') {
-    void chrome.tabs.query({ active: true, currentWindow: true }).then((tabs) => {
-      const active = tabs[0]
-      if (active?.id != null) {
-        authorizedTabIds.add(active.id)
-        void broadcastTabs()
-      }
-      sendResponse({ ok: true, count: authorizedTabIds.size })
-    })
+    const port = Number(message.port)
+    const token = typeof message.token === 'string' ? message.token.trim() : ''
+    if (!Number.isInteger(port) || port < 1 || port > 65535 || !token) {
+      sendResponse({ ok: false, error: 'Invalid port or pairing token' })
+      return false
+    }
+    void chrome.storage.local
+      .set({ port, token })
+      .then(() => connectRelay(port, token))
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }))
     return true
-  } else if (message.type === 'detach_all') {
-    void detachAllTabs().then(() => sendResponse({ ok: true }))
+  }
+  if (message.type === 'authorize_active_tab') {
+    void chrome.tabs
+      .query({ active: true, currentWindow: true })
+      .then((tabs) => {
+        const active = tabs[0]
+        if (active?.id != null) {
+          authorizedTabIds.add(active.id)
+          void broadcastTabs()
+        }
+        sendResponse({ ok: true, count: authorizedTabIds.size })
+      })
+      .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }))
+    return true
+  }
+  if (message.type === 'detach_all') {
+    void detachAllTabs()
+      .then(() => sendResponse({ ok: true }))
+      .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }))
     return true
   }
   return false

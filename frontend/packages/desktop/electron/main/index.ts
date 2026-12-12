@@ -157,13 +157,17 @@ async function bootstrap(): Promise<void> {
   const shellRunner = new ShellRunner(policy, {
     requestApproval: requestLocalApproval,
   })
+  let bridgeClient: BridgeWsClient | null = null
+
   const browserAdapter = new BrowserAdapter(policy, {
     onStateChanged: () => {
       bridgeClient?.sendCapabilitiesUpdate()
       emitBridgeState()
     },
   })
-  void browserAdapter.startRelay().catch(() => {})
+  void browserAdapter.startRelay().catch((err: unknown) => {
+    console.error('[cubeplex-desktop] Browser relay failed to start:', err)
+  })
 
   const auth = new DesktopAuthManager({
     dataDir,
@@ -179,7 +183,7 @@ async function bootstrap(): Promise<void> {
   })
 
   const buildBridgeSnapshot = (): BridgeStateSnapshot => ({
-    status: bridgeClient.getStatus(),
+    status: bridgeClient?.getStatus() ?? 'disconnected',
     killSwitchActive: policy.isKillSwitchActive(),
     approvalMode: policy.getApprovalMode(),
     roots: policy.listRoots(),
@@ -191,7 +195,7 @@ async function bootstrap(): Promise<void> {
     sendToWindow('cubeplex:bridge-changed', buildBridgeSnapshot())
   }
 
-  const bridgeClient = new BridgeWsClient({
+  bridgeClient = new BridgeWsClient({
     appVersion: app.getVersion(),
     platform: resolvePlatform(),
     policy,

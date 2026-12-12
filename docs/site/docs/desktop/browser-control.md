@@ -16,6 +16,6 @@ CubePlex Desktop lets agents inspect and interact with **explicitly authorized t
 
 ## Tab Authorization & Safety
 
-- **Explicit Tab Approval**: Agents can only access tabs you approve via **Authorize Current Tab** in the extension popup. Any call targeting an unapproved tab is rejected locally with `TAB_NOT_AUTHORIZED`.
-- **Per-Tab Disconnect**: Detach any single tab from the Desktop **Browser** tab or the extension popup.
+- **Explicit Tab Approval**: Agents can only inspect or interact with tabs you approve via **Authorize Current Tab** in the extension popup. Tabs opened via `open_tab` still require explicit approval before interaction, and any call targeting an unapproved tab is rejected locally with `TAB_NOT_AUTHORIZED`.
+- **Per-Tab & Full Disconnect**: Detach any single tab from the Desktop **Browser** tab, or detach all tabs at once from either the Desktop **Browser** tab or the extension popup (**Disconnect All Tabs**).
 - **Instant Kill Switch**: Pressing `Cmd+Shift+.` (macOS) or `Ctrl+Shift+.` (Windows) immediately detaches `chrome.debugger` from all authorized tabs and aborts in-flight browser actions.

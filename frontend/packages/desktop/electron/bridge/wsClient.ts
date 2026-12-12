@@ -213,6 +213,7 @@ export class BridgeWsClient {
       }
       if (type === 'rpc.cancel' && typeof frame.request_id === 'string') {
         this.opts.shellRunner.cancel(frame.request_id)
+        this.opts.browserAdapter?.cancel(frame.request_id)
         return
       }
       if (type === 'rpc.request') {
@@ -266,7 +267,7 @@ export class BridgeWsClient {
       if (namespace === 'fs') {
         result = await this.opts.fsRunner.handle(method, params)
       } else if (namespace === 'browser' && this.opts.browserAdapter) {
-        result = await this.opts.browserAdapter.handle(method, params)
+        result = await this.opts.browserAdapter.handle(method, params, requestId)
       } else if (namespace === 'shell' && method === 'execute') {
         result = await this.opts.shellRunner.execute(requestId, params, (stream, data) => {
           this.sendJson({

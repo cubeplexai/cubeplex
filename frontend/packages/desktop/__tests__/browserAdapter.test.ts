@@ -75,4 +75,58 @@ describe('BrowserAdapter', () => {
     expect(adapter.getSnapshot().authorizedTabs).toEqual([])
     extWs.close()
   })
+
+  it('rejects web origins (CSWSH), unsafe URL schemes, invalid tab_id, and cancels in-flight RPCs', async () => {
+    const policy = new PolicyEngine()
+    const adapter = new BrowserAdapter(policy)
+    activeAdapters.push(adapter)
+
+    const port = await adapter.startRelay()
+    const { pairingToken } = adapter.getSnapshot()
+
+    // Web page Origin is rejected at HTTP upgrade (403).
+    const evilWs = new WebSocket(`ws://127.0.0.1:${port}/relay?token=${pairingToken}`, {
+      headers: { Origin: 'https://evil.example' },
+    })
+    const upgradeStatus = await new Promise<number>((resolve) => {
+      evilWs.on('unexpected-response', (_req, res) => resolve(res.statusCode ?? 0))
+    })
+    expect(upgradeStatus).toBe(403)
+
+    // Extension Origin connects cleanly.
+    const extWs = new WebSocket(`ws://127.0.0.1:${port}/relay?token=${pairingToken}`, {
+      headers: { Origin: 'chrome-extension://abcdefghijklmnop' },
+    })
+    await new Promise<void>((resolve) => extWs.on('open', () => resolve()))
+    extWs.send(
+      JSON.stringify({
+        type: 'tabs.update',
+        tabs: [{ tabId: 'tab-1', url: 'https://cubeplex.ai', title: 'CubePlex', active: true }],
+      }),
+    )
+    await new Promise((r) => setTimeout(r, 30))
+
+    // Unsafe schemes are blocked locally.
+    await expect(adapter.handle('open_tab', { url: 'file:///etc/passwd' })).rejects.toMatchObject({
+      code: 'PERMISSION_DENIED',
+    })
+    await expect(
+      adapter.handle('navigate', { tab_id: 'tab-1', url: 'javascript:alert(1)' }),
+    ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+
+    // Non-string or empty tab_id is rejected instead of falling back to first tab.
+    await expect(adapter.handle('snapshot', { tab_id: '' })).rejects.toMatchObject({
+      code: 'TAB_NOT_AUTHORIZED',
+    })
+    await expect(adapter.handle('snapshot', { tab_id: 123 })).rejects.toMatchObject({
+      code: 'TAB_NOT_AUTHORIZED',
+    })
+
+    // In-flight RPC is rejected when cancelled via externalRequestId.
+    const pendingRpc = adapter.handle('snapshot', { tab_id: 'tab-1' }, 'ext-req-9')
+    adapter.cancel('ext-req-9')
+    await expect(pendingRpc).rejects.toMatchObject({ code: 'CANCELLED' })
+
+    extWs.close()
+  })
 })
