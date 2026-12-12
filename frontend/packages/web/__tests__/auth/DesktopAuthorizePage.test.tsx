@@ -37,15 +37,25 @@ describe('DesktopAuthorizePage', () => {
     vi.restoreAllMocks()
   })
 
-  it('validates redirect_uri strictly against cubeplex:// and ASCII loopback callbacks', () => {
+  it('validates redirect_uri strictly against cubeplex:// and 127.0.0.1 unprivileged loopback callbacks', () => {
     expect(isValidDesktopRedirectUri('cubeplex://auth/callback')).toBe(true)
+    expect(isValidDesktopRedirectUri('http://127.0.0.1:1024/callback')).toBe(true)
     expect(isValidDesktopRedirectUri('http://127.0.0.1:43123/callback')).toBe(true)
-    expect(isValidDesktopRedirectUri('http://localhost:8765/callback')).toBe(true)
+    expect(isValidDesktopRedirectUri('http://127.0.0.1:65535/callback')).toBe(true)
+    expect(isValidDesktopRedirectUri('http://localhost:8765/callback')).toBe(false)
     expect(isValidDesktopRedirectUri('http://127.0.0.1:0/callback')).toBe(false)
+    expect(isValidDesktopRedirectUri('http://127.0.0.1:80/callback')).toBe(false)
+    expect(isValidDesktopRedirectUri('http://127.0.0.1:1023/callback')).toBe(false)
     expect(isValidDesktopRedirectUri('http://127.0.0.1:70000/callback')).toBe(false)
     expect(isValidDesktopRedirectUri('https://evil.example.com/callback')).toBe(false)
     expect(isValidDesktopRedirectUri('javascript:alert(1)')).toBe(false)
     expect(isSafeDesktopRedirectUrl('cubeplex://auth/callback?code=abc&state=xyz')).toBe(true)
+    expect(isSafeDesktopRedirectUrl('http://127.0.0.1:43123/callback?code=abc&state=xyz')).toBe(
+      true,
+    )
+    expect(isSafeDesktopRedirectUrl('http://localhost:8765/callback?code=abc&state=xyz')).toBe(
+      false,
+    )
     expect(isSafeDesktopRedirectUrl('https://evil.example.com/?code=abc')).toBe(false)
   })
 

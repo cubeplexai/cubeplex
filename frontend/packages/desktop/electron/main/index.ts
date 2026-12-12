@@ -10,6 +10,7 @@ import {
   Menu,
   nativeImage,
   safeStorage,
+  session,
   shell,
   Tray,
 } from 'electron'
@@ -60,21 +61,77 @@ function isAllowedExternalUrl(raw: string): boolean {
   }
 }
 
-function validateSafeLocalPath(targetPath: string, homeDir: string): string {
+const VALID_THEMES = new Set<DesktopSettings['theme']>(['light', 'dark', 'system'])
+const VALID_LOCALES = new Set<DesktopSettings['locale']>(['en', 'zh'])
+
+function sanitizeSettingsPatch(current: DesktopSettings, patch: unknown): DesktopSettings {
+  if (!patch || typeof patch !== 'object') return current
+  const raw = patch as Record<string, unknown>
+  return {
+    hideToTrayOnClose:
+      typeof raw.hideToTrayOnClose === 'boolean'
+        ? raw.hideToTrayOnClose
+        : current.hideToTrayOnClose,
+    theme:
+      typeof raw.theme === 'string' && VALID_THEMES.has(raw.theme as DesktopSettings['theme'])
+        ? (raw.theme as DesktopSettings['theme'])
+        : current.theme,
+    locale:
+      typeof raw.locale === 'string' && VALID_LOCALES.has(raw.locale as DesktopSettings['locale'])
+        ? (raw.locale as DesktopSettings['locale'])
+        : current.locale,
+  }
+}
+
+function buildContentSecurityPolicy(devServerOrigin: string | null): string {
+  if (devServerOrigin) {
+    return [
+      `default-src 'self' ${devServerOrigin}`,
+      `script-src 'self' 'unsafe-inline' 'unsafe-eval' ${devServerOrigin}`,
+      `style-src 'self' 'unsafe-inline' ${devServerOrigin}`,
+      `img-src 'self' data: blob: ${devServerOrigin}`,
+      `font-src 'self' data: ${devServerOrigin}`,
+      `connect-src 'self' ${devServerOrigin} https: http://127.0.0.1:* http://localhost:* wss: ws://127.0.0.1:* ws://localhost:*`,
+      "object-src 'none'",
+      "base-uri 'self'",
+      "frame-ancestors 'none'",
+    ].join('; ')
+  }
+  return [
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob:",
+    "font-src 'self' data:",
+    "connect-src 'self' https: http://127.0.0.1:* http://localhost:* wss: ws://127.0.0.1:* ws://localhost:*",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "frame-ancestors 'none'",
+  ].join('; ')
+}
+
+function validateSafeLocalPath(targetPath: string, allowedDirs: string[]): string {
   if (typeof targetPath !== 'string' || targetPath.length === 0 || targetPath.includes('\0')) {
     throw new Error('Invalid file path')
   }
-  if (targetPath.startsWith('\\\\') || targetPath.startsWith('//')) {
+  if (/^[\\/]{2}/.test(targetPath)) {
     throw new Error('Network paths are not allowed')
   }
   if (!path.isAbsolute(targetPath)) {
     throw new Error('Path must be absolute')
   }
-  const resolvedHome = fs.realpathSync(homeDir)
   const resolvedTarget = fs.realpathSync(targetPath)
-  const rel = path.relative(resolvedHome, resolvedTarget)
-  if (rel.startsWith('..') || path.isAbsolute(rel)) {
-    throw new Error('Path is outside allowed user home directory')
+  const isAllowed = allowedDirs.some((dir) => {
+    try {
+      const resolvedDir = fs.realpathSync(dir)
+      const rel = path.relative(resolvedDir, resolvedTarget)
+      return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))
+    } catch {
+      return false
+    }
+  })
+  if (!isAllowed) {
+    throw new Error('Path is outside allowed directories')
   }
   return resolvedTarget
 }
@@ -82,6 +139,8 @@ function validateSafeLocalPath(targetPath: string, homeDir: string): string {
 let mainWindow: BrowserWindow | null = null
 let tray: Tray | null = null
 let isQuitting = false
+let pendingDeepLinkUrl: string | null = null
+let deepLinkHandler: ((url: string) => void) | null = null
 
 function sendToWindow(channel: string, payload: unknown): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -295,7 +354,7 @@ async function bootstrap(): Promise<void> {
 
   ipcMain.handle('cubeplex:settings:get', () => settings)
   ipcMain.handle('cubeplex:settings:update', (_ev, patch: Partial<DesktopSettings>) => {
-    settings = { ...settings, ...patch }
+    settings = sanitizeSettingsPatch(settings, patch)
     saveSettings(dataDir, settings)
     return settings
   })
@@ -307,7 +366,8 @@ async function bootstrap(): Promise<void> {
     await shell.openExternal(url)
   })
   ipcMain.handle('cubeplex:shell:reveal-in-file-manager', (_ev, targetPath: string) => {
-    const safePath = validateSafeLocalPath(targetPath, app.getPath('home'))
+    const allowedDirs = [app.getPath('home'), ...policy.listRoots().map((r) => r.path)]
+    const safePath = validateSafeLocalPath(targetPath, allowedDirs)
     shell.showItemInFolder(safePath)
   })
 
@@ -315,6 +375,16 @@ async function bootstrap(): Promise<void> {
   const distIndexPath = path.join(__dirname, '../../dist/index.html')
   const allowedOrigin = devServerUrl ? new URL(devServerUrl).origin : null
   const allowedFileUrl = pathToFileURL(distIndexPath).href
+  const cspHeader = buildContentSecurityPolicy(allowedOrigin)
+
+  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    callback({
+      responseHeaders: {
+        ...details.responseHeaders,
+        'Content-Security-Policy': [cspHeader],
+      },
+    })
+  })
 
   const isAllowedAppNavigation = (targetUrl: string): boolean => {
     try {
@@ -406,11 +476,15 @@ async function bootstrap(): Promise<void> {
 
   createWindow()
 
-  app.on('open-url', (event, url) => {
-    event.preventDefault()
+  deepLinkHandler = (url: string) => {
     void auth.handleDeepLinkCallback(url)
     showOrCreateWindow()
-  })
+  }
+  if (pendingDeepLinkUrl) {
+    const queued = pendingDeepLinkUrl
+    pendingDeepLinkUrl = null
+    deepLinkHandler(queued)
+  }
 
   app.on('second-instance', (_event, argv) => {
     const deepLink = argv.find((arg) => arg.startsWith('cubeplex://'))
@@ -435,5 +509,14 @@ const gotLock = app.requestSingleInstanceLock()
 if (!gotLock) {
   app.quit()
 } else {
+  // Register before app.whenReady() so macOS cold-start deep links are never dropped.
+  app.on('open-url', (event, url) => {
+    event.preventDefault()
+    if (deepLinkHandler) {
+      deepLinkHandler(url)
+    } else {
+      pendingDeepLinkUrl = url
+    }
+  })
   void bootstrap()
 }

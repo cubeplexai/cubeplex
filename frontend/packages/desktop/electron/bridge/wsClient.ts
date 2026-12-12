@@ -224,8 +224,8 @@ export class BridgeWsClient {
       this.clearTimers()
       this.setStatus('disconnected')
       if (this.stopped || myGen !== this.connectGen) return
-      // Permanent revocation/mismatch stops auto-reconnect.
-      if (code === 4001 || code === 4403) {
+      // Permanent revocation/mismatch or superseded connection stops auto-reconnect.
+      if (code === 4001 || code === 4002 || code === 4403) {
         return
       }
       if (code === 4401) {

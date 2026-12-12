@@ -81,23 +81,35 @@ export function ChatWorkbench({
               </p>
             </div>
           ) : (
-            messages.map((msg) => {
-              const text = getTextContent(msg)
-              const isUser = msg.role === 'user'
-              return (
-                <div key={msg.id} className={`flex ${isUser ? 'justify-end' : 'justify-start'}`}>
+            messages
+              .filter((msg) => {
+                if (msg.role === 'tool_result') return false
+                if (msg.metadata && Boolean((msg.metadata as { synthetic?: unknown }).synthetic)) {
+                  return false
+                }
+                const text = getTextContent(msg)
+                return Boolean(text) || (isStreaming && msg.role === 'assistant')
+              })
+              .map((msg, idx) => {
+                const text = getTextContent(msg)
+                const isUser = msg.role === 'user'
+                return (
                   <div
-                    className={`max-w-[85%] rounded-lg px-3.5 py-2.5 text-sm leading-relaxed whitespace-pre-wrap ${
-                      isUser
-                        ? 'bg-muted text-foreground'
-                        : 'border border-border bg-card text-foreground'
-                    }`}
+                    key={msg.id || `msg-${idx}`}
+                    className={`flex ${isUser ? 'justify-end' : 'justify-start'}`}
                   >
-                    {text || (isStreaming && !isUser ? '…' : '')}
+                    <div
+                      className={`max-w-[85%] rounded-lg px-3.5 py-2.5 text-sm leading-relaxed whitespace-pre-wrap ${
+                        isUser
+                          ? 'bg-muted text-foreground'
+                          : 'border border-border bg-card text-foreground'
+                      }`}
+                    >
+                      {text || (isStreaming && !isUser ? '…' : '')}
+                    </div>
                   </div>
-                </div>
-              )
-            })
+                )
+              })
           )}
           {error && (
             <div className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">
