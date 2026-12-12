@@ -1,0 +1,154 @@
+import crypto from 'node:crypto'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { DesktopAuthManager, generatePkcePair, type TokenCipher } from '../electron/main/auth'
+import {
+  DEFAULT_CLOUD_PROFILE_ID,
+  normalizeServerUrl,
+  ProfileStore,
+} from '../electron/main/profiles'
+
+const testCipher: TokenCipher = {
+  encrypt: (plain) => `test:${Buffer.from(plain, 'utf-8').toString('base64')}`,
+  decrypt: (cipher) => Buffer.from(cipher.slice(5), 'base64').toString('utf-8'),
+}
+
+const tempDirs: string[] = []
+
+function makeTempDir(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cubeplex-desktop-test-'))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+  vi.restoreAllMocks()
+})
+
+describe('DesktopAuthManager & ProfileStore', () => {
+  it('generates RFC 7636 S256 PKCE pairs accurately', () => {
+    const pair = generatePkcePair()
+    expect(pair.verifier.length).toBeGreaterThanOrEqual(43)
+    const expected = crypto.createHash('sha256').update(pair.verifier).digest('base64url')
+    expect(pair.challenge).toBe(expected)
+    expect(pair.state.length).toBeGreaterThanOrEqual(24)
+  })
+
+  it('validates and normalizes server URLs and probes /api/v1/system/info', async () => {
+    expect(normalizeServerUrl('https://cloud.cubeplex.ai///')).toBe('https://cloud.cubeplex.ai')
+    expect(normalizeServerUrl('http://localhost:8000/')).toBe('http://localhost:8000')
+    expect(() => normalizeServerUrl('http://insecure.example.com')).toThrow()
+    expect(() => normalizeServerUrl('https://user:pass@example.com')).toThrow()
+
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(
+        new Response(
+          JSON.stringify({ desktop_bridge_enabled: true, min_desktop_version: '0.1.0' }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      )
+    const dir = makeTempDir()
+    const store = new ProfileStore(dir, fetchMock)
+    const added = await store.add('https://selfhosted.acme.internal/', 'Acme')
+    expect(added.baseUrl).toBe('https://selfhosted.acme.internal')
+    expect(added.desktopBridgeEnabled).toBe(true)
+    expect(store.getActive().id).toBe(added.id)
+    expect(() => store.remove(DEFAULT_CLOUD_PROFILE_ID)).toThrow()
+  })
+
+  it('coalesces concurrent refreshAccessToken calls into exactly one HTTP refresh', async () => {
+    const dir = makeTempDir()
+    const profiles = new ProfileStore(dir)
+
+    let resolveFetch!: (res: Response) => void
+    const fetchMock = vi.fn<typeof fetch>(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveFetch = resolve
+        }),
+    )
+
+    const auth = new DesktopAuthManager({
+      dataDir: dir,
+      appVersion: '0.11.0',
+      platform: 'macos',
+      cipher: testCipher,
+      getProfile: (id) => profiles.getById(id),
+      getActiveProfileId: () => profiles.list().activeProfileId,
+      openExternalUrl: async () => {},
+      fetchImpl: fetchMock,
+    })
+
+    auth.setTokenRecordForTesting(DEFAULT_CLOUD_PROFILE_ID, {
+      accessToken: 'expired-jwt',
+      refreshToken: 'rt-1',
+      expiresAtMs: Date.now() - 10_000,
+      deviceId: 'ddev-12345678901234',
+      sessionId: 'dsess-12345678901234',
+    })
+
+    // Fire 10 concurrent refreshes.
+    const pending = Array.from({ length: 10 }, () => auth.refreshAccessToken())
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+
+    resolveFetch(
+      new Response(
+        JSON.stringify({
+          access_token: 'fresh-jwt',
+          refresh_token: 'rt-2',
+          expires_in: 900,
+          device_id: 'ddev-12345678901234',
+          session_id: 'dsess-12345678901234',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    )
+
+    const results = await Promise.all(pending)
+    expect(results.every((ok) => ok === true)).toBe(true)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(await auth.getAccessToken()).toBe('fresh-jwt')
+  })
+
+  it('clears stored tokens and emits unauthenticated when refresh rotation fails', async () => {
+    const dir = makeTempDir()
+    const profiles = new ProfileStore(dir)
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(new Response(JSON.stringify({ detail: 'Reused' }), { status: 401 }))
+
+    const auth = new DesktopAuthManager({
+      dataDir: dir,
+      appVersion: '0.11.0',
+      platform: 'macos',
+      cipher: testCipher,
+      getProfile: (id) => profiles.getById(id),
+      getActiveProfileId: () => profiles.list().activeProfileId,
+      openExternalUrl: async () => {},
+      fetchImpl: fetchMock,
+    })
+
+    auth.setTokenRecordForTesting(DEFAULT_CLOUD_PROFILE_ID, {
+      accessToken: 'old-jwt',
+      refreshToken: 'rt-reused',
+      expiresAtMs: Date.now() - 10_000,
+      deviceId: 'ddev-12345678901234',
+      sessionId: 'dsess-12345678901234',
+    })
+
+    const states: Array<{ authenticated: boolean; error?: string | null }> = []
+    auth.onAuthChanged((s) => states.push(s))
+
+    const ok = await auth.refreshAccessToken()
+    expect(ok).toBe(false)
+    expect(auth.getState().authenticated).toBe(false)
+    expect(await auth.getAccessToken()).toBeNull()
+    expect(states[states.length - 1]?.authenticated).toBe(false)
+  })
+})

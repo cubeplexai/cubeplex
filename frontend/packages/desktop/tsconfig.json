@@ -1,0 +1,23 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["DOM", "DOM.Iterable", "ES2023"],
+    "types": ["node", "vite/client"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "noEmit": true,
+    "paths": {
+      "@/*": ["./renderer/src/*"],
+      "@shared/*": ["./electron/shared/*"]
+    }
+  },
+  "include": ["renderer/src/**/*", "electron/shared/**/*", "__tests__/**/*"],
+  "exclude": ["node_modules", "dist", "dist-electron"]
+}
