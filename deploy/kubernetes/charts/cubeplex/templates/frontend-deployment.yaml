@@ -1,3 +1,4 @@
+{{- $preStopSleep := int (dig "preStopSleepSeconds" 5 .Values.frontend) -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -7,6 +8,10 @@ metadata:
     app.kubernetes.io/component: frontend
 spec:
   replicas: {{ .Values.frontend.replicaCount }}
+  {{- with .Values.frontend.strategy }}
+  strategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: {{ include "cubeplex.name" . }}
@@ -37,6 +42,12 @@ spec:
             - name: http
               containerPort: 3000
               protocol: TCP
+          {{- if gt $preStopSleep 0 }}
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep {{ $preStopSleep }}"]
+          {{- end }}
           livenessProbe:
             httpGet:
               path: /
