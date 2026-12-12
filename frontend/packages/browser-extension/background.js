@@ -16,6 +16,76 @@ const SUPPORTED_TAB_METHODS = new Set([
   'select',
 ])
 
+const ALLOWED_SCROLL_DIRECTIONS = new Set(['up', 'down', 'left', 'right'])
+
+const CDP_KEY_DEFS = {
+  Enter: {
+    key: 'Enter',
+    code: 'Enter',
+    windowsVirtualKeyCode: 13,
+    text: '\r',
+    unmodifiedText: '\r',
+  },
+  Tab: { key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 },
+  Escape: { key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 },
+  Backspace: { key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 },
+  Delete: { key: 'Delete', code: 'Delete', windowsVirtualKeyCode: 46 },
+  Space: { key: ' ', code: 'Space', windowsVirtualKeyCode: 32, text: ' ', unmodifiedText: ' ' },
+  ' ': { key: ' ', code: 'Space', windowsVirtualKeyCode: 32, text: ' ', unmodifiedText: ' ' },
+  ArrowLeft: { key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37 },
+  ArrowUp: { key: 'ArrowUp', code: 'ArrowUp', windowsVirtualKeyCode: 38 },
+  ArrowRight: { key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39 },
+  ArrowDown: { key: 'ArrowDown', code: 'ArrowDown', windowsVirtualKeyCode: 40 },
+  Home: { key: 'Home', code: 'Home', windowsVirtualKeyCode: 36 },
+  End: { key: 'End', code: 'End', windowsVirtualKeyCode: 35 },
+  PageUp: { key: 'PageUp', code: 'PageUp', windowsVirtualKeyCode: 33 },
+  PageDown: { key: 'PageDown', code: 'PageDown', windowsVirtualKeyCode: 34 },
+}
+
+class RpcError extends Error {
+  constructor(code, message) {
+    super(message)
+    this.code = code
+  }
+}
+
+async function dispatchCdpKey(tabId, rawKey) {
+  if (typeof rawKey !== 'string' || rawKey.length === 0) {
+    throw new RpcError('INVALID_PARAMS', 'key is required')
+  }
+  const normalized = rawKey === ' ' ? ' ' : rawKey.trim()
+  if (!normalized) {
+    throw new RpcError('INVALID_PARAMS', 'key is required')
+  }
+  const known = CDP_KEY_DEFS[normalized]
+  let downPayload
+  let upPayload
+  if (known) {
+    downPayload = { type: 'keyDown', ...known }
+    upPayload = {
+      type: 'keyUp',
+      key: known.key,
+      code: known.code,
+      windowsVirtualKeyCode: known.windowsVirtualKeyCode,
+    }
+  } else if (normalized.length === 1) {
+    const vk = normalized.toUpperCase().charCodeAt(0)
+    downPayload = {
+      type: 'keyDown',
+      key: normalized,
+      text: normalized,
+      unmodifiedText: normalized,
+      windowsVirtualKeyCode: vk,
+    }
+    upPayload = { type: 'keyUp', key: normalized, windowsVirtualKeyCode: vk }
+  } else {
+    downPayload = { type: 'keyDown', key: normalized }
+    upPayload = { type: 'keyUp', key: normalized }
+  }
+  await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchKeyEvent', downPayload)
+  await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchKeyEvent', upPayload)
+}
+
 function isSafeBrowserUrl(raw, allowAboutBlank) {
   if (typeof raw !== 'string' || raw.trim().length === 0) return false
   const trimmed = raw.trim()
@@ -88,12 +158,12 @@ async function ensureAttached(tabId) {
 
 function resolveRefBackendNodeId(tabId, ref) {
   if (typeof ref !== 'string' || !ref.trim()) {
-    throw new Error('Element ref is required')
+    throw new RpcError('INVALID_PARAMS', 'Element ref is required')
   }
   const refs = tabRefMap.get(tabId)
   const backendNodeId = refs?.get(ref.trim())
   if (backendNodeId == null) {
-    throw new Error(`Unknown element ref "${ref}". Run snapshot first.`)
+    throw new RpcError('INVALID_PARAMS', `Unknown element ref "${ref}". Run snapshot first.`)
   }
   return backendNodeId
 }
@@ -111,6 +181,12 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     authorizedTabIds.delete(tabId)
     tabRefMap.delete(tabId)
     void broadcastTabs()
+  }
+})
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (authorizedTabIds.has(tabId) && (changeInfo.url || changeInfo.status === 'loading')) {
+    tabRefMap.delete(tabId)
   }
 })
 
@@ -217,7 +293,9 @@ async function handleRpc(frame) {
         }
         return `- ${n.role?.value || 'node'} "${n.name?.value || ''}" [ref=${ref}]`
       })
-      tabRefMap.set(tabId, refs)
+      if (detachEpoch === startEpoch && authorizedTabIds.has(tabId)) {
+        tabRefMap.set(tabId, refs)
+      }
       result = { url: tab.url || '', title: tab.title || '', yamlSnapshot: lines.join('\n') }
     } else if (method === 'click') {
       const backendNodeId = resolveRefBackendNodeId(tabId, params.ref)
@@ -251,23 +329,15 @@ async function handleRpc(frame) {
         text: String(params.text ?? ''),
       })
       if (params.submit === true) {
-        await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchKeyEvent', {
-          type: 'keyDown',
-          key: 'Enter',
-          code: 'Enter',
-          windowsVirtualKeyCode: 13,
-        })
-        await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchKeyEvent', {
-          type: 'keyUp',
-          key: 'Enter',
-          code: 'Enter',
-          windowsVirtualKeyCode: 13,
-        })
+        await dispatchCdpKey(tabId, 'Enter')
       }
       result = { ok: true, tabId: String(tabId), ref: String(params.ref) }
     } else if (method === 'scroll') {
+      const dir = String(params.direction || '')
+      if (!ALLOWED_SCROLL_DIRECTIONS.has(dir)) {
+        throw new RpcError('INVALID_PARAMS', 'direction must be up, down, left, or right')
+      }
       const amount = typeof params.amount === 'number' && params.amount > 0 ? params.amount : 500
-      const dir = String(params.direction || 'down')
       const deltaY = dir === 'down' ? amount : dir === 'up' ? -amount : 0
       const deltaX = dir === 'right' ? amount : dir === 'left' ? -amount : 0
       await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', {
@@ -279,31 +349,34 @@ async function handleRpc(frame) {
       })
       result = { ok: true, tabId: String(tabId), direction: dir, amount }
     } else if (method === 'press_key') {
-      const key = String(params.key || '').trim()
-      if (!key) throw new Error('key is required')
-      await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchKeyEvent', {
-        type: 'keyDown',
-        key,
-      })
-      await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchKeyEvent', {
-        type: 'keyUp',
-        key,
-      })
-      result = { ok: true, tabId: String(tabId), key }
+      await dispatchCdpKey(tabId, params.key)
+      result = { ok: true, tabId: String(tabId), key: String(params.key) }
     } else if (method === 'select') {
       const backendNodeId = resolveRefBackendNodeId(tabId, params.ref)
-      const values = Array.isArray(params.values) ? params.values.map(String) : []
+      if (!Array.isArray(params.values) || params.values.length === 0) {
+        throw new RpcError('INVALID_PARAMS', 'values must be a non-empty array')
+      }
+      const values = params.values.map(String)
       const resolved = await chrome.debugger.sendCommand({ tabId }, 'DOM.resolveNode', {
         backendNodeId,
       })
       const objectId = resolved?.object?.objectId
       if (!objectId) throw new Error('Could not resolve select element')
-      await chrome.debugger.sendCommand({ tabId }, 'Runtime.callFunctionOn', {
-        objectId,
-        arguments: [{ value: values }],
-        functionDeclaration:
-          'function(vals) { const s = new Set(vals); for (const o of this.options || []) { o.selected = s.has(o.value) || s.has(o.text); } this.dispatchEvent(new Event("input", { bubbles: true })); this.dispatchEvent(new Event("change", { bubbles: true })); }',
-      })
+      try {
+        const callRes = await chrome.debugger.sendCommand({ tabId }, 'Runtime.callFunctionOn', {
+          objectId,
+          arguments: [{ value: values }],
+          functionDeclaration:
+            'function(vals) { if (!this.options) { throw new Error("Target element is not a <select>"); } const s = new Set(vals); for (const o of this.options) { o.selected = s.has(o.value) || s.has(o.text); } this.dispatchEvent(new Event("input", { bubbles: true })); this.dispatchEvent(new Event("change", { bubbles: true })); }',
+        })
+        if (callRes?.exceptionDetails) {
+          throw new Error(callRes.exceptionDetails.text || 'Failed to select option')
+        }
+      } finally {
+        void chrome.debugger
+          .sendCommand({ tabId }, 'Runtime.releaseObject', { objectId })
+          .catch(() => {})
+      }
       result = { ok: true, tabId: String(tabId), ref: String(params.ref), values }
     }
 
@@ -318,7 +391,8 @@ async function handleRpc(frame) {
       )
     }
   } catch (err) {
-    sendRpcError(requestId, 'INTERNAL_ERROR', String(err?.message || err))
+    const code = err instanceof RpcError ? err.code : 'INTERNAL_ERROR'
+    sendRpcError(requestId, code, String(err?.message || err))
   }
 }
 
