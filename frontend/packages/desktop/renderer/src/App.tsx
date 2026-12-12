@@ -28,7 +28,7 @@ export function App() {
   const [auth, setAuth] = useState<AuthState | null>(null)
   const [bootstrapError, setBootstrapError] = useState<string | null>(null)
   const [settings, setSettings] = useState<DesktopSettings>({
-    hideToTrayOnClose: true,
+    hideToTrayOnClose: false,
     theme: 'system',
     locale: 'en',
   })
@@ -53,6 +53,7 @@ export function App() {
   const streamTokenRef = useRef(0)
   const sendingRef = useRef(false)
   const skipBootstrapForConvRef = useRef<string | null>(null)
+  const prevAuthRef = useRef<AuthState | null>(null)
 
   const abortActiveStream = useCallback(() => {
     streamTokenRef.current += 1
@@ -66,6 +67,7 @@ export function App() {
   const resetWorkbenchState = useCallback(() => {
     abortActiveStream()
     skipBootstrapForConvRef.current = null
+    setExecutionTarget('cloud_sandbox')
     setUser(null)
     setWorkspaces([])
     setActiveWorkspaceId(null)
@@ -86,6 +88,7 @@ export function App() {
     void Promise.all([refreshProfiles(), bridge.auth.getState(), bridge.settings.get()])
       .then(([, authState, desktopSettings]) => {
         if (!active) return
+        prevAuthRef.current = authState
         setAuth(authState)
         setSettings(desktopSettings)
         setBootstrapError(null)
@@ -97,18 +100,24 @@ export function App() {
         )
       })
     const unsubscribe = bridge.auth.onAuthChanged((next) => {
-      setAuth((prev) => {
-        if (prev && (prev.profileId !== next.profileId || !next.authenticated)) {
-          resetWorkbenchState()
-        }
-        return next
-      })
+      const prev = prevAuthRef.current
+      prevAuthRef.current = next
+      if (prev && (prev.profileId !== next.profileId || !next.authenticated)) {
+        resetWorkbenchState()
+      }
+      setAuth(next)
     })
     return () => {
       active = false
       unsubscribe()
     }
   }, [bridge, refreshProfiles, resetWorkbenchState])
+
+  useEffect(() => {
+    if (!auth?.deviceId) {
+      setExecutionTarget('cloud_sandbox')
+    }
+  }, [auth?.deviceId])
 
   useEffect(() => {
     const root = document.documentElement

@@ -17,7 +17,7 @@ import { ProfileStore } from './profiles'
 import type { AuthState, DesktopPlatform, DesktopSettings } from '../shared/types'
 
 const DEFAULT_SETTINGS: DesktopSettings = {
-  hideToTrayOnClose: true,
+  hideToTrayOnClose: false,
   theme: 'system',
   locale: 'en',
 }
@@ -231,20 +231,31 @@ async function bootstrap(): Promise<void> {
     shell.showItemInFolder(safePath)
   })
 
-  const devServerUrl = process.env.VITE_DEV_SERVER_URL
+  const rawDevServerUrl = !app.isPackaged ? process.env.VITE_DEV_SERVER_URL : undefined
+  const devServerUrl =
+    rawDevServerUrl &&
+    /^http:\/\/(127\.0\.0\.1|localhost)(:[0-9]{1,5})?(\/|$)/.test(rawDevServerUrl)
+      ? rawDevServerUrl
+      : undefined
   const distIndexPath = path.join(__dirname, '../../dist/index.html')
   const allowedOrigin = devServerUrl ? new URL(devServerUrl).origin : null
   const allowedFileUrl = pathToFileURL(distIndexPath).href
-  const cspHeader = buildContentSecurityPolicy(allowedOrigin)
 
-  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
-    callback({
-      responseHeaders: {
-        ...details.responseHeaders,
-        'Content-Security-Policy': [cspHeader],
-      },
+  if (allowedOrigin) {
+    const cspHeader = buildContentSecurityPolicy(allowedOrigin)
+    session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+      if (details.url.startsWith(allowedOrigin)) {
+        callback({
+          responseHeaders: {
+            ...details.responseHeaders,
+            'Content-Security-Policy': [cspHeader],
+          },
+        })
+        return
+      }
+      callback({ responseHeaders: details.responseHeaders })
     })
-  })
+  }
 
   const isAllowedAppNavigation = (targetUrl: string): boolean => {
     try {

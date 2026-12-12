@@ -343,6 +343,7 @@ export class DesktopAuthManager {
     }
     this.clearPendingFlow()
 
+    const startGen = this.getAuthGeneration(flow.profileId)
     const existingDeviceId = this.tokensByProfile[flow.profileId]?.deviceId ?? null
     try {
       const res = await this.fetchImpl(`${flow.baseUrl}/api/v1/auth/desktop/token`, {
@@ -370,6 +371,23 @@ export class DesktopAuthManager {
         device_id: string
         session_id: string
       }
+      // If logout, profile removal, or app disposal happened while token exchange
+      // was in flight, discard the token and best-effort revoke it remotely.
+      if (
+        this.disposed ||
+        this.getAuthGeneration(flow.profileId) !== startGen ||
+        !this.getProfile(flow.profileId)
+      ) {
+        try {
+          await this.fetchImpl(`${flow.baseUrl}/api/v1/auth/desktop/logout`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${data.access_token}` },
+          })
+        } catch {
+          // Best-effort remote revoke.
+        }
+        return
+      }
       this.bumpAuthGeneration(flow.profileId)
       this.tokensByProfile[flow.profileId] = {
         accessToken: data.access_token,
@@ -381,6 +399,13 @@ export class DesktopAuthManager {
       this.saveTokens()
       this.emitState(flow.profileId, null)
     } catch (err) {
+      if (
+        this.disposed ||
+        this.getAuthGeneration(flow.profileId) !== startGen ||
+        !this.getProfile(flow.profileId)
+      ) {
+        return
+      }
       this.emitState(
         flow.profileId,
         err instanceof Error ? err.message : 'Failed to complete desktop sign-in',
