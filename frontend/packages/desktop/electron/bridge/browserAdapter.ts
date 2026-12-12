@@ -185,6 +185,7 @@ export class BrowserAdapter {
         this.onStateChanged?.()
 
         socket.on('message', (raw) => {
+          if (this.extSocket !== socket) return
           let msg: Record<string, unknown>
           try {
             msg = JSON.parse(raw.toString('utf-8')) as Record<string, unknown>
@@ -368,14 +369,25 @@ export class BrowserAdapter {
         tabId: resolvedTabId,
         externalRequestId,
       })
-      socket.send(
-        JSON.stringify({
-          type: 'rpc.request',
-          request_id: requestId,
-          method,
-          params: sanitizedParams,
-        }),
-      )
+      try {
+        socket.send(
+          JSON.stringify({
+            type: 'rpc.request',
+            request_id: requestId,
+            method,
+            params: sanitizedParams,
+          }),
+        )
+      } catch (err) {
+        this.pending.delete(requestId)
+        clearTimeout(timer)
+        reject(
+          new BridgeRpcError(
+            'BROWSER_EXTENSION_OFFLINE',
+            err instanceof Error ? err.message : 'Failed to send browser RPC',
+          ),
+        )
+      }
     })
   }
 
