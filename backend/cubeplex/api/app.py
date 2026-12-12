@@ -261,9 +261,14 @@ async def lifespan(_app: FastAPI):  # type: ignore
             run_stream_max_events=config.get("streaming.run_stream_max_events", 1000000),
         )
         _app.state.run_manager = run_manager
+        from cubeplex.desktop.registry import DesktopDeviceRouter
         from cubeplex.services.user_event_bus import UserEventBus
 
         _app.state.user_event_bus = UserEventBus()
+        _app.state.desktop_device_router = DesktopDeviceRouter(
+            redis=redis_client,
+            key_prefix=_app.state.redis_key_prefix,
+        )
         await run_manager.start_control_listeners()
         from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -755,8 +760,10 @@ def create_app(
         background_tasks_router,
         conversation_search_router,
         conversations_router,
+        desktop_bridge_ws_router,
         mcp_oauth,
         me_api_keys_router,
+        me_desktop_devices_router,
         memory_router,
         model_presets,
         onboarding,
@@ -820,6 +827,8 @@ def create_app(
     app.include_router(memory_router, prefix="/api/v1")
     app.include_router(me_api_keys_router, prefix="/api/v1")
     app.include_router(auth_desktop_router, prefix="/api/v1")
+    app.include_router(me_desktop_devices_router, prefix="/api/v1")
+    app.include_router(desktop_bridge_ws_router, prefix="/api/v1")
     app.include_router(user_events_router, prefix="/api/v1")
     app.include_router(org_invites_routes.router, prefix="/api/v1")
     app.include_router(admin_router, prefix="/api/v1")

@@ -132,13 +132,31 @@ async def remove_org_member(
                 ).revoke_actor_access(actor_user_id=user_id, now=now),
             )
         )
+    from cubeplex.models.desktop import DesktopDevice
     from cubeplex.repositories.desktop import DesktopAuthRepository
 
+    org_desktop_device_ids = list(
+        (
+            await session.execute(
+                select(DesktopDevice.id).where(  # type: ignore[call-overload]
+                    DesktopDevice.user_id == user_id,
+                    DesktopDevice.org_id == org_id,
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
     await DesktopAuthRepository(session).revoke_user_org_desktop_access(
         user_id=user_id, org_id=org_id
     )
     await om_repo.revoke(user_id=user_id, org_id=org_id)
     await session.commit()
+    bridge_router = getattr(raw_request.app.state, "desktop_device_router", None)
+    if bridge_router is not None:
+        for dev_id in org_desktop_device_ids:
+            await bridge_router.mark_offline(dev_id)
+            await bridge_router.disconnect_device(dev_id, reason="org_member_removed")
     for workspace_id, revoked in revocations:
         for conversation_id, run_ids in revoked.conversation_runs:
             await signal_stopped_runs(

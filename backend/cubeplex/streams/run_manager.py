@@ -105,6 +105,8 @@ class RunContext:
     execution: RunExecutionBinding | None = None
     execution_ownership_lost: bool = False
     execution_finalization_acquired: bool = False
+    execution_target_type: Literal["cloud_sandbox", "desktop_device"] | None = None
+    execution_device_id: str | None = None
 
 
 def _registration_was_replaced(
@@ -823,6 +825,11 @@ async def _stage_run_attachments(
         return
 
     from cubeplex.sandbox.lazy import LazySandbox as _LazySandbox
+
+    if getattr(sandbox, "provider_name", None) == "desktop_bridge":
+        # Desktop Local Bridge targets user-authorized local folders; do not
+        # eagerly stage cloud /workspace/uploads paths outside authorizedRoots.
+        return
 
     if isinstance(sandbox, _LazySandbox) and not sandbox.initialized:
 
@@ -5124,17 +5131,20 @@ class RunManager:
                 )
                 from cubeplex.tools.builtin.sandbox_config import make_session_loader
 
-                try:
-                    _sb_provider = get_provider_registry().get(
-                        getattr(sandbox, "provider_name", None)
+                _sandbox_provider_name = getattr(sandbox, "provider_name", None)
+                if _sandbox_provider_name == "desktop_bridge":
+                    _sb_default_image = ""
+                    _sb_egress_ok = False
+                else:
+                    try:
+                        _sb_provider = get_provider_registry().get(_sandbox_provider_name)
+                    except UnknownSandboxProviderError:
+                        _sb_provider = get_provider_registry().default()
+                    _sb_default_image = resolve_default_image(_sb_provider)
+                    _sb_egress_ok = (
+                        bool(str(_sb_cfg.get("sandbox.egress_exchange_host", "") or "").strip())
+                        and _sb_provider.capabilities.egress_proxy
                     )
-                except UnknownSandboxProviderError:
-                    _sb_provider = get_provider_registry().default()
-                _sb_default_image = resolve_default_image(_sb_provider)
-                _sb_egress_ok = (
-                    bool(str(_sb_cfg.get("sandbox.egress_exchange_host", "") or "").strip())
-                    and _sb_provider.capabilities.egress_proxy
-                )
                 _sb_env_user_id = (
                     sandbox.owner_user_id if isinstance(sandbox, _LazySandbox) else ctx.user_id
                 )
@@ -5659,6 +5669,31 @@ class RunManager:
             event_service=UserSandboxSyncEventService(_sb_session_maker),
         )
 
+    async def _build_run_sandbox(
+        self,
+        ctx: RunContext,
+        *,
+        run_id: str,
+        skill_catalog: SkillCatalogService | None,
+    ) -> Any:
+        if ctx.execution_target_type == "desktop_device" and ctx.execution_device_id:
+            router = getattr(self._app.state, "desktop_device_router", None)
+            if router is None:
+                raise RuntimeError("Desktop bridge router is not initialized")
+            from cubeplex.sandbox.providers.desktop_bridge import DesktopBridgeSandbox
+
+            return DesktopBridgeSandbox(
+                device_id=ctx.execution_device_id,
+                router=router,
+                run_id=run_id,
+                conversation_id=ctx.conversation_id,
+            )
+        from cubeplex.config import config
+
+        if not config.get("sandbox.enabled", False):
+            return None
+        return await self._build_lazy_sandbox(ctx, skill_catalog=skill_catalog)
+
     @staticmethod
     async def _release_run_sandbox(
         sandbox: Any,
@@ -5905,15 +5940,13 @@ class RunManager:
             if sandbox_factory:
                 sandbox = sandbox_factory()
             else:
-                from cubeplex.config import config
-
-                sandbox_enabled = config.get("sandbox.enabled", False)
-                if sandbox_enabled:
-                    try:
-                        sandbox = await self._build_lazy_sandbox(ctx, skill_catalog=skill_catalog)
-                    except Exception as exc:
-                        logger.warning("Sandbox unavailable, continuing without: {}", exc)
-                        await emit_status("sandbox_failed", detail=str(exc))
+                try:
+                    sandbox = await self._build_run_sandbox(
+                        ctx, run_id=run_id, skill_catalog=skill_catalog
+                    )
+                except Exception as exc:
+                    logger.warning("Sandbox unavailable, continuing without: {}", exc)
+                    await emit_status("sandbox_failed", detail=str(exc))
 
             # Resolve effective model + context_window for the DoneEvent. The
             # actual cubeloop.Provider construction happens inside _run_cubeloop_path.
@@ -6585,15 +6618,13 @@ class RunManager:
             if sandbox_factory:
                 sandbox = sandbox_factory()
             else:
-                from cubeplex.config import config
-
-                sandbox_enabled = config.get("sandbox.enabled", False)
-                if sandbox_enabled:
-                    try:
-                        sandbox = await self._build_lazy_sandbox(ctx, skill_catalog=skill_catalog)
-                    except Exception as exc:
-                        logger.warning("Sandbox unavailable, continuing without: {}", exc)
-                        await emit_status("sandbox_failed", detail=str(exc))
+                try:
+                    sandbox = await self._build_run_sandbox(
+                        ctx, run_id=run_id, skill_catalog=skill_catalog
+                    )
+                except Exception as exc:
+                    logger.warning("Sandbox unavailable, continuing without: {}", exc)
+                    await emit_status("sandbox_failed", detail=str(exc))
 
             # Stash snapshot in extra_ref_holder so _build_agent_for_conversation
             # reuses it via _run_cubeloop_respond_path (Fix-8).
