@@ -137,4 +137,74 @@ describe('GuiAutomationAdapter', () => {
     await expect(promise).rejects.toMatchObject({ code: 'CANCELLED' })
     expect(runCommand).not.toHaveBeenCalled()
   })
+
+  it('aborts pre-kill-switch pending approval even if kill switch is resumed before user clicks approve', async () => {
+    const policy = makePolicy()
+    policy.setApprovalMode('ask')
+    const runCommand = vi.fn<GuiCommandRunner>(async () => ({
+      stdout: '',
+      stderr: '',
+      exitCode: 0,
+    }))
+    let capturedSummary = ''
+    let resolveApproval!: (approved: boolean) => void
+    const adapter = new GuiAutomationAdapter(policy, {
+      binaryPath: '/usr/local/bin/agent-desktop',
+      enabled: true,
+      runCommand,
+      requestApproval: (req) => {
+        capturedSummary = req.summary
+        return new Promise<boolean>((resolve) => {
+          resolveApproval = resolve
+        })
+      },
+    })
+
+    const promise = adapter.handle('req-epoch', 'type', { text: 'secret\nline', ref: '@e2' })
+    expect(capturedSummary).toContain('secret line')
+
+    // Simulate kill switch activated + resumed while dialog stayed open.
+    policy.activateKillSwitch()
+    adapter.killAll()
+    policy.resetKillSwitch()
+    resolveApproval(true)
+
+    await expect(promise).rejects.toMatchObject({ code: 'CANCELLED' })
+    expect(runCommand).not.toHaveBeenCalled()
+  })
+
+  it('parses agent-desktop --json envelope in list_windows and enforces OS permission checks', async () => {
+    const policy = makePolicy()
+    policy.setApprovalMode('full_auto')
+    let perms: {
+      accessibility: 'granted' | 'denied' | 'unknown'
+      screenRecording: 'granted' | 'denied' | 'unknown'
+    } = {
+      accessibility: 'denied',
+      screenRecording: 'denied',
+    }
+    const runCommand = vi.fn<GuiCommandRunner>(async () => ({
+      stdout: JSON.stringify({ version: '1', ok: true, data: [{ app: 'Finder', id: 'w1' }] }),
+      stderr: '',
+      exitCode: 0,
+    }))
+    const adapter = new GuiAutomationAdapter(policy, {
+      binaryPath: '/usr/local/bin/agent-desktop',
+      enabled: true,
+      checkPermissions: () => perms,
+      runCommand,
+    })
+
+    await expect(adapter.handle('req-p1', 'snapshot', {})).rejects.toMatchObject({
+      code: 'PERMISSION_DENIED',
+    })
+    await expect(adapter.handle('req-p2', 'screenshot', {})).rejects.toMatchObject({
+      code: 'PERMISSION_DENIED',
+    })
+    expect(runCommand).not.toHaveBeenCalled()
+
+    perms = { accessibility: 'granted', screenRecording: 'granted' }
+    const res = await adapter.handle('req-lw', 'list_windows', {})
+    expect(res).toEqual({ windows: [{ app: 'Finder', id: 'w1' }] })
+  })
 })

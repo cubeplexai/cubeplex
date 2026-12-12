@@ -146,7 +146,7 @@ async function bootstrap(): Promise<void> {
       message: `Allow CubePlex agent to run ${req.namespace}.${req.method}?`,
       detail: req.summary,
     })
-    if (!isL2 && res.response === 2) {
+    if (!isL2 && res.response === 2 && !policy.isKillSwitchActive()) {
       policy.setApprovalMode('trust_session')
       emitBridgeState()
       return true
@@ -294,6 +294,7 @@ async function bootstrap(): Promise<void> {
   })
   ipcMain.handle('cubeplex:bridge:resume-kill-switch', () => {
     policy.resetKillSwitch()
+    bridgeClient?.sendCapabilitiesUpdate()
     emitBridgeState()
   })
   ipcMain.handle('cubeplex:bridge:browser-disconnect-tab', async (_ev, tabId: string) => {
@@ -310,6 +311,9 @@ async function bootstrap(): Promise<void> {
     'cubeplex:bridge:open-privacy-settings',
     async (_ev, pane: 'accessibility' | 'screen') => {
       if (process.platform !== 'darwin') return
+      if (pane !== 'accessibility' && pane !== 'screen') {
+        throw new Error(`Unsupported privacy settings pane: ${String(pane)}`)
+      }
       const target =
         pane === 'accessibility'
           ? 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility'
