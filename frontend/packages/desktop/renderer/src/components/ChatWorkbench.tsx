@@ -16,7 +16,7 @@ interface ChatWorkbenchProps {
   hasLocalDevice: boolean
   rightPanelOpen: boolean
   onToggleRightPanel: () => void
-  onSend: (content: string) => Promise<void>
+  onSend: (content: string) => Promise<boolean>
   onStop: () => void
 }
 
@@ -41,7 +41,10 @@ export function ChatWorkbench({
     const trimmed = draft.trim()
     if (!trimmed || isStreaming) return
     setDraft('')
-    await onSend(trimmed)
+    const accepted = await onSend(trimmed).catch(() => false)
+    if (!accepted) {
+      setDraft(trimmed)
+    }
   }
 
   return (

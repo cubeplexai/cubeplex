@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  cancelActiveRun,
   createConversation,
   getConversationBootstrap,
   getMe,
@@ -25,6 +26,7 @@ export function App() {
   const [profiles, setProfiles] = useState<ServerProfile[]>([])
   const [activeProfileId, setActiveProfileId] = useState<string>('')
   const [auth, setAuth] = useState<AuthState | null>(null)
+  const [bootstrapError, setBootstrapError] = useState<string | null>(null)
   const [settings, setSettings] = useState<DesktopSettings>({
     hideToTrayOnClose: true,
     theme: 'system',
@@ -45,7 +47,31 @@ export function App() {
   const [rightPanelOpen, setRightPanelOpen] = useState(false)
   const [rightPanelTab, setRightPanelTab] = useState<RightPanelTab>('environment')
   const [settingsOpen, setSettingsOpen] = useState(false)
+
   const abortRef = useRef<AbortController | null>(null)
+  const activeRunIdRef = useRef<string | null>(null)
+  const streamTokenRef = useRef(0)
+  const skipBootstrapForConvRef = useRef<string | null>(null)
+
+  const abortActiveStream = useCallback(() => {
+    streamTokenRef.current += 1
+    abortRef.current?.abort()
+    abortRef.current = null
+    activeRunIdRef.current = null
+    setIsStreaming(false)
+  }, [])
+
+  const resetWorkbenchState = useCallback(() => {
+    abortActiveStream()
+    skipBootstrapForConvRef.current = null
+    setUser(null)
+    setWorkspaces([])
+    setActiveWorkspaceId(null)
+    setConversations([])
+    setActiveConversationId(null)
+    setMessages([])
+    setStreamError(null)
+  }, [abortActiveStream])
 
   const refreshProfiles = useCallback(async () => {
     const res = await bridge.profiles.list()
@@ -54,16 +80,33 @@ export function App() {
   }, [bridge])
 
   useEffect(() => {
-    void Promise.all([refreshProfiles(), bridge.auth.getState(), bridge.settings.get()]).then(
-      ([, authState, desktopSettings]) => {
+    let active = true
+    void Promise.all([refreshProfiles(), bridge.auth.getState(), bridge.settings.get()])
+      .then(([, authState, desktopSettings]) => {
+        if (!active) return
         setAuth(authState)
         setSettings(desktopSettings)
-      },
-    )
-    return bridge.auth.onAuthChanged((next) => {
-      setAuth(next)
+        setBootstrapError(null)
+      })
+      .catch((err: unknown) => {
+        if (!active) return
+        setBootstrapError(
+          err instanceof Error ? err.message : 'Failed to initialize CubePlex Desktop',
+        )
+      })
+    const unsubscribe = bridge.auth.onAuthChanged((next) => {
+      setAuth((prev) => {
+        if (prev && (prev.profileId !== next.profileId || !next.authenticated)) {
+          resetWorkbenchState()
+        }
+        return next
+      })
     })
-  }, [bridge, refreshProfiles])
+    return () => {
+      active = false
+      unsubscribe()
+    }
+  }, [bridge, refreshProfiles, resetWorkbenchState])
 
   useEffect(() => {
     const root = document.documentElement
@@ -77,55 +120,109 @@ export function App() {
     () => profiles.find((p) => p.id === activeProfileId) ?? profiles[0] ?? null,
     [profiles, activeProfileId],
   )
+  const activeProfileBaseUrl = activeProfile?.baseUrl ?? ''
+  const activeProfileKey = activeProfile?.id ?? ''
 
   const apiClient = useMemo(() => {
-    if (!activeProfile) return null
-    const client = createDesktopApiClient(activeProfile.baseUrl, bridge)
-    if (activeWorkspaceId) client.setWorkspaceId(activeWorkspaceId)
-    return client
-  }, [activeProfile, activeWorkspaceId, bridge])
+    if (!activeProfileKey || !activeProfileBaseUrl) return null
+    return createDesktopApiClient(activeProfileKey, activeProfileBaseUrl, bridge)
+  }, [activeProfileKey, activeProfileBaseUrl, bridge])
 
   useEffect(() => {
-    if (!apiClient || !auth?.authenticated) return
-    let active = true
-    void Promise.all([getMe(apiClient), listWorkspaces(apiClient)]).then(([me, wsList]) => {
-      if (!active) return
-      setUser(me)
-      setWorkspaces(wsList)
-      setActiveWorkspaceId((prev) =>
-        prev && wsList.some((w) => w.id === prev) ? prev : (wsList[0]?.id ?? null),
-      )
+    if (!apiClient) return
+    apiClient.setWorkspaceId(activeWorkspaceId)
+  }, [apiClient, activeWorkspaceId])
+
+  useEffect(() => {
+    if (!apiClient) return
+    return apiClient.onUnauthorized(() => {
+      resetWorkbenchState()
+      void bridge.auth
+        .getState()
+        .then((latest) => {
+          setAuth({
+            ...latest,
+            authenticated: false,
+            error: latest.error || 'Session expired. Please sign in again.',
+          })
+        })
+        .catch(() => {
+          setAuth((prev) =>
+            prev
+              ? { ...prev, authenticated: false, error: 'Session expired. Please sign in again.' }
+              : prev,
+          )
+        })
     })
+  }, [apiClient, bridge, resetWorkbenchState])
+
+  useEffect(() => {
+    if (!apiClient || !auth?.authenticated || auth.profileId !== activeProfileKey) return
+    let active = true
+    void Promise.all([getMe(apiClient), listWorkspaces(apiClient)])
+      .then(([me, wsList]) => {
+        if (!active) return
+        setUser(me)
+        setWorkspaces(wsList)
+        setActiveWorkspaceId((prev) =>
+          prev && wsList.some((w) => w.id === prev) ? prev : (wsList[0]?.id ?? null),
+        )
+      })
+      .catch((err: unknown) => {
+        if (!active) return
+        setStreamError(err instanceof Error ? err.message : 'Failed to load workspaces')
+      })
     return () => {
       active = false
     }
-  }, [apiClient, auth?.authenticated])
+  }, [apiClient, auth?.authenticated, auth?.profileId, activeProfileKey])
 
   useEffect(() => {
-    if (!apiClient || !auth?.authenticated || !activeWorkspaceId) return
+    if (
+      !apiClient ||
+      !auth?.authenticated ||
+      auth.profileId !== activeProfileKey ||
+      !activeWorkspaceId
+    ) {
+      return
+    }
     apiClient.setWorkspaceId(activeWorkspaceId)
     let active = true
-    void listConversations(apiClient).then((convs) => {
-      if (!active) return
-      setConversations(convs)
-      setActiveConversationId((prev) =>
-        prev && convs.some((c) => c.id === prev) ? prev : (convs[0]?.id ?? null),
-      )
-    })
+    void listConversations(apiClient)
+      .then((convs) => {
+        if (!active) return
+        setConversations(convs)
+        setActiveConversationId((prev) =>
+          prev && convs.some((c) => c.id === prev) ? prev : (convs[0]?.id ?? null),
+        )
+      })
+      .catch((err: unknown) => {
+        if (!active) return
+        setStreamError(err instanceof Error ? err.message : 'Failed to load conversations')
+      })
     return () => {
       active = false
     }
-  }, [apiClient, auth?.authenticated, activeWorkspaceId])
+  }, [apiClient, auth?.authenticated, auth?.profileId, activeProfileKey, activeWorkspaceId])
 
   useEffect(() => {
     if (!apiClient || !auth?.authenticated || !activeConversationId) {
       return
     }
+    if (skipBootstrapForConvRef.current === activeConversationId) {
+      skipBootstrapForConvRef.current = null
+      return
+    }
     let active = true
-    void getConversationBootstrap(apiClient, activeConversationId).then(({ bootstrap }) => {
-      if (!active || !bootstrap) return
-      setMessages(bootstrap.messages)
-    })
+    void getConversationBootstrap(apiClient, activeConversationId)
+      .then(({ bootstrap }) => {
+        if (!active || !bootstrap) return
+        setMessages(bootstrap.messages)
+      })
+      .catch((err: unknown) => {
+        if (!active) return
+        setStreamError(err instanceof Error ? err.message : 'Failed to load conversation history')
+      })
     return () => {
       active = false
     }
@@ -133,23 +230,37 @@ export function App() {
 
   const handleNewChat = async () => {
     if (!apiClient || !activeWorkspaceId) return
-    const created = await createConversation(apiClient, 'New conversation')
-    setConversations((prev) => [created, ...prev])
-    setActiveConversationId(created.id)
-    setMessages([])
-  }
-
-  const handleSend = async (content: string) => {
-    if (!apiClient || !activeWorkspaceId) return
+    abortActiveStream()
     setStreamError(null)
-    let convId = activeConversationId
-    if (!convId) {
-      const created = await createConversation(apiClient, content.slice(0, 60))
+    try {
+      const created = await createConversation(apiClient, 'New conversation')
+      skipBootstrapForConvRef.current = created.id
       setConversations((prev) => [created, ...prev])
       setActiveConversationId(created.id)
-      convId = created.id
+      setMessages([])
+    } catch (err) {
+      setStreamError(err instanceof Error ? err.message : 'Failed to create conversation')
+    }
+  }
+
+  const handleSend = async (content: string): Promise<boolean> => {
+    if (!apiClient || !activeWorkspaceId) return false
+    setStreamError(null)
+    let convId = activeConversationId
+    try {
+      if (!convId) {
+        const created = await createConversation(apiClient, content.slice(0, 60))
+        skipBootstrapForConvRef.current = created.id
+        setConversations((prev) => [created, ...prev])
+        setActiveConversationId(created.id)
+        convId = created.id
+      }
+    } catch (err) {
+      setStreamError(err instanceof Error ? err.message : 'Failed to create conversation')
+      return false
     }
 
+    const myStreamToken = ++streamTokenRef.current
     const userMsg: Message = {
       id: `local-user-${Date.now()}`,
       role: 'user',
@@ -168,8 +279,10 @@ export function App() {
 
     const controller = new AbortController()
     abortRef.current = controller
+    activeRunIdRef.current = null
+    let acc = ''
+
     try {
-      let acc = ''
       for await (const ev of streamMessages(
         apiClient,
         convId,
@@ -181,8 +294,14 @@ export function App() {
           ...(executionTarget === 'desktop_device' && auth?.deviceId
             ? { execution_device_id: auth.deviceId }
             : {}),
+          onRunId: (rid) => {
+            if (streamTokenRef.current === myStreamToken) {
+              activeRunIdRef.current = rid
+            }
+          },
         },
       )) {
+        if (streamTokenRef.current !== myStreamToken) break
         if (ev.type === 'text_delta' && typeof ev.data?.content === 'string') {
           acc += ev.data.content
           setMessages((prev) =>
@@ -194,16 +313,46 @@ export function App() {
           const detail =
             typeof ev.data?.message === 'string' ? ev.data.message : 'Streaming run failed'
           setStreamError(detail)
+          if (!acc) {
+            setMessages((prev) => prev.filter((m) => m.id !== assistantId))
+          }
+          break
+        } else if (ev.type === 'done') {
+          break
         }
       }
     } catch (err) {
-      if ((err as Error).name !== 'AbortError') {
+      if (streamTokenRef.current === myStreamToken && (err as Error).name !== 'AbortError') {
         setStreamError(err instanceof Error ? err.message : 'Failed to send message')
+        if (!acc) {
+          setMessages((prev) => prev.filter((m) => m.id !== assistantId))
+        }
       }
     } finally {
-      abortRef.current = null
-      setIsStreaming(false)
+      if (streamTokenRef.current === myStreamToken) {
+        abortRef.current = null
+        activeRunIdRef.current = null
+        setIsStreaming(false)
+      }
     }
+    return true
+  }
+
+  const handleStop = () => {
+    const runId = activeRunIdRef.current
+    const convId = activeConversationId
+    abortActiveStream()
+    if (apiClient && convId && runId) {
+      void cancelActiveRun(apiClient, convId, runId).catch(() => {})
+    }
+  }
+
+  if (bootstrapError) {
+    return (
+      <div className="flex h-full items-center justify-center bg-background p-6 text-xs text-destructive">
+        {bootstrapError}
+      </div>
+    )
   }
 
   if (!auth || !activeProfile) {
@@ -221,14 +370,17 @@ export function App() {
         activeProfileId={activeProfile.id}
         authError={auth.error ?? null}
         onSelectProfile={async (id) => {
+          resetWorkbenchState()
           await bridge.profiles.switchActive(id)
           await refreshProfiles()
         }}
         onAddProfile={async (url, label) => {
+          resetWorkbenchState()
           await bridge.profiles.add(url, label)
           await refreshProfiles()
         }}
         onRemoveProfile={async (id) => {
+          resetWorkbenchState()
           await bridge.profiles.remove(id)
           await refreshProfiles()
         }}
@@ -249,13 +401,21 @@ export function App() {
         workspaces={workspaces}
         activeWorkspaceId={activeWorkspaceId}
         onSelectWorkspace={(wsId) => {
+          abortActiveStream()
           setActiveWorkspaceId(wsId)
           setActiveConversationId(null)
           setMessages([])
+          setStreamError(null)
         }}
         conversations={conversations}
         activeConversationId={activeConversationId}
-        onSelectConversation={(convId) => setActiveConversationId(convId)}
+        onSelectConversation={(convId) => {
+          if (convId === activeConversationId) return
+          abortActiveStream()
+          setMessages([])
+          setStreamError(null)
+          setActiveConversationId(convId)
+        }}
         onNewChat={() => void handleNewChat()}
         onOpenArtifacts={() => {
           setRightPanelTab('artifacts')
@@ -265,13 +425,19 @@ export function App() {
         activeProfile={activeProfile}
         theme={settings.theme}
         onChangeTheme={(theme) => {
-          void bridge.settings.update({ theme }).then(setSettings)
+          void bridge.settings
+            .update({ theme })
+            .then(setSettings)
+            .catch(() => {})
         }}
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenExternal={(relPath) => {
-          void bridge.shell.openExternal(`${activeProfile.baseUrl}${relPath}`)
+          void bridge.shell.openExternal(`${activeProfile.baseUrl}${relPath}`).catch(() => {})
         }}
-        onSignOut={() => void bridge.auth.logout()}
+        onSignOut={() => {
+          resetWorkbenchState()
+          void bridge.auth.logout(activeProfile.id).catch(() => {})
+        }}
       />
 
       <ChatWorkbench
@@ -287,7 +453,7 @@ export function App() {
         rightPanelOpen={rightPanelOpen}
         onToggleRightPanel={() => setRightPanelOpen((v) => !v)}
         onSend={handleSend}
-        onStop={() => abortRef.current?.abort()}
+        onStop={handleStop}
       />
 
       {rightPanelOpen && (
@@ -305,12 +471,17 @@ export function App() {
         onClose={() => setSettingsOpen(false)}
         settings={settings}
         onUpdateSettings={async (patch) => {
-          const next = await bridge.settings.update(patch)
-          setSettings(next)
+          try {
+            const next = await bridge.settings.update(patch)
+            setSettings(next)
+          } catch {
+            // Keep existing settings on write failure.
+          }
         }}
         profiles={profiles}
         activeProfileId={activeProfile.id}
         onSwitchProfile={async (id) => {
+          resetWorkbenchState()
           await bridge.profiles.switchActive(id)
           await refreshProfiles()
           setSettingsOpen(false)

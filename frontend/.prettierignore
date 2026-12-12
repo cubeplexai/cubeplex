@@ -12,3 +12,5 @@ pnpm-lock.yaml
 **/next-env.d.ts
 # playwright-cli session snapshots (yaml, auto-generated)
 **/.playwright-cli/
+dist-electron/
+release/

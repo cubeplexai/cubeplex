@@ -101,7 +101,13 @@ export function ServerLoginScreen({
                   >
                     <button
                       type="button"
-                      onClick={() => void onSelectProfile(p.id)}
+                      onClick={() =>
+                        void onSelectProfile(p.id).catch((err: unknown) =>
+                          setFormError(
+                            err instanceof Error ? err.message : 'Failed to switch server',
+                          ),
+                        )
+                      }
                       className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
                     >
                       <Globe className="size-4 shrink-0 text-muted-foreground" />
@@ -117,7 +123,13 @@ export function ServerLoginScreen({
                       {!p.isDefaultCloud && (
                         <button
                           type="button"
-                          onClick={() => void onRemoveProfile(p.id)}
+                          onClick={() =>
+                            void onRemoveProfile(p.id).catch((err: unknown) =>
+                              setFormError(
+                                err instanceof Error ? err.message : 'Failed to remove server',
+                              ),
+                            )
+                          }
                           aria-label={`Remove ${p.label}`}
                           className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-destructive"
                         >

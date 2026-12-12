@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { app, BrowserWindow, ipcMain, Menu, nativeImage, safeStorage, shell, Tray } from 'electron'
 import { DesktopAuthManager, type TokenCipher } from './auth'
 import { ProfileStore } from './profiles'
@@ -13,20 +14,18 @@ const DEFAULT_SETTINGS: DesktopSettings = {
 
 function createSafeStorageCipher(): TokenCipher {
   return {
+    isAvailable: () => safeStorage.isEncryptionAvailable(),
     encrypt(plaintext: string): string {
-      if (safeStorage.isEncryptionAvailable()) {
-        return `enc:${safeStorage.encryptString(plaintext).toString('base64')}`
+      if (!safeStorage.isEncryptionAvailable()) {
+        throw new Error('OS credential encryption is unavailable')
       }
-      return `b64:${Buffer.from(plaintext, 'utf-8').toString('base64')}`
+      return `enc:${safeStorage.encryptString(plaintext).toString('base64')}`
     },
     decrypt(ciphertext: string): string {
-      if (ciphertext.startsWith('enc:') && safeStorage.isEncryptionAvailable()) {
-        return safeStorage.decryptString(Buffer.from(ciphertext.slice(4), 'base64'))
+      if (!ciphertext.startsWith('enc:') || !safeStorage.isEncryptionAvailable()) {
+        throw new Error('Encrypted credential cannot be decrypted')
       }
-      if (ciphertext.startsWith('b64:')) {
-        return Buffer.from(ciphertext.slice(4), 'base64').toString('utf-8')
-      }
-      throw new Error('Unsupported token encoding')
+      return safeStorage.decryptString(Buffer.from(ciphertext.slice(4), 'base64'))
     },
   }
 }
@@ -40,13 +39,33 @@ function isAllowedExternalUrl(raw: string): boolean {
   }
 }
 
+function validateSafeLocalPath(targetPath: string, homeDir: string): string {
+  if (typeof targetPath !== 'string' || targetPath.length === 0 || targetPath.includes('\0')) {
+    throw new Error('Invalid file path')
+  }
+  if (targetPath.startsWith('\\\\') || targetPath.startsWith('//')) {
+    throw new Error('Network paths are not allowed')
+  }
+  if (!path.isAbsolute(targetPath)) {
+    throw new Error('Path must be absolute')
+  }
+  const resolvedHome = fs.realpathSync(homeDir)
+  const resolvedTarget = fs.realpathSync(targetPath)
+  const rel = path.relative(resolvedHome, resolvedTarget)
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error('Path is outside allowed user home directory')
+  }
+  return resolvedTarget
+}
+
 let mainWindow: BrowserWindow | null = null
 let tray: Tray | null = null
 let isQuitting = false
 
-const gotLock = app.requestSingleInstanceLock()
-if (!gotLock) {
-  app.quit()
+function sendToWindow(channel: string, payload: unknown): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(channel, payload)
+  }
 }
 
 function resolvePlatform(): DesktopPlatform {
@@ -95,28 +114,36 @@ async function bootstrap(): Promise<void> {
   })
 
   auth.onAuthChanged((state: AuthState) => {
-    mainWindow?.webContents.send('cubeplex:auth-changed', state)
+    sendToWindow('cubeplex:auth-changed', state)
   })
 
   ipcMain.handle('cubeplex:profiles:list', () => profiles.list())
-  ipcMain.handle('cubeplex:profiles:add', (_ev, url: string, label?: string) =>
-    profiles.add(url, label),
-  )
+  ipcMain.handle('cubeplex:profiles:add', async (_ev, url: string, label?: string) => {
+    const added = await profiles.add(url, label)
+    sendToWindow('cubeplex:auth-changed', auth.getState(profiles.list().activeProfileId))
+    return added
+  })
   ipcMain.handle('cubeplex:profiles:switch', (_ev, profileId: string) => {
     profiles.switchActive(profileId)
-    mainWindow?.webContents.send('cubeplex:auth-changed', auth.getState(profileId))
+    sendToWindow('cubeplex:auth-changed', auth.getState(profileId))
   })
   ipcMain.handle('cubeplex:profiles:remove', (_ev, profileId: string) => {
     profiles.remove(profileId)
+    auth.clearProfile(profileId)
+    sendToWindow('cubeplex:auth-changed', auth.getState(profiles.list().activeProfileId))
   })
 
   ipcMain.handle('cubeplex:auth:get-state', () => auth.getState())
   ipcMain.handle('cubeplex:auth:start-login', (_ev, profileId: string) =>
     auth.startLogin(profileId),
   )
-  ipcMain.handle('cubeplex:auth:get-access-token', () => auth.getAccessToken())
-  ipcMain.handle('cubeplex:auth:refresh', () => auth.refreshAccessToken())
-  ipcMain.handle('cubeplex:auth:logout', () => auth.logout())
+  ipcMain.handle('cubeplex:auth:get-access-token', (_ev, profileId?: string) =>
+    auth.getAccessToken(profileId),
+  )
+  ipcMain.handle('cubeplex:auth:refresh', (_ev, profileId?: string) =>
+    auth.refreshAccessToken(profileId),
+  )
+  ipcMain.handle('cubeplex:auth:logout', (_ev, profileId?: string) => auth.logout(profileId))
 
   ipcMain.handle('cubeplex:settings:get', () => settings)
   ipcMain.handle('cubeplex:settings:update', (_ev, patch: Partial<DesktopSettings>) => {
@@ -132,10 +159,25 @@ async function bootstrap(): Promise<void> {
     await shell.openExternal(url)
   })
   ipcMain.handle('cubeplex:shell:reveal-in-file-manager', (_ev, targetPath: string) => {
-    if (typeof targetPath === 'string' && targetPath.length > 0) {
-      shell.showItemInFolder(targetPath)
-    }
+    const safePath = validateSafeLocalPath(targetPath, app.getPath('home'))
+    shell.showItemInFolder(safePath)
   })
+
+  const devServerUrl = process.env.VITE_DEV_SERVER_URL
+  const distIndexPath = path.join(__dirname, '../../dist/index.html')
+  const allowedOrigin = devServerUrl ? new URL(devServerUrl).origin : null
+  const allowedFileUrl = pathToFileURL(distIndexPath).href
+
+  const isAllowedAppNavigation = (targetUrl: string): boolean => {
+    try {
+      const parsed = new URL(targetUrl)
+      if (allowedOrigin && parsed.origin === allowedOrigin) return true
+      if (!allowedOrigin && parsed.href.split('#')[0].split('?')[0] === allowedFileUrl) return true
+      return false
+    } catch {
+      return false
+    }
+  }
 
   const createWindow = () => {
     mainWindow = new BrowserWindow({
@@ -152,19 +194,47 @@ async function bootstrap(): Promise<void> {
       },
     })
 
-    mainWindow.on('close', (event) => {
-      if (!isQuitting && settings.hideToTrayOnClose) {
+    mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+      if (isAllowedExternalUrl(url)) {
+        void shell.openExternal(url)
+      }
+      return { action: 'deny' }
+    })
+
+    mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+      if (!isAllowedAppNavigation(targetUrl)) {
         event.preventDefault()
-        mainWindow?.hide()
       }
     })
 
-    const devServerUrl = process.env.VITE_DEV_SERVER_URL
+    mainWindow.on('close', (event) => {
+      if (!isQuitting && settings.hideToTrayOnClose) {
+        event.preventDefault()
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.hide()
+        }
+      }
+    })
+
+    mainWindow.on('closed', () => {
+      mainWindow = null
+    })
+
     if (devServerUrl) {
       void mainWindow.loadURL(devServerUrl)
     } else {
-      void mainWindow.loadFile(path.join(__dirname, '../../dist/index.html'))
+      void mainWindow.loadFile(distIndexPath)
     }
+  }
+
+  const showOrCreateWindow = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      createWindow()
+      return
+    }
+    if (mainWindow.isMinimized()) mainWindow.restore()
+    mainWindow.show()
+    mainWindow.focus()
   }
 
   tray = new Tray(nativeImage.createEmpty())
@@ -173,11 +243,7 @@ async function bootstrap(): Promise<void> {
     Menu.buildFromTemplate([
       {
         label: 'Show CubePlex Desktop',
-        click: () => {
-          if (!mainWindow) createWindow()
-          mainWindow?.show()
-          mainWindow?.focus()
-        },
+        click: showOrCreateWindow,
       },
       { type: 'separator' },
       {
@@ -195,8 +261,7 @@ async function bootstrap(): Promise<void> {
   app.on('open-url', (event, url) => {
     event.preventDefault()
     void auth.handleDeepLinkCallback(url)
-    mainWindow?.show()
-    mainWindow?.focus()
+    showOrCreateWindow()
   })
 
   app.on('second-instance', (_event, argv) => {
@@ -204,21 +269,10 @@ async function bootstrap(): Promise<void> {
     if (deepLink) {
       void auth.handleDeepLinkCallback(deepLink)
     }
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore()
-      mainWindow.show()
-      mainWindow.focus()
-    }
+    showOrCreateWindow()
   })
 
-  app.on('activate', () => {
-    if (!mainWindow) {
-      createWindow()
-    } else {
-      mainWindow.show()
-      mainWindow.focus()
-    }
-  })
+  app.on('activate', showOrCreateWindow)
 
   app.on('before-quit', () => {
     isQuitting = true
@@ -226,4 +280,9 @@ async function bootstrap(): Promise<void> {
   })
 }
 
-void bootstrap()
+const gotLock = app.requestSingleInstanceLock()
+if (!gotLock) {
+  app.quit()
+} else {
+  void bootstrap()
+}

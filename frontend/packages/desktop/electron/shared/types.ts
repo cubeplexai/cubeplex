@@ -36,9 +36,9 @@ export interface CubeplexDesktopBridge {
   auth: {
     getState(): Promise<AuthState>
     startLogin(profileId: string): Promise<void>
-    getAccessToken(): Promise<string | null>
-    refreshAccessToken(): Promise<boolean>
-    logout(): Promise<void>
+    getAccessToken(profileId?: string): Promise<string | null>
+    refreshAccessToken(profileId?: string): Promise<boolean>
+    logout(profileId?: string): Promise<void>
     onAuthChanged(cb: (state: AuthState) => void): () => void
   }
   settings: {

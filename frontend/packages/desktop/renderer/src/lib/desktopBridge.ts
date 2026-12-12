@@ -14,10 +14,14 @@ export function getDesktopBridge(): CubeplexDesktopBridge {
   throw new Error('CubePlex Desktop preload bridge is unavailable')
 }
 
-export function createDesktopApiClient(baseUrl: string, bridge: CubeplexDesktopBridge): ApiClient {
+export function createDesktopApiClient(
+  profileId: string,
+  baseUrl: string,
+  bridge: CubeplexDesktopBridge,
+): ApiClient {
   return createApiClient(baseUrl, {
     authMode: 'bearer',
-    getAccessToken: () => bridge.auth.getAccessToken(),
-    refreshAccessToken: () => bridge.auth.refreshAccessToken(),
+    getAccessToken: () => bridge.auth.getAccessToken(profileId),
+    refreshAccessToken: () => bridge.auth.refreshAccessToken(profileId),
   })
 }

@@ -14,6 +14,7 @@ export interface StoredTokenRecord {
 }
 
 export interface TokenCipher {
+  isAvailable?: () => boolean
   encrypt(plaintext: string): string
   decrypt(ciphertext: string): string
 }
@@ -31,6 +32,18 @@ export function generatePkcePair(): PkcePair {
   return { verifier, challenge, state }
 }
 
+function timingSafeEqualString(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf-8')
+  const bufB = Buffer.from(b, 'utf-8')
+  if (bufA.length !== bufB.length) return false
+  return crypto.timingSafeEqual(bufA, bufB)
+}
+
+function isLoopbackHostHeader(hostHeader: string | undefined): boolean {
+  if (!hostHeader) return false
+  return /^(127\.0\.0\.1|localhost)(:[0-9]{1,5})?$/i.test(hostHeader.trim())
+}
+
 interface PendingAuthFlow {
   profileId: string
   baseUrl: string
@@ -45,7 +58,7 @@ interface DesktopAuthManagerOptions {
   dataDir: string
   appVersion: string
   platform: DesktopPlatform
-  cipher: TokenCipher
+  cipher: TokenCipher | null
   getProfile: (profileId: string) => ServerProfile | undefined
   getActiveProfileId: () => string
   openExternalUrl: (url: string) => Promise<void>
@@ -60,7 +73,7 @@ export class DesktopAuthManager {
   private readonly filePath: string
   private readonly appVersion: string
   private readonly platform: DesktopPlatform
-  private readonly cipher: TokenCipher
+  private readonly cipher: TokenCipher | null
   private readonly getProfile: (profileId: string) => ServerProfile | undefined
   private readonly getActiveProfileId: () => string
   private readonly openExternalUrl: (url: string) => Promise<void>
@@ -68,8 +81,11 @@ export class DesktopAuthManager {
   private readonly deviceName: string
 
   private tokensByProfile: Record<string, StoredTokenRecord> = {}
+  private authGenerationByProfile = new Map<string, number>()
   private inFlightRefreshByProfile = new Map<string, Promise<boolean>>()
   private pendingFlow: PendingAuthFlow | null = null
+  private loginFlowGen = 0
+  private disposed = false
   private listeners = new Set<(state: AuthState) => void>()
 
   constructor(opts: DesktopAuthManagerOptions) {
@@ -85,7 +101,25 @@ export class DesktopAuthManager {
     this.tokensByProfile = this.loadTokens()
   }
 
+  private isCipherAvailable(): boolean {
+    if (!this.cipher) return false
+    return this.cipher.isAvailable ? this.cipher.isAvailable() : true
+  }
+
+  private bumpAuthGeneration(profileId: string): number {
+    const next = (this.authGenerationByProfile.get(profileId) ?? 0) + 1
+    this.authGenerationByProfile.set(profileId, next)
+    return next
+  }
+
+  private getAuthGeneration(profileId: string): number {
+    return this.authGenerationByProfile.get(profileId) ?? 0
+  }
+
   private loadTokens(): Record<string, StoredTokenRecord> {
+    if (!this.isCipherAvailable() || !this.cipher) {
+      return {}
+    }
     try {
       const raw = fs.readFileSync(this.filePath, 'utf-8')
       const encryptedMap = JSON.parse(raw) as Record<string, string>
@@ -97,7 +131,7 @@ export class DesktopAuthManager {
             out[profileId] = decoded
           }
         } catch {
-          // Skip undecryptable entry (e.g. Keychain reset).
+          // Skip undecryptable entry (e.g. Keychain reset or legacy format).
         }
       }
       return out
@@ -107,6 +141,10 @@ export class DesktopAuthManager {
   }
 
   private saveTokens(): void {
+    // Refuse plaintext disk persistence when OS safeStorage is unavailable.
+    if (!this.isCipherAvailable() || !this.cipher) {
+      return
+    }
     fs.mkdirSync(path.dirname(this.filePath), { recursive: true })
     const encryptedMap: Record<string, string> = {}
     for (const [profileId, rec] of Object.entries(this.tokensByProfile)) {
@@ -142,7 +180,17 @@ export class DesktopAuthManager {
   }
 
   setTokenRecordForTesting(profileId: string, record: StoredTokenRecord): void {
+    this.bumpAuthGeneration(profileId)
     this.tokensByProfile[profileId] = record
+    this.saveTokens()
+  }
+
+  clearProfile(profileId: string): void {
+    this.bumpAuthGeneration(profileId)
+    if (this.pendingFlow?.profileId === profileId) {
+      this.clearPendingFlow()
+    }
+    delete this.tokensByProfile[profileId]
     this.saveTokens()
   }
 
@@ -150,6 +198,7 @@ export class DesktopAuthManager {
     if (!this.pendingFlow) return
     clearTimeout(this.pendingFlow.timer)
     try {
+      this.pendingFlow.server?.closeAllConnections?.()
       this.pendingFlow.server?.close()
     } catch {
       // ignore close errors
@@ -163,9 +212,16 @@ export class DesktopAuthManager {
       throw new Error(`Unknown server profile: ${profileId}`)
     }
     this.clearPendingFlow()
+    const myGen = ++this.loginFlowGen
 
     const pkce = generatePkcePair()
     const { server, redirectUri } = await this.startLoopbackCallbackServer()
+
+    if (this.disposed || myGen !== this.loginFlowGen) {
+      server.closeAllConnections?.()
+      server.close()
+      return
+    }
 
     const timer = setTimeout(() => {
       this.clearPendingFlow()
@@ -189,13 +245,33 @@ export class DesktopAuthManager {
       state: pkce.state,
     })
     const authorizeUrl = `${profile.baseUrl}/auth/desktop/authorize?${params.toString()}`
-    await this.openExternalUrl(authorizeUrl)
+    try {
+      await this.openExternalUrl(authorizeUrl)
+    } catch (err) {
+      if (this.pendingFlow?.state === pkce.state) {
+        this.clearPendingFlow()
+      }
+      throw err
+    }
   }
 
   private startLoopbackCallbackServer(): Promise<{ server: http.Server; redirectUri: string }> {
     return new Promise((resolve, reject) => {
       const server = http.createServer((req, res) => {
-        const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1')
+        res.setHeader('Connection', 'close')
+        if (req.method !== 'GET' || !isLoopbackHostHeader(req.headers.host)) {
+          res.writeHead(400)
+          res.end('Bad request')
+          return
+        }
+        let reqUrl: URL
+        try {
+          reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1')
+        } catch {
+          res.writeHead(400)
+          res.end('Bad request')
+          return
+        }
         if (reqUrl.pathname !== '/callback') {
           res.writeHead(404)
           res.end('Not found')
@@ -203,6 +279,12 @@ export class DesktopAuthManager {
         }
         const code = reqUrl.searchParams.get('code') ?? ''
         const state = reqUrl.searchParams.get('state') ?? ''
+        const flow = this.pendingFlow
+        if (!flow || !code || !state || !timingSafeEqualString(state, flow.state)) {
+          res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' })
+          res.end('Invalid or expired sign-in callback.')
+          return
+        }
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
         res.end(
           '<!doctype html><html><body style="font-family:system-ui;padding:32px;text-align:center">' +
@@ -215,6 +297,7 @@ export class DesktopAuthManager {
       server.listen(0, '127.0.0.1', () => {
         const addr = server.address()
         if (!addr || typeof addr === 'string') {
+          server.close()
           reject(new Error('Failed to bind loopback callback server'))
           return
         }
@@ -241,7 +324,7 @@ export class DesktopAuthManager {
   private async handleCallbackParams(code: string, state: string): Promise<void> {
     const flow = this.pendingFlow
     if (!flow) return
-    if (!code || !state || state !== flow.state) {
+    if (!code || !state || !timingSafeEqualString(state, flow.state)) {
       this.clearPendingFlow()
       this.emitState(flow.profileId, 'Sign-in state mismatch. Please retry.')
       return
@@ -275,6 +358,7 @@ export class DesktopAuthManager {
         device_id: string
         session_id: string
       }
+      this.bumpAuthGeneration(flow.profileId)
       this.tokensByProfile[flow.profileId] = {
         accessToken: data.access_token,
         refreshToken: data.refresh_token,
@@ -303,11 +387,6 @@ export class DesktopAuthManager {
     return rec.accessToken
   }
 
-  /**
-   * Single-flight refresh mutex: concurrent 401s on the same profile share one
-   * POST /api/v1/auth/desktop/refresh call so Refresh Token Rotation never sees
-   * duplicate reuse of the previous refresh token.
-   */
   refreshAccessToken(profileId = this.getActiveProfileId()): Promise<boolean> {
     const existing = this.inFlightRefreshByProfile.get(profileId)
     if (existing) return existing
@@ -323,6 +402,7 @@ export class DesktopAuthManager {
     const rec = this.tokensByProfile[profileId]
     const profile = this.getProfile(profileId)
     if (!rec || !profile) return false
+    const startGen = this.getAuthGeneration(profileId)
 
     try {
       const res = await this.fetchImpl(`${profile.baseUrl}/api/v1/auth/desktop/refresh`, {
@@ -330,10 +410,18 @@ export class DesktopAuthManager {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ refresh_token: rec.refreshToken }),
       })
+      // If logout or a new sign-in happened while refresh was in flight, do not
+      // mutate or resurrect the session.
+      if (this.getAuthGeneration(profileId) !== startGen) {
+        return false
+      }
       if (!res.ok) {
-        delete this.tokensByProfile[profileId]
-        this.saveTokens()
-        this.emitState(profileId, 'Session expired. Please sign in again.')
+        if (res.status === 400 || res.status === 401 || res.status === 403) {
+          this.bumpAuthGeneration(profileId)
+          delete this.tokensByProfile[profileId]
+          this.saveTokens()
+          this.emitState(profileId, 'Session expired. Please sign in again.')
+        }
         return false
       }
       const data = (await res.json()) as {
@@ -342,6 +430,9 @@ export class DesktopAuthManager {
         expires_in: number
         device_id: string
         session_id: string
+      }
+      if (this.getAuthGeneration(profileId) !== startGen) {
+        return false
       }
       this.tokensByProfile[profileId] = {
         accessToken: data.access_token,
@@ -359,8 +450,13 @@ export class DesktopAuthManager {
   }
 
   async logout(profileId = this.getActiveProfileId()): Promise<void> {
+    this.bumpAuthGeneration(profileId)
     const rec = this.tokensByProfile[profileId]
     const profile = this.getProfile(profileId)
+    delete this.tokensByProfile[profileId]
+    this.saveTokens()
+    this.emitState(profileId, null)
+
     if (rec && profile) {
       try {
         await this.fetchImpl(`${profile.baseUrl}/api/v1/auth/desktop/logout`, {
@@ -368,15 +464,14 @@ export class DesktopAuthManager {
           headers: { Authorization: `Bearer ${rec.accessToken}` },
         })
       } catch {
-        // Best-effort remote revoke; always clear local tokens.
+        // Best-effort remote revoke; local tokens are already cleared.
       }
     }
-    delete this.tokensByProfile[profileId]
-    this.saveTokens()
-    this.emitState(profileId, null)
   }
 
   dispose(): void {
+    this.disposed = true
+    this.loginFlowGen += 1
     this.clearPendingFlow()
   }
 }

@@ -151,4 +151,92 @@ describe('DesktopAuthManager & ProfileStore', () => {
     expect(await auth.getAccessToken()).toBeNull()
     expect(states[states.length - 1]?.authenticated).toBe(false)
   })
+
+  it('preserves tokens on transient 503 refresh errors and does not resurrect after logout', async () => {
+    const dir = makeTempDir()
+    const profiles = new ProfileStore(dir)
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response('Service Unavailable', { status: 503 }))
+
+    const auth = new DesktopAuthManager({
+      dataDir: dir,
+      appVersion: '0.11.0',
+      platform: 'macos',
+      cipher: testCipher,
+      getProfile: (id) => profiles.getById(id),
+      getActiveProfileId: () => profiles.list().activeProfileId,
+      openExternalUrl: async () => {},
+      fetchImpl: fetchMock,
+    })
+
+    auth.setTokenRecordForTesting(DEFAULT_CLOUD_PROFILE_ID, {
+      accessToken: 'tok-1',
+      refreshToken: 'rt-1',
+      expiresAtMs: Date.now() + 60_000,
+      deviceId: 'ddev-12345678901234',
+      sessionId: 'dsess-12345678901234',
+    })
+
+    // Transient 503 returns false without wiping stored tokens.
+    expect(await auth.refreshAccessToken()).toBe(false)
+    expect(auth.getState().authenticated).toBe(true)
+
+    // Logout while a refresh is in flight must not resurrect the session.
+    let resolveRefresh!: (res: Response) => void
+    fetchMock.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveRefresh = resolve
+        }),
+    )
+    const refreshPromise = auth.refreshAccessToken()
+    await auth.logout(DEFAULT_CLOUD_PROFILE_ID)
+    resolveRefresh(
+      new Response(
+        JSON.stringify({
+          access_token: 'zombie-jwt',
+          refresh_token: 'rt-zombie',
+          expires_in: 900,
+          device_id: 'ddev-12345678901234',
+          session_id: 'dsess-12345678901234',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    )
+    expect(await refreshPromise).toBe(false)
+    expect(auth.getState().authenticated).toBe(false)
+  })
+
+  it('refuses plaintext disk persistence when safeStorage cipher is unavailable', () => {
+    const dir = makeTempDir()
+    const profiles = new ProfileStore(dir)
+    const unavailableCipher: TokenCipher = {
+      isAvailable: () => false,
+      encrypt: () => {
+        throw new Error('should not encrypt')
+      },
+      decrypt: () => {
+        throw new Error('should not decrypt')
+      },
+    }
+    const auth = new DesktopAuthManager({
+      dataDir: dir,
+      appVersion: '0.11.0',
+      platform: 'macos',
+      cipher: unavailableCipher,
+      getProfile: (id) => profiles.getById(id),
+      getActiveProfileId: () => profiles.list().activeProfileId,
+      openExternalUrl: async () => {},
+    })
+    auth.setTokenRecordForTesting(DEFAULT_CLOUD_PROFILE_ID, {
+      accessToken: 'mem-only',
+      refreshToken: 'rt-mem',
+      expiresAtMs: Date.now() + 60_000,
+      deviceId: 'ddev-12345678901234',
+      sessionId: 'dsess-12345678901234',
+    })
+    expect(auth.getState().authenticated).toBe(true)
+    expect(fs.existsSync(path.join(dir, 'auth-tokens.json'))).toBe(false)
+  })
 })

@@ -11,9 +11,11 @@ const bridge: CubeplexDesktopBridge = {
   auth: {
     getState: () => ipcRenderer.invoke('cubeplex:auth:get-state'),
     startLogin: (profileId: string) => ipcRenderer.invoke('cubeplex:auth:start-login', profileId),
-    getAccessToken: () => ipcRenderer.invoke('cubeplex:auth:get-access-token'),
-    refreshAccessToken: () => ipcRenderer.invoke('cubeplex:auth:refresh'),
-    logout: () => ipcRenderer.invoke('cubeplex:auth:logout'),
+    getAccessToken: (profileId?: string) =>
+      ipcRenderer.invoke('cubeplex:auth:get-access-token', profileId),
+    refreshAccessToken: (profileId?: string) =>
+      ipcRenderer.invoke('cubeplex:auth:refresh', profileId),
+    logout: (profileId?: string) => ipcRenderer.invoke('cubeplex:auth:logout', profileId),
     onAuthChanged: (cb: (state: AuthState) => void) => {
       const listener = (_event: Electron.IpcRendererEvent, state: AuthState) => cb(state)
       ipcRenderer.on('cubeplex:auth-changed', listener)
