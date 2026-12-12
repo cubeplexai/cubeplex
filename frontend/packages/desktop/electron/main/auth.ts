@@ -81,6 +81,7 @@ export class DesktopAuthManager {
   private readonly deviceName: string
 
   private tokensByProfile: Record<string, StoredTokenRecord> = {}
+  private lastErrorByProfile: Record<string, string | null> = {}
   private authGenerationByProfile = new Map<string, number>()
   private inFlightRefreshByProfile = new Map<string, Promise<boolean>>()
   private pendingFlow: PendingAuthFlow | null = null
@@ -155,6 +156,7 @@ export class DesktopAuthManager {
   }
 
   private emitState(profileId: string, error?: string | null): void {
+    this.lastErrorByProfile[profileId] = error ?? null
     if (profileId !== this.getActiveProfileId()) return
     const state = this.getState(profileId, error)
     for (const cb of this.listeners) {
@@ -171,17 +173,19 @@ export class DesktopAuthManager {
 
   getState(profileId = this.getActiveProfileId(), error?: string | null): AuthState {
     const rec = this.tokensByProfile[profileId]
+    const resolvedError = error !== undefined ? error : (this.lastErrorByProfile[profileId] ?? null)
     return {
       authenticated: Boolean(rec?.accessToken && rec?.refreshToken),
       profileId,
       deviceId: rec?.deviceId ?? null,
       sessionId: rec?.sessionId ?? null,
-      error: error ?? null,
+      error: resolvedError,
     }
   }
 
   setTokenRecordForTesting(profileId: string, record: StoredTokenRecord): void {
     this.bumpAuthGeneration(profileId)
+    this.lastErrorByProfile[profileId] = null
     this.tokensByProfile[profileId] = record
     this.saveTokens()
   }
@@ -192,6 +196,7 @@ export class DesktopAuthManager {
       this.clearPendingFlow()
     }
     delete this.tokensByProfile[profileId]
+    delete this.lastErrorByProfile[profileId]
     this.saveTokens()
   }
 
@@ -212,6 +217,7 @@ export class DesktopAuthManager {
     if (!profile) {
       throw new Error(`Unknown server profile: ${profileId}`)
     }
+    this.lastErrorByProfile[profileId] = null
     this.clearPendingFlow()
     const myGen = ++this.loginFlowGen
 

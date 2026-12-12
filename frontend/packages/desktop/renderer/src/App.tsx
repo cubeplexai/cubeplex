@@ -280,7 +280,6 @@ export function App() {
       if (!convId) {
         const created = await createConversation(apiClient, content.slice(0, 60))
         if (streamTokenRef.current !== myStreamToken) {
-          sendingRef.current = false
           return false
         }
         skipBootstrapForConvRef.current = created.id
