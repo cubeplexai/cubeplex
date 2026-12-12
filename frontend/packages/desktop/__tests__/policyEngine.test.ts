@@ -32,7 +32,7 @@ describe('PolicyEngine, FsRunner & ShellRunner', () => {
     fs.writeFileSync(path.join(outside, 'secret.txt'), 'OUTSIDE')
 
     const escapeLink = path.join(workspace, 'escape-link')
-    fs.symlinkSync(outside, escapeLink)
+    fs.symlinkSync(outside, escapeLink, process.platform === 'win32' ? 'junction' : 'dir')
 
     const engine = new PolicyEngine({ homeDir: fakeHome })
     engine.setApprovalMode('full_auto')
@@ -56,10 +56,17 @@ describe('PolicyEngine, FsRunner & ShellRunner', () => {
 
     // Dangling symlink pointing to a non-existent file outside root is also blocked.
     const danglingLink = path.join(workspace, 'dangling-out.txt')
-    fs.symlinkSync(path.join(outside, 'created-via-dangling.txt'), danglingLink)
-    const danglingDecision = engine.evaluatePath(danglingLink, 'L1')
-    expect(danglingDecision.allowed).toBe(false)
-    expect(danglingDecision.denyCode).toBe('PATH_OUT_OF_SCOPE')
+    try {
+      fs.symlinkSync(path.join(outside, 'created-via-dangling.txt'), danglingLink)
+      const danglingDecision = engine.evaluatePath(danglingLink, 'L1')
+      expect(danglingDecision.allowed).toBe(false)
+      expect(danglingDecision.denyCode).toBe('PATH_OUT_OF_SCOPE')
+    } catch (err) {
+      // Windows runners without SeCreateSymbolicLinkPrivilege return EPERM for file symlinks.
+      if (process.platform !== 'win32' || (err as NodeJS.ErrnoException).code !== 'EPERM') {
+        throw err
+      }
+    }
 
     // Sensitive directories cannot be added as authorized roots.
     expect(() => engine.addRoot(sshDir)).toThrow(/Sensitive directory/i)
@@ -139,8 +146,14 @@ describe('PolicyEngine, FsRunner & ShellRunner', () => {
     engine.setApprovalMode('full_auto')
     const shellRunner = new ShellRunner(engine)
 
+    const isWin = process.platform === 'win32'
+    const echoCmd = isWin
+      ? 'Write-Output "$env:SAFE_VAR|$env:LD_PRELOAD"'
+      : 'echo "$SAFE_VAR|$LD_PRELOAD"'
+    const sleepCmd = isWin ? 'Start-Sleep -Seconds 30' : 'sleep 30'
+
     const ok = await shellRunner.execute('req-ok', {
-      command: 'echo "$SAFE_VAR|$LD_PRELOAD"',
+      command: echoCmd,
       cwd: workspace,
       envs: { SAFE_VAR: 'cubeplex-local', LD_PRELOAD: '/tmp/evil.so' },
     })
@@ -148,7 +161,7 @@ describe('PolicyEngine, FsRunner & ShellRunner', () => {
     expect(ok.exit_code).toBe(0)
 
     const cancelPromise = shellRunner.execute('req-cancel', {
-      command: 'sleep 30',
+      command: sleepCmd,
       cwd: workspace,
     })
     setTimeout(() => shellRunner.cancel('req-cancel'), 60)
@@ -156,7 +169,7 @@ describe('PolicyEngine, FsRunner & ShellRunner', () => {
 
     const start = Date.now()
     const longPromise = shellRunner.execute('req-sleep', {
-      command: 'sleep 30',
+      command: sleepCmd,
       cwd: workspace,
     })
     setTimeout(() => {

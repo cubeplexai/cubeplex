@@ -61,10 +61,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: cubeplex-desktop-macos-${{ matrix.arch }}
+          if-no-files-found: error
           path: |
             frontend/packages/desktop/release/*.dmg
             frontend/packages/desktop/release/*.zip
-            frontend/packages/desktop/release/latest-mac.yml
 
   build-windows:
     name: Build Windows (${{ matrix.arch }})
@@ -92,7 +92,9 @@ jobs:
 
       - name: Build @cubeplex/core and @cubeplex/desktop
         working-directory: frontend
+        shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           pnpm --filter @cubeplex/core build
           pnpm --filter @cubeplex/desktop type-check
           pnpm --filter @cubeplex/desktop test
@@ -104,20 +106,24 @@ jobs:
         env:
           CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
-        run: pnpm dlx electron-builder@25.1.8 --win --${{ matrix.arch }} --publish never
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          pnpm dlx electron-builder@25.1.8 --win --${{ matrix.arch }} --publish never
 
       - name: Upload Windows build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: cubeplex-desktop-windows-${{ matrix.arch }}
+          if-no-files-found: error
           path: |
             frontend/packages/desktop/release/*.exe
-            frontend/packages/desktop/release/latest.yml
 
   publish-release:
     name: Publish Desktop GitHub Release
     needs: [build-macos, build-windows]
-    if: startsWith(github.ref, 'refs/tags/desktop-v')
+    if: >-
+      startsWith(github.ref, 'refs/tags/desktop-v') &&
+      (github.event_name == 'push' || inputs.publish == 'true')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

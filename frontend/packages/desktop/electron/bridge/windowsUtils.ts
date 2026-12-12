@@ -1,7 +1,7 @@
 import path from 'node:path'
 
 const WINDOWS_RESERVED_BASENAME_RE =
-  /^(con|prn|aux|nul|conin\$|conout\$|com[1-9]|lpt[1-9])(\..*)?$/i
+  /^(con|prn|aux|nul|conin\$|conout\$|com[1-9]|lpt[1-9])(\s*\..*)?$/i
 
 export const BLOCKED_WINDOWS_ENV_KEYS = new Set([
   'COMSPEC',
