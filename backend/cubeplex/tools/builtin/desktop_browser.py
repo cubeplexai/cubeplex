@@ -17,7 +17,8 @@ from urllib.parse import urlsplit
 
 from cubeloop.agent.types import AgentTool, AgentToolResult
 from cubeloop.providers.base import ImageContent, TextContent
-from PIL import UnidentifiedImageError
+from loguru import logger
+from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, Field, field_validator
 
 from cubeplex.desktop.registry import DesktopBridgeError, DesktopDeviceRouter
@@ -215,7 +216,13 @@ def _normalize_screenshot_result(result: dict[str, Any]) -> AgentToolResult:
             target=_SCREENSHOT_TARGET_LONG_EDGE,
             jpeg_quality=_SCREENSHOT_JPEG_QUALITY,
         )
-    except (binascii.Error, ValueError, UnidentifiedImageError, OSError) as exc:
+    except (
+        binascii.Error,
+        ValueError,
+        UnidentifiedImageError,
+        Image.DecompressionBombError,
+        OSError,
+    ) as exc:
         return AgentToolResult(
             content=[TextContent(text=f"[INVALID_SCREENSHOT] Failed to decode image: {exc}")],
             is_error=True,
@@ -280,6 +287,16 @@ def make_desktop_browser_tools(
             return _format_rpc_result(method, res)
         except DesktopBridgeError as exc:
             return _format_bridge_error(exc)
+        except Exception:
+            logger.opt(exception=True).warning(
+                "Desktop browser RPC '{}' failed unexpectedly", method
+            )
+            return AgentToolResult(
+                content=[
+                    TextContent(text=f"[INTERNAL_ERROR] Desktop browser RPC '{method}' failed.")
+                ],
+                is_error=True,
+            )
 
     async def _list_tabs(_id: str, _args: _EmptyArgs, **_kw: Any) -> AgentToolResult:
         return await _call("list_tabs", {})
@@ -338,59 +355,69 @@ def make_desktop_browser_tools(
             description="List user-authorized browser tabs connected via CubePlex Desktop.",
             parameters=_EmptyArgs,
             execute=_list_tabs,
+            execution_mode="sequential",
         ),
         AgentTool(
             name="desktop_browser_open_tab",
             description="Open an http(s) URL in a new tab in the user's local browser.",
             parameters=_OpenTabArgs,
             execute=_open_tab,
+            execution_mode="sequential",
         ),
         AgentTool(
             name="desktop_browser_navigate",
             description="Navigate an authorized local browser tab to an http(s) URL.",
             parameters=_NavigateArgs,
             execute=_navigate,
+            execution_mode="sequential",
         ),
         AgentTool(
             name="desktop_browser_snapshot",
             description="Capture an accessibility tree snapshot with element refs from an authorized local browser tab.",
             parameters=_TabOnlyArgs,
             execute=_snapshot,
+            execution_mode="sequential",
         ),
         AgentTool(
             name="desktop_browser_screenshot",
             description="Capture a visual screenshot of an authorized local browser tab.",
             parameters=_TabOnlyArgs,
             execute=_screenshot,
+            execution_mode="sequential",
         ),
         AgentTool(
             name="desktop_browser_click",
             description="Click an element by ref from the latest browser snapshot.",
             parameters=_ClickArgs,
             execute=_click,
+            execution_mode="sequential",
         ),
         AgentTool(
             name="desktop_browser_type",
             description="Type text into an input element by ref from the latest browser snapshot.",
             parameters=_TypeArgs,
             execute=_type,
+            execution_mode="sequential",
         ),
         AgentTool(
             name="desktop_browser_scroll",
             description="Scroll the authorized local browser tab.",
             parameters=_ScrollArgs,
             execute=_scroll,
+            execution_mode="sequential",
         ),
         AgentTool(
             name="desktop_browser_press_key",
             description="Press a keyboard key in the authorized local browser tab.",
             parameters=_PressKeyArgs,
             execute=_press_key,
+            execution_mode="sequential",
         ),
         AgentTool(
             name="desktop_browser_select",
             description="Select option values in a dropdown element by ref.",
             parameters=_SelectArgs,
             execute=_select,
+            execution_mode="sequential",
         ),
     ]

@@ -25,7 +25,7 @@ class _StubRouter:
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
         self.next_result: dict[str, Any] = {}
-        self.next_error: DesktopBridgeError | None = None
+        self.next_error: Exception | None = None
 
     async def call_rpc(
         self,
@@ -85,6 +85,7 @@ async def test_desktop_browser_tools_order_dispatch_and_errors() -> None:
         "desktop_browser_press_key",
         "desktop_browser_select",
     ]
+    assert all(t.execution_mode == "sequential" for t in tools)
     by_name = {t.name: t for t in tools}
 
     # Snapshot returns YAML accessibility tree.
@@ -132,6 +133,41 @@ async def test_desktop_browser_tools_order_dispatch_and_errors() -> None:
     assert err_res.is_error is True
     assert isinstance(err_res.content[0], TextContent)
     assert "[TAB_NOT_AUTHORIZED]" in err_res.content[0].text
+
+    # Unexpected exceptions are caught and returned as [INTERNAL_ERROR].
+    router.next_error = RuntimeError("redis connection dropped")
+    unexp_res = await by_name["desktop_browser_click"].execute("tc-4", click_args)
+    assert unexp_res.is_error is True
+    assert isinstance(unexp_res.content[0], TextContent)
+    assert "[INTERNAL_ERROR]" in unexp_res.content[0].text
+    router.next_error = None
+
+
+@pytest.mark.asyncio
+async def test_desktop_browser_screenshot_catches_decompression_bomb(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    router = _StubRouter()
+    tools = make_desktop_browser_tools(
+        router=router,  # type: ignore[arg-type]
+        device_id="ddev-1",
+        run_id="run-1",
+        conversation_id="conv-1",
+        capabilities=_StubCapabilities(True),  # type: ignore[arg-type]
+    )
+    by_name = {t.name: t for t in tools}
+
+    def _boom(*_args: Any, **_kwargs: Any) -> bytes:
+        raise Image.DecompressionBombError("image exceeds limit")
+
+    monkeypatch.setattr("cubeplex.tools.builtin.desktop_browser.resize_to_long_edge", _boom)
+    router.next_result = {"image_b64": _make_png_b64(), "mime_type": "image/png"}
+    res = await by_name["desktop_browser_screenshot"].execute(
+        "tc-bomb", by_name["desktop_browser_screenshot"].parameters()
+    )
+    assert res.is_error is True
+    assert isinstance(res.content[0], TextContent)
+    assert "[INVALID_SCREENSHOT]" in res.content[0].text
 
 
 @pytest.mark.asyncio

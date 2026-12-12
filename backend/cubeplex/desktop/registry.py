@@ -6,7 +6,7 @@ import asyncio
 import json
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from typing import Any
 
 from redis.asyncio import Redis
@@ -121,9 +121,15 @@ class DesktopDeviceRouter:
             return bool(await self._redis.delete(key))
         return False
 
+    async def get_online_gateway_id(self, device_id: str) -> str | None:
+        raw = await self._redis.get(self._online_key(device_id))
+        if raw is None:
+            return None
+        val = raw.decode() if isinstance(raw, bytes) else str(raw)
+        return val or None
+
     async def is_device_online(self, device_id: str) -> bool:
-        val = await self._redis.exists(self._online_key(device_id))
-        return bool(val)
+        return (await self.get_online_gateway_id(device_id)) is not None
 
     async def publish_rpc_event(
         self,
@@ -167,16 +173,24 @@ class DesktopDeviceRouter:
         try:
             yield pubsub
         finally:
-            await pubsub.unsubscribe(channel)
-            await pubsub.aclose()  # type: ignore[no-untyped-call]
+            with suppress(Exception):
+                await pubsub.unsubscribe(channel)
+            with suppress(Exception):
+                await pubsub.aclose()  # type: ignore[no-untyped-call]
 
     async def cancel_rpc(
         self,
         device_id: str,
         request_id: str,
         reason: str = "cancelled",
+        *,
+        target_gateway_id: str | None = None,
     ) -> None:
-        frame = RpcCancelFrame(request_id=request_id, reason=reason)
+        frame = RpcCancelFrame(
+            request_id=request_id,
+            reason=reason,
+            target_gateway_id=target_gateway_id,
+        )
         await self._redis.publish(self._device_req_channel(device_id), frame.model_dump_json())
 
     async def call_rpc(
@@ -191,7 +205,8 @@ class DesktopDeviceRouter:
         timeout_ms: int = 30_000,
         on_chunk: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
-        if not await self.is_device_online(device_id):
+        target_gateway_id = await self.get_online_gateway_id(device_id)
+        if target_gateway_id is None:
             raise DesktopBridgeError("DEVICE_OFFLINE", f"Desktop device {device_id} is offline")
 
         request_id = f"drpc-{uuid.uuid4().hex[:16]}"
@@ -203,6 +218,7 @@ class DesktopDeviceRouter:
             method=method,
             params=params,
             timeout_ms=timeout_ms,
+            target_gateway_id=target_gateway_id,
         )
 
         resp_channel = self._rpc_resp_channel(request_id)
@@ -223,7 +239,13 @@ class DesktopDeviceRouter:
             while True:
                 remaining = deadline - asyncio.get_running_loop().time()
                 if remaining <= 0:
-                    await self.cancel_rpc(device_id, request_id, reason="timeout")
+                    with suppress(Exception):
+                        await self.cancel_rpc(
+                            device_id,
+                            request_id,
+                            reason="timeout",
+                            target_gateway_id=target_gateway_id,
+                        )
                     raise DesktopBridgeError(
                         "RPC_TIMEOUT",
                         f"Desktop RPC {namespace}.{method} timed out after {timeout_ms}ms",
@@ -265,8 +287,16 @@ class DesktopDeviceRouter:
                         details=err.details,
                     )
         except asyncio.CancelledError:
-            await self.cancel_rpc(device_id, request_id, reason="caller_cancelled")
+            with suppress(Exception):
+                await self.cancel_rpc(
+                    device_id,
+                    request_id,
+                    reason="caller_cancelled",
+                    target_gateway_id=target_gateway_id,
+                )
             raise
         finally:
-            await pubsub.unsubscribe(resp_channel)
-            await pubsub.aclose()  # type: ignore[no-untyped-call]
+            with suppress(Exception):
+                await pubsub.unsubscribe(resp_channel)
+            with suppress(Exception):
+                await pubsub.aclose()  # type: ignore[no-untyped-call]
