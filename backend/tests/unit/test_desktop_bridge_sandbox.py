@@ -380,3 +380,175 @@ async def test_desktop_device_router_rpc_streaming_and_offline_fast_fail() -> No
         )
     await gw_task3
     assert exc3.value.code == "PATH_OUT_OF_SCOPE"
+
+
+class _FakeWebSocket:
+    def __init__(self, headers: dict[str, str] | None = None) -> None:
+        self.headers = headers or {}
+        self.accepted = False
+        self.closed_code: int | None = None
+        self.closed_reason: str | None = None
+        self.inbound: asyncio.Queue[str | None] = asyncio.Queue()
+        self.outbound: list[str] = []
+
+    async def accept(self) -> None:
+        self.accepted = True
+
+    async def send_text(self, text: str) -> None:
+        self.outbound.append(text)
+
+    async def receive_text(self) -> str:
+        item = await self.inbound.get()
+        if item is None:
+            from fastapi import WebSocketDisconnect
+
+            raise WebSocketDisconnect(code=1000)
+        return item
+
+    async def close(self, code: int = 1000, reason: str = "") -> None:
+        self.closed_code = code
+        self.closed_reason = reason
+        await self.inbound.put(None)
+
+
+@pytest.mark.asyncio
+async def test_gateway_ws_rpc_emergency_stop_and_disconnect_drain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    from datetime import UTC, datetime, timedelta
+
+    from cubeplex.desktop import gateway as gw_mod
+
+    fake_redis = _FakeRedis()
+    router = DesktopDeviceRouter(fake_redis, key_prefix="test")  # type: ignore[arg-type]
+    status_updates: list[str] = []
+    stopped_runs: list[str] = []
+
+    class _FakeRunManager:
+        async def notify_run_stop(self, run_id: str) -> None:
+            stopped_runs.append(run_id)
+
+    async def _fake_auth(_ws: Any) -> tuple[str, str, str, str, datetime]:
+        return ("ddev-gw1", "usr-1", "org-1", "dsess-1", datetime.now(UTC) + timedelta(minutes=15))
+
+    async def _fake_valid(**_kwargs: Any) -> bool:
+        return True
+
+    async def _fake_update(_dev_id: str, **kwargs: Any) -> None:
+        if "status" in kwargs and kwargs["status"]:
+            status_updates.append(str(kwargs["status"]))
+
+    monkeypatch.setattr(gw_mod, "_authenticate_ws", _fake_auth)
+    monkeypatch.setattr(gw_mod, "_validate_active_access", _fake_valid)
+    monkeypatch.setattr(gw_mod, "_update_device_record", _fake_update)
+
+    ws = _FakeWebSocket(headers={"authorization": "Bearer fake"})
+    gw_task = asyncio.create_task(
+        gw_mod.handle_desktop_bridge_ws(ws, router=router, run_manager=_FakeRunManager())  # type: ignore[arg-type]
+    )
+    await asyncio.sleep(0.02)
+    assert ws.accepted is True
+    assert await router.is_device_online("ddev-gw1") is True
+
+    # 1) Live RPC roundtrip with chunk streaming.
+    chunks: list[tuple[str, str]] = []
+
+    async def _on_chunk(stream: str, data: str) -> None:
+        chunks.append((stream, data))
+
+    rpc_task = asyncio.create_task(
+        router.call_rpc(
+            "ddev-gw1",
+            run_id="run-live",
+            conversation_id="conv-1",
+            namespace="shell",
+            method="execute",
+            params={"command": "echo hi"},
+            on_chunk=_on_chunk,
+        )
+    )
+    await asyncio.sleep(0.02)
+    assert len(ws.outbound) == 1
+    req_frame = json.loads(ws.outbound[0])
+    req_id = req_frame["request_id"]
+    await ws.inbound.put(
+        json.dumps({"type": "rpc.chunk", "request_id": req_id, "stream": "stdout", "data": "hi\n"})
+    )
+    await ws.inbound.put(
+        json.dumps(
+            {
+                "type": "rpc.response",
+                "request_id": req_id,
+                "ok": True,
+                "result": {"output": "hi\n", "exit_code": 0},
+            }
+        )
+    )
+    res = await rpc_task
+    assert res == {"output": "hi\n", "exit_code": 0}
+    assert chunks == [("stdout", "hi\n")]
+
+    # 2) Emergency stop fails in-flight RPC with USER_ABORTED and triggers notify_run_stop.
+    rpc_task2 = asyncio.create_task(
+        router.call_rpc(
+            "ddev-gw1",
+            run_id="run-kill",
+            conversation_id="conv-1",
+            namespace="shell",
+            method="execute",
+            params={"command": "sleep 30"},
+        )
+    )
+    await asyncio.sleep(0.02)
+    await ws.inbound.put(json.dumps({"type": "emergency.stop", "run_ids": ["run-kill", "forged"]}))
+    with pytest.raises(DesktopBridgeError) as exc_abort:
+        await rpc_task2
+    assert exc_abort.value.code == "USER_ABORTED"
+    await asyncio.sleep(0.02)
+    assert stopped_runs == ["run-kill"]
+
+    # 3) Sudden disconnect immediately drains in-flight RPC with DEVICE_OFFLINE and marks offline.
+    rpc_task3 = asyncio.create_task(
+        router.call_rpc(
+            "ddev-gw1",
+            run_id="run-drop",
+            conversation_id="conv-1",
+            namespace="fs",
+            method="read_text",
+            params={"path": "a.txt"},
+        )
+    )
+    await asyncio.sleep(0.02)
+    await ws.inbound.put(None)  # simulate WebSocketDisconnect
+    with pytest.raises(DesktopBridgeError) as exc_drop:
+        await rpc_task3
+    assert exc_drop.value.code == "DEVICE_OFFLINE"
+    await gw_task
+    assert await router.is_device_online("ddev-gw1") is False
+    assert status_updates[-1] == "offline"
+
+
+@pytest.mark.asyncio
+async def test_run_manager_build_run_sandbox_selects_desktop_bridge() -> None:
+    from types import SimpleNamespace
+
+    from cubeplex.streams.run_manager import RunContext, RunManager
+
+    fake_redis = _FakeRedis()
+    router = DesktopDeviceRouter(fake_redis, key_prefix="test")  # type: ignore[arg-type]
+    fake_app = SimpleNamespace(state=SimpleNamespace(desktop_device_router=router))
+    rm = object.__new__(RunManager)
+    rm._app = fake_app
+
+    ctx = RunContext(
+        user_id="usr-1",
+        org_id="org-1",
+        workspace_id="ws-1",
+        conversation_id="conv-1",
+        execution_target_type="desktop_device",
+        execution_device_id="ddev-abc12345678901",
+    )
+    sb = await rm._build_run_sandbox(ctx, run_id="run-99", skill_catalog=None)
+    assert isinstance(sb, DesktopBridgeSandbox)
+    assert sb.id == "desktop:ddev-abc12345678901"
