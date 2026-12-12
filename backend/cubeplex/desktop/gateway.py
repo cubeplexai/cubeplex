@@ -283,9 +283,15 @@ async def handle_desktop_bridge_ws(
 
     async def _ws_to_redis() -> None:
         nonlocal missed_pongs
+        max_ws_frame_chars = 24 * 1024 * 1024
+        last_caps_snapshot: tuple[dict[str, Any], list[dict[str, Any]]] | None = None
         try:
             while not stop_event.is_set():
                 raw_text = await websocket.receive_text()
+                if len(raw_text) > max_ws_frame_chars:
+                    await _close_ws(1009, "Frame exceeds maximum allowed size")
+                    stop_event.set()
+                    return
                 try:
                     raw_obj = json.loads(raw_text)
                     if not isinstance(raw_obj, dict):
@@ -311,21 +317,29 @@ async def handle_desktop_bridge_ws(
                         await _close_ws(4403, "Device ID mismatch")
                         stop_event.set()
                         return
+                    caps_dump = frame.capabilities.model_dump()
+                    roots_dump = [r.model_dump() for r in frame.authorized_roots]
+                    last_caps_snapshot = (caps_dump, roots_dump)
                     await _update_device_record(
                         device_id,
                         status="online",
                         app_version=frame.app_version,
                         platform=frame.platform,
                         arch=frame.arch,
-                        capabilities_json=frame.capabilities.model_dump(),
-                        authorized_roots_json=[r.model_dump() for r in frame.authorized_roots],
+                        capabilities_json=caps_dump,
+                        authorized_roots_json=roots_dump,
                     )
                 elif isinstance(frame, CapabilitiesUpdateFrame):
-                    await _update_device_record(
-                        device_id,
-                        capabilities_json=frame.capabilities.model_dump(),
-                        authorized_roots_json=[r.model_dump() for r in frame.authorized_roots],
-                    )
+                    caps_dump = frame.capabilities.model_dump()
+                    roots_dump = [r.model_dump() for r in frame.authorized_roots]
+                    snapshot = (caps_dump, roots_dump)
+                    if snapshot != last_caps_snapshot:
+                        last_caps_snapshot = snapshot
+                        await _update_device_record(
+                            device_id,
+                            capabilities_json=caps_dump,
+                            authorized_roots_json=roots_dump,
+                        )
                 elif isinstance(frame, PingFrame):
                     await _send_text(PongFrame(ts=frame.ts).model_dump_json())
                 elif isinstance(frame, PongFrame):

@@ -36,7 +36,7 @@ class HelloFrame(BaseModel):
     platform: Literal["macos", "windows"]
     arch: str = Field(min_length=1, max_length=32)
     capabilities: DesktopCapabilitiesPayload = Field(default_factory=DesktopCapabilitiesPayload)
-    authorized_roots: list[AuthorizedRoot] = Field(default_factory=list)
+    authorized_roots: list[AuthorizedRoot] = Field(default_factory=list, max_length=128)
 
 
 class CapabilitiesUpdateFrame(BaseModel):
@@ -44,7 +44,7 @@ class CapabilitiesUpdateFrame(BaseModel):
 
     type: Literal["capabilities.update"] = "capabilities.update"
     capabilities: DesktopCapabilitiesPayload = Field(default_factory=DesktopCapabilitiesPayload)
-    authorized_roots: list[AuthorizedRoot] = Field(default_factory=list)
+    authorized_roots: list[AuthorizedRoot] = Field(default_factory=list, max_length=128)
 
 
 class RpcRequestFrame(BaseModel):
@@ -67,7 +67,7 @@ class RpcChunkFrame(BaseModel):
     type: Literal["rpc.chunk"] = "rpc.chunk"
     request_id: str = Field(min_length=1, max_length=64)
     stream: Literal["stdout", "stderr", "event"] = "stdout"
-    data: str
+    data: str = Field(max_length=262_144)
 
 
 class RpcErrorPayload(BaseModel):

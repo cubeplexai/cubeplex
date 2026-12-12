@@ -1898,10 +1898,23 @@ def _make_write_file_tool(sandbox: Sandbox) -> AgentTool[_WriteFileArgs]:
         # when replacing is the explicit intent. Use `test -f` (not download) so
         # a missing file doesn't trigger a LazySandbox recreate.
         if not args.overwrite:
-            check = await sandbox.execute(
-                f"test -f {_shquote(args.file_path)} && echo EXISTS || echo MISSING"
-            )
-            if "EXISTS" in check.output:
+            file_exists = False
+            stat_fn = getattr(sandbox, "stat_file", None)
+            use_shell_fallback = not inspect.iscoroutinefunction(stat_fn)
+            if not use_shell_fallback and stat_fn is not None:
+                try:
+                    entry = await stat_fn(args.file_path)
+                    file_exists = not entry.is_dir
+                except FileNotFoundError:
+                    file_exists = False
+                except NotImplementedError:
+                    use_shell_fallback = True
+            if use_shell_fallback:
+                check = await sandbox.execute(
+                    f"test -f {_shquote(args.file_path)} && echo EXISTS || echo MISSING"
+                )
+                file_exists = "EXISTS" in check.output
+            if file_exists:
                 return AgentToolResult(
                     content=[
                         TextContent(
