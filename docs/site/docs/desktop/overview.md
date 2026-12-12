@@ -1,0 +1,30 @@
+---
+title: CubePlex Desktop
+sidebar_label: Desktop Client
+description: Connect your macOS or Windows machine to CubePlex with policy-gated local files and shell execution.
+---
+
+# CubePlex Desktop
+
+CubePlex Desktop connects your local machine to **CubePlex Cloud** or your **self-hosted CubePlex server** over an outbound encrypted WebSocket reverse channel (**Local Bridge**).
+
+Your agent harness, conversation history, memory, skills, and approvals always stay on the CubePlex server. On each turn, you choose in the composer bar whether tools execute inside **Cloud Sandbox** or on **This Mac** (your paired local device).
+
+## Pairing a Device
+
+1. Launch **CubePlex Desktop** and select **CubePlex Cloud** or add your self-hosted server URL (`https://...`).
+2. Click **Sign in with Browser**. CubePlex opens your system browser to `/auth/desktop/authorize` using PKCE (`S256`).
+3. Approve the authorization request. Tokens are stored encrypted via macOS Keychain / Windows DPAPI (`safeStorage`) with automatic refresh token rotation.
+4. Manage or revoke paired devices anytime from **Settings** or `/api/v1/me/desktop/devices`.
+
+## Local Access Policy & Safety
+
+Local Bridge enforces all boundaries locally inside the desktop client:
+
+- **Authorized Folders**: Agents can only access files and run commands inside folders you explicitly authorize in the **This Mac** right panel (`+ Add Folder`). Symlinks escaping an authorized folder are unconditionally rejected (`PATH_OUT_OF_SCOPE`).
+- **Sensitive Path Denylist**: Paths such as `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, macOS Keychains, and browser profile directories are unconditionally blocked even in `Full auto` mode (`SENSITIVE_PATH_DENIED`).
+- **Approval Modes**:
+  - `Ask` (default): L0 reads run automatically; L1 file edits and L2 shell commands require confirmation.
+  - `Trust session`: L0 reads and L1 in-root edits run automatically; L2 shell commands still require confirmation.
+  - `Full auto`: All operations inside authorized folders run without prompts (denylist and folder boundaries still apply).
+- **Global Kill Switch**: Press `Cmd+Shift+.` (macOS) or `Ctrl+Shift+.` (Windows) at any time to immediately terminate active local shell process trees, block queued local calls, and notify the server to stop the active run.

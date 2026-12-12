@@ -26,6 +26,28 @@ export interface DesktopSettings {
   locale: DesktopLocale
 }
 
+export type BridgeStatus = 'disconnected' | 'connecting' | 'connected'
+export type DesktopApprovalMode = 'ask' | 'trust_session' | 'full_auto'
+
+export interface AuthorizedRoot {
+  id: string
+  label: string
+  path: string
+}
+
+export interface ChangedFileItem {
+  path: string
+  updatedAt: string
+}
+
+export interface BridgeStateSnapshot {
+  status: BridgeStatus
+  killSwitchActive: boolean
+  approvalMode: DesktopApprovalMode
+  roots: AuthorizedRoot[]
+  changedFiles: ChangedFileItem[]
+}
+
 export interface CubeplexDesktopBridge {
   profiles: {
     list(): Promise<{ profiles: ServerProfile[]; activeProfileId: string }>
@@ -40,6 +62,15 @@ export interface CubeplexDesktopBridge {
     refreshAccessToken(profileId?: string): Promise<boolean>
     logout(profileId?: string): Promise<void>
     onAuthChanged(cb: (state: AuthState) => void): () => void
+  }
+  bridge: {
+    getState(): Promise<BridgeStateSnapshot>
+    addRootDialog(): Promise<AuthorizedRoot | null>
+    removeRoot(rootId: string): Promise<void>
+    setApprovalMode(mode: DesktopApprovalMode): Promise<void>
+    triggerKillSwitch(): Promise<void>
+    resumeKillSwitch(): Promise<void>
+    onStateChanged(cb: (snapshot: BridgeStateSnapshot) => void): () => void
   }
   settings: {
     get(): Promise<DesktopSettings>

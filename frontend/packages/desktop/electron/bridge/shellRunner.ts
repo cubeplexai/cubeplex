@@ -1,0 +1,250 @@
+import { spawn, type ChildProcess } from 'node:child_process'
+import { BridgeRpcError, type ApprovalCallback } from './fsRunner'
+import type { PolicyEngine } from './policyEngine'
+
+const MAX_OUTPUT_BYTES = 512 * 1024
+const DEFAULT_TIMEOUT_MS = 60_000
+
+const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
+const BLOCKED_ENV_KEYS = new Set([
+  'PATH',
+  'HOME',
+  'SHELL',
+  'ENV',
+  'BASH_ENV',
+  'ZDOTDIR',
+  'IFS',
+  'CDPATH',
+  'PS4',
+  'PROMPT_COMMAND',
+  'NODE_OPTIONS',
+  'ELECTRON_RUN_AS_NODE',
+  'PYTHONSTARTUP',
+  'PYTHONPATH',
+  'RUBYOPT',
+  'PERL5OPT',
+])
+
+function sanitizeExtraEnvs(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v !== 'string' || v.includes('\0')) continue
+    if (!ENV_KEY_RE.test(k)) continue
+    const upper = k.toUpperCase()
+    if (upper.startsWith('LD_') || upper.startsWith('DYLD_') || BLOCKED_ENV_KEYS.has(upper)) {
+      continue
+    }
+    out[k] = v
+  }
+  return out
+}
+
+function killProcessTree(child: ChildProcess): void {
+  const pid = child.pid
+  if (!pid) return
+  try {
+    if (process.platform === 'win32') {
+      spawn('taskkill', ['/T', '/F', '/PID', String(pid)], { stdio: 'ignore' })
+    } else {
+      process.kill(-pid, 'SIGKILL')
+    }
+  } catch {
+    try {
+      child.kill('SIGKILL')
+    } catch {
+      // Already exited.
+    }
+  }
+}
+
+interface ActiveExecution {
+  child: ChildProcess
+  abort: (code: string, message: string) => void
+}
+
+export class ShellRunner {
+  private readonly policy: PolicyEngine
+  private readonly requestApproval?: ApprovalCallback
+  private active = new Map<string, ActiveExecution>()
+  private pendingApprovals = new Set<string>()
+  private cancelledPending = new Set<string>()
+
+  constructor(policy: PolicyEngine, opts?: { requestApproval?: ApprovalCallback }) {
+    this.policy = policy
+    this.requestApproval = opts?.requestApproval
+  }
+
+  cancel(requestId: string): void {
+    if (this.pendingApprovals.has(requestId)) {
+      this.cancelledPending.add(requestId)
+    }
+    const entry = this.active.get(requestId)
+    if (entry) {
+      this.active.delete(requestId)
+      entry.abort('RPC_CANCELLED', 'Command cancelled by caller')
+    }
+  }
+
+  killAll(): void {
+    for (const reqId of this.pendingApprovals) {
+      this.cancelledPending.add(reqId)
+    }
+    for (const [reqId, entry] of this.active.entries()) {
+      this.active.delete(reqId)
+      entry.abort('USER_ABORTED', 'Aborted by user kill switch')
+    }
+  }
+
+  async execute(
+    requestId: string,
+    params: Record<string, unknown>,
+    onChunk?: (stream: 'stdout' | 'stderr', data: string) => void,
+  ): Promise<Record<string, unknown>> {
+    const command = String(params.command ?? '').trim()
+    if (!command) {
+      throw new BridgeRpcError('INVALID_PARAMS', 'Command must not be empty')
+    }
+
+    let decision = this.policy.evaluateShell(
+      typeof params.cwd === 'string' ? params.cwd : undefined,
+    )
+    if (!decision.allowed || !decision.canonicalPath) {
+      throw new BridgeRpcError(
+        decision.denyCode ?? 'PERMISSION_DENIED',
+        decision.reason ?? 'Shell execution denied by local policy',
+      )
+    }
+
+    if (decision.requiresApproval) {
+      if (!this.requestApproval) {
+        throw new BridgeRpcError(
+          'PERMISSION_DENIED',
+          'User approval is required for local shell commands in current approval mode',
+        )
+      }
+      const approvedCanonicalPath = decision.canonicalPath
+      this.pendingApprovals.add(requestId)
+      let approved = false
+      let wasCancelled = false
+      try {
+        approved = await this.requestApproval({
+          riskLevel: 'L2',
+          namespace: 'shell',
+          method: 'execute',
+          target: approvedCanonicalPath,
+          summary: `Run command in ${approvedCanonicalPath}:\n${command}`,
+        })
+      } finally {
+        this.pendingApprovals.delete(requestId)
+        wasCancelled = this.cancelledPending.delete(requestId)
+      }
+      if (wasCancelled) {
+        throw new BridgeRpcError(
+          this.policy.isKillSwitchActive() ? 'USER_ABORTED' : 'RPC_CANCELLED',
+          this.policy.isKillSwitchActive()
+            ? 'Aborted by user kill switch'
+            : 'Command cancelled while awaiting approval',
+        )
+      }
+      if (!approved) {
+        throw new BridgeRpcError('PERMISSION_DENIED', 'User denied local shell execution')
+      }
+      if (this.policy.isKillSwitchActive()) {
+        throw new BridgeRpcError('USER_ABORTED', 'Aborted by user kill switch')
+      }
+      decision = this.policy.evaluateShell(typeof params.cwd === 'string' ? params.cwd : undefined)
+      if (!decision.allowed || !decision.canonicalPath) {
+        throw new BridgeRpcError(
+          decision.denyCode ?? 'PERMISSION_DENIED',
+          decision.reason ?? 'Shell execution denied by local policy',
+        )
+      }
+      if (decision.canonicalPath !== approvedCanonicalPath) {
+        throw new BridgeRpcError(
+          'PERMISSION_DENIED',
+          'Shell working directory changed while awaiting approval',
+        )
+      }
+    }
+
+    const timeoutMs =
+      typeof params.timeout_ms === 'number' && params.timeout_ms >= 1_000
+        ? Math.min(params.timeout_ms, 595_000)
+        : DEFAULT_TIMEOUT_MS
+
+    const extraEnvs = sanitizeExtraEnvs(params.envs)
+
+    const shellBin = process.platform === 'win32' ? 'powershell.exe' : '/bin/sh'
+    const shellArgs =
+      process.platform === 'win32'
+        ? ['-NoProfile', '-NonInteractive', '-Command', command]
+        : ['-c', command]
+
+    return new Promise<Record<string, unknown>>((resolve, reject) => {
+      const child = spawn(shellBin, shellArgs, {
+        cwd: decision.canonicalPath,
+        env: { ...process.env, ...extraEnvs },
+        detached: process.platform !== 'win32',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+
+      let output = ''
+      let truncated = false
+      let settled = false
+
+      const settleError = (code: string, message: string) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        this.active.delete(requestId)
+        killProcessTree(child)
+        reject(new BridgeRpcError(code, message))
+      }
+
+      const timer = setTimeout(() => {
+        settleError('RPC_TIMEOUT', `Command timed out after ${timeoutMs}ms`)
+      }, timeoutMs)
+
+      this.active.set(requestId, { child, abort: settleError })
+
+      const appendChunk = (stream: 'stdout' | 'stderr', chunk: Buffer) => {
+        if (settled) return
+        const text = chunk.toString('utf-8')
+        if (output.length + text.length <= MAX_OUTPUT_BYTES) {
+          output += text
+          onChunk?.(stream, text)
+        } else if (!truncated) {
+          const remaining = Math.max(0, MAX_OUTPUT_BYTES - output.length)
+          const slice = text.slice(0, remaining)
+          output += slice + '\n[output truncated]'
+          truncated = true
+          if (slice) onChunk?.(stream, slice)
+          onChunk?.(stream, '\n[output truncated]')
+        }
+      }
+
+      child.stdout?.on('data', (chunk: Buffer) => appendChunk('stdout', chunk))
+      child.stderr?.on('data', (chunk: Buffer) => appendChunk('stderr', chunk))
+
+      child.on('error', (err) => {
+        settleError('INTERNAL_ERROR', err.message)
+      })
+
+      child.on('close', (code) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        this.active.delete(requestId)
+        if (this.policy.isKillSwitchActive()) {
+          reject(new BridgeRpcError('USER_ABORTED', 'Aborted by user kill switch'))
+          return
+        }
+        resolve({
+          output,
+          exit_code: code ?? -1,
+        })
+      })
+    })
+  }
+}

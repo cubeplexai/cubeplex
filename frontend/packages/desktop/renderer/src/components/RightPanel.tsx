@@ -1,5 +1,15 @@
-import { FileCode2, FolderOpen, Globe, Monitor, X } from 'lucide-react'
+import {
+  FileCode2,
+  FolderOpen,
+  FolderPlus,
+  OctagonX,
+  Play,
+  Trash2,
+  ExternalLink,
+  X,
+} from 'lucide-react'
 import type { ExecutionTargetType } from '@cubeplex/core'
+import type { BridgeStateSnapshot } from '@shared/types'
 
 export type RightPanelTab = 'environment' | 'artifacts'
 
@@ -9,6 +19,12 @@ interface RightPanelProps {
   onClose: () => void
   executionTarget: ExecutionTargetType
   deviceId: string | null
+  bridgeState: BridgeStateSnapshot
+  onAddRoot: () => void
+  onRemoveRoot: (rootId: string) => void
+  onRevealPath: (targetPath: string) => void
+  onTriggerKillSwitch: () => void
+  onResumeKillSwitch: () => void
 }
 
 export function RightPanel({
@@ -17,7 +33,20 @@ export function RightPanel({
   onClose,
   executionTarget,
   deviceId,
+  bridgeState,
+  onAddRoot,
+  onRemoveRoot,
+  onRevealPath,
+  onTriggerKillSwitch,
+  onResumeKillSwitch,
 }: RightPanelProps) {
+  const statusColor =
+    bridgeState.status === 'connected'
+      ? 'bg-emerald-500'
+      : bridgeState.status === 'connecting'
+        ? 'bg-amber-500'
+        : 'bg-muted-foreground'
+
   return (
     <aside className="flex w-[320px] shrink-0 flex-col border-l border-border bg-sidebar">
       <div className="flex h-11 shrink-0 items-center justify-between border-b border-border px-3">
@@ -58,31 +87,121 @@ export function RightPanel({
       <div className="flex-1 overflow-y-auto p-4 text-xs">
         {tab === 'environment' ? (
           <div className="space-y-4">
-            <div className="rounded-md border border-border bg-card p-3">
-              <div className="font-medium text-foreground">
-                {executionTarget === 'desktop_device'
-                  ? 'Local Device Environment'
-                  : 'Cloud Sandbox Environment'}
+            {/* Local Bridge connection + Emergency Kill Switch */}
+            <div className="space-y-2.5 rounded-md border border-border bg-card p-3">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2 font-medium text-foreground">
+                  <span className={`size-2 rounded-full ${statusColor}`} />
+                  <span>Local Bridge</span>
+                </div>
+                <span className="font-mono text-[11px] capitalize text-muted-foreground">
+                  {bridgeState.status}
+                </span>
               </div>
-              <p className="mt-1 text-muted-foreground">
-                {executionTarget === 'desktop_device'
-                  ? `Paired device: ${deviceId ?? 'not registered'}`
-                  : 'Commands and files run inside your workspace cloud sandbox.'}
-              </p>
+              <div className="truncate font-mono text-[11px] text-muted-foreground">
+                Device: {deviceId ?? 'unpaired'}
+              </div>
+              {bridgeState.killSwitchActive ? (
+                <button
+                  type="button"
+                  onClick={onResumeKillSwitch}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-md bg-primary px-2.5 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90"
+                >
+                  <Play className="size-3.5" />
+                  <span>Resume Local Access</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onTriggerKillSwitch}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-md border border-destructive/40 bg-destructive/5 px-2.5 py-1.5 text-xs font-medium text-destructive hover:bg-destructive/10"
+                >
+                  <OctagonX className="size-3.5" />
+                  <span>Emergency Stop (⌘⇧.)</span>
+                </button>
+              )}
             </div>
-            <div className="space-y-2 text-muted-foreground">
-              <div className="flex items-center gap-2 rounded-md border border-border px-3 py-2">
-                <FolderOpen className="size-3.5" />
-                <span>Authorized Folders</span>
+
+            {/* Changed in this task (prioritized above Authorized Folders per spec) */}
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                Changed in this task
               </div>
-              <div className="flex items-center gap-2 rounded-md border border-border px-3 py-2">
-                <Globe className="size-3.5" />
-                <span>Browser Relay</span>
+              {bridgeState.changedFiles.length === 0 ? (
+                <p className="rounded-md border border-border px-3 py-2 text-muted-foreground">
+                  No local files modified yet.
+                </p>
+              ) : (
+                <div className="space-y-1">
+                  {bridgeState.changedFiles.slice(0, 10).map((f) => (
+                    <button
+                      key={f.path}
+                      type="button"
+                      onClick={() => onRevealPath(f.path)}
+                      className="flex w-full items-center justify-between gap-2 rounded-md border border-border bg-card px-2.5 py-1.5 text-left hover:bg-muted"
+                    >
+                      <span className="truncate font-mono text-[11px] text-foreground">
+                        {f.path}
+                      </span>
+                      <ExternalLink className="size-3 shrink-0 text-muted-foreground" />
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Authorized Folders */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                  Authorized Folders
+                </span>
+                <button
+                  type="button"
+                  onClick={onAddRoot}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
+                >
+                  <FolderPlus className="size-3.5" />
+                  <span>Add Folder</span>
+                </button>
               </div>
-              <div className="flex items-center gap-2 rounded-md border border-border px-3 py-2">
-                <Monitor className="size-3.5" />
-                <span>Computer Control</span>
-              </div>
+              {bridgeState.roots.length === 0 ? (
+                <p className="rounded-md border border-dashed border-border px-3 py-3 text-muted-foreground">
+                  No folders authorized yet. Add a folder to let agents read, edit, and run commands
+                  inside it.
+                </p>
+              ) : (
+                <div className="space-y-1.5">
+                  {bridgeState.roots.map((root) => (
+                    <div
+                      key={root.id}
+                      className="flex items-center justify-between gap-2 rounded-md border border-border bg-card px-2.5 py-2"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onRevealPath(root.path)}
+                        className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                      >
+                        <FolderOpen className="size-3.5 shrink-0 text-muted-foreground" />
+                        <div className="min-w-0">
+                          <div className="truncate font-medium text-foreground">{root.label}</div>
+                          <div className="truncate font-mono text-[10px] text-muted-foreground">
+                            {root.path}
+                          </div>
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onRemoveRoot(root.id)}
+                        aria-label={`Remove ${root.label}`}
+                        className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-destructive"
+                      >
+                        <Trash2 className="size-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         ) : (

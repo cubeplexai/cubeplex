@@ -1,0 +1,307 @@
+import WebSocket from 'ws'
+import { BridgeRpcError, type FsRunner } from './fsRunner'
+import type { PolicyEngine } from './policyEngine'
+import type { ShellRunner } from './shellRunner'
+import type { DesktopPlatform } from '../shared/types'
+
+export type BridgeConnectionStatus = 'disconnected' | 'connecting' | 'connected'
+
+interface BridgeWsClientOptions {
+  appVersion: string
+  platform: DesktopPlatform
+  policy: PolicyEngine
+  fsRunner: FsRunner
+  shellRunner: ShellRunner
+  getConnectionInfo: () => Promise<{
+    baseUrl: string
+    deviceId: string
+    accessToken: string
+  } | null>
+  refreshAccessToken: () => Promise<boolean>
+  onStatusChanged?: (status: BridgeConnectionStatus) => void
+}
+
+const INITIAL_BACKOFF_MS = 1_000
+const MAX_BACKOFF_MS = 30_000
+const HEARTBEAT_MS = 25_000
+
+export class BridgeWsClient {
+  private readonly opts: BridgeWsClientOptions
+  private ws: WebSocket | null = null
+  private status: BridgeConnectionStatus = 'disconnected'
+  private stopped = true
+  private connectGen = 0
+  private missedPongs = 0
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null
+  private backoffMs = INITIAL_BACKOFF_MS
+  private activeRunIds = new Map<string, number>()
+
+  constructor(opts: BridgeWsClientOptions) {
+    this.opts = opts
+  }
+
+  getStatus(): BridgeConnectionStatus {
+    return this.status
+  }
+
+  private setStatus(next: BridgeConnectionStatus): void {
+    if (this.status === next) return
+    this.status = next
+    this.opts.onStatusChanged?.(next)
+  }
+
+  start(): void {
+    if (!this.stopped) return
+    this.stopped = false
+    this.backoffMs = INITIAL_BACKOFF_MS
+    this.connectGen += 1
+    void this.connect(this.connectGen)
+  }
+
+  stop(): void {
+    this.stopped = true
+    this.connectGen += 1
+    this.clearTimers()
+    this.opts.fsRunner.killAll()
+    this.opts.shellRunner.killAll()
+    this.activeRunIds.clear()
+    if (this.ws) {
+      const old = this.ws
+      this.ws = null
+      try {
+        old.close(1000, 'Client stopping')
+      } catch {
+        // ignore
+      }
+    }
+    this.setStatus('disconnected')
+  }
+
+  sendCapabilitiesUpdate(): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return
+    this.sendJson({
+      type: 'capabilities.update',
+      capabilities: { fs: true, shell: true, browser: false, gui: false },
+      authorized_roots: this.opts.policy.listRootMetadata(),
+    })
+  }
+
+  triggerEmergencyStop(): void {
+    this.opts.policy.activateKillSwitch()
+    this.opts.fsRunner.killAll()
+    this.opts.shellRunner.killAll()
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.sendJson({
+        type: 'emergency.stop',
+        run_ids: Array.from(this.activeRunIds.keys()),
+        reason: 'user_kill_switch',
+      })
+    }
+    this.activeRunIds.clear()
+  }
+
+  private clearTimers(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer)
+      this.heartbeatTimer = null
+    }
+  }
+
+  private sendJson(payload: Record<string, unknown>): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify(payload))
+    }
+  }
+
+  private scheduleReconnect(expectedGen: number): void {
+    if (this.stopped || expectedGen !== this.connectGen || this.reconnectTimer) return
+    const delay = this.backoffMs
+    this.backoffMs = Math.min(this.backoffMs * 2, MAX_BACKOFF_MS)
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null
+      if (!this.stopped && expectedGen === this.connectGen) {
+        void this.connect(expectedGen)
+      }
+    }, delay)
+  }
+
+  private async connect(myGen: number): Promise<void> {
+    if (this.stopped || myGen !== this.connectGen) return
+    const info = await this.opts.getConnectionInfo()
+    if (!info || this.stopped || myGen !== this.connectGen) {
+      if (myGen === this.connectGen) {
+        this.setStatus('disconnected')
+        // Transient offline / 5xx refresh returns null while !this.stopped; retry with backoff.
+        if (!this.stopped) {
+          this.scheduleReconnect(myGen)
+        }
+      }
+      return
+    }
+
+    // Close any prior socket before replacing this.ws to prevent leaks.
+    if (this.ws) {
+      const prior = this.ws
+      this.ws = null
+      try {
+        prior.terminate()
+      } catch {
+        // ignore
+      }
+    }
+
+    this.setStatus('connecting')
+    this.missedPongs = 0
+    const wsUrl = `${info.baseUrl.replace(/^http/i, 'ws').replace(/\/+$/, '')}/api/v1/desktop/bridge/ws`
+    const ws = new WebSocket(wsUrl, {
+      headers: { Authorization: `Bearer ${info.accessToken}` },
+    })
+    this.ws = ws
+
+    ws.on('open', () => {
+      if (this.ws !== ws || myGen !== this.connectGen) {
+        ws.terminate()
+        return
+      }
+      this.backoffMs = INITIAL_BACKOFF_MS
+      this.missedPongs = 0
+      this.setStatus('connected')
+      this.sendJson({
+        type: 'hello',
+        device_id: info.deviceId,
+        app_version: this.opts.appVersion,
+        platform: this.opts.platform,
+        arch: process.arch,
+        capabilities: { fs: true, shell: true, browser: false, gui: false },
+        authorized_roots: this.opts.policy.listRootMetadata(),
+      })
+      this.heartbeatTimer = setInterval(() => {
+        if (this.ws !== ws || myGen !== this.connectGen) return
+        if (this.missedPongs >= 2) {
+          ws.terminate()
+          return
+        }
+        this.missedPongs += 1
+        this.sendJson({ type: 'ping', ts: Math.floor(Date.now() / 1000) })
+      }, HEARTBEAT_MS)
+    })
+
+    ws.on('message', (raw: WebSocket.RawData) => {
+      if (this.ws !== ws || myGen !== this.connectGen) return
+      let frame: Record<string, unknown>
+      try {
+        frame = JSON.parse(raw.toString('utf-8')) as Record<string, unknown>
+      } catch {
+        return
+      }
+      this.missedPongs = 0
+      const type = frame.type
+      if (type === 'ping') {
+        this.sendJson({ type: 'pong', ts: frame.ts ?? null })
+        return
+      }
+      if (type === 'pong') {
+        return
+      }
+      if (type === 'rpc.cancel' && typeof frame.request_id === 'string') {
+        this.opts.fsRunner.cancel(frame.request_id)
+        this.opts.shellRunner.cancel(frame.request_id)
+        return
+      }
+      if (type === 'rpc.request') {
+        void this.handleRpcRequest(frame)
+      }
+    })
+
+    ws.on('close', (code: number) => {
+      if (this.ws !== ws) return
+      this.ws = null
+      this.clearTimers()
+      this.setStatus('disconnected')
+      if (this.stopped || myGen !== this.connectGen) return
+      // Permanent revocation/mismatch or superseded connection stops auto-reconnect.
+      if (code === 4001 || code === 4002 || code === 4403) {
+        return
+      }
+      if (code === 4401) {
+        void this.opts.refreshAccessToken().then(() => {
+          // If auth.onAuthChanged already restarted or stopped the client, myGen
+          // will have incremented and scheduleReconnect is a safe no-op.
+          if (!this.stopped && myGen === this.connectGen) {
+            this.scheduleReconnect(myGen)
+          }
+        })
+        return
+      }
+      this.scheduleReconnect(myGen)
+    })
+
+    ws.on('error', () => {
+      // Close event handles cleanup and reconnect backoff.
+    })
+  }
+
+  private async handleRpcRequest(frame: Record<string, unknown>): Promise<void> {
+    const requestId = String(frame.request_id ?? '')
+    const runId = String(frame.run_id ?? '')
+    const namespace = String(frame.namespace ?? '')
+    const method = String(frame.method ?? '')
+    const params =
+      frame.params && typeof frame.params === 'object'
+        ? (frame.params as Record<string, unknown>)
+        : {}
+
+    if (!requestId) return
+    if (runId) {
+      this.activeRunIds.set(runId, (this.activeRunIds.get(runId) ?? 0) + 1)
+    }
+
+    try {
+      let result: Record<string, unknown>
+      if (namespace === 'fs') {
+        result = await this.opts.fsRunner.handle(method, params, requestId)
+      } else if (namespace === 'shell' && method === 'execute') {
+        result = await this.opts.shellRunner.execute(requestId, params, (stream, data) => {
+          this.sendJson({
+            type: 'rpc.chunk',
+            request_id: requestId,
+            stream,
+            data,
+          })
+        })
+      } else {
+        throw new BridgeRpcError('INVALID_PARAMS', `Unsupported RPC: ${namespace}.${method}`)
+      }
+      this.sendJson({
+        type: 'rpc.response',
+        request_id: requestId,
+        ok: true,
+        result,
+      })
+    } catch (err) {
+      const code = err instanceof BridgeRpcError ? err.code : 'INTERNAL_ERROR'
+      const message = err instanceof Error ? err.message : 'RPC execution failed'
+      const details = err instanceof BridgeRpcError ? err.details : {}
+      this.sendJson({
+        type: 'rpc.response',
+        request_id: requestId,
+        ok: false,
+        error: { code, message, details },
+      })
+    } finally {
+      if (runId) {
+        const nextCount = (this.activeRunIds.get(runId) ?? 1) - 1
+        if (nextCount <= 0) {
+          this.activeRunIds.delete(runId)
+        } else {
+          this.activeRunIds.set(runId, nextCount)
+        }
+      }
+    }
+  }
+}

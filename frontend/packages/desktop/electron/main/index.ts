@@ -4,6 +4,8 @@ import { pathToFileURL } from 'node:url'
 import {
   app,
   BrowserWindow,
+  dialog,
+  globalShortcut,
   ipcMain,
   Menu,
   nativeImage,
@@ -14,7 +16,17 @@ import {
 } from 'electron'
 import { DesktopAuthManager, type TokenCipher } from './auth'
 import { ProfileStore } from './profiles'
-import type { AuthState, DesktopPlatform, DesktopSettings } from '../shared/types'
+import { FsRunner } from '../bridge/fsRunner'
+import { PolicyEngine } from '../bridge/policyEngine'
+import { ShellRunner } from '../bridge/shellRunner'
+import { BridgeWsClient } from '../bridge/wsClient'
+import type {
+  AuthState,
+  BridgeStateSnapshot,
+  DesktopApprovalMode,
+  DesktopPlatform,
+  DesktopSettings,
+} from '../shared/types'
 
 const DEFAULT_SETTINGS: DesktopSettings = {
   hideToTrayOnClose: true,
@@ -168,6 +180,45 @@ async function bootstrap(): Promise<void> {
   const dataDir = path.join(app.getPath('userData'), 'cubeplex-desktop')
   let settings = loadSettings(dataDir)
   const profiles = new ProfileStore(dataDir)
+  const policy = new PolicyEngine({ dataDir })
+
+  let emitBridgeState = () => {}
+
+  const requestLocalApproval = async (req: {
+    riskLevel: 'L1' | 'L2'
+    namespace: 'fs' | 'shell'
+    method: string
+    target: string
+    summary: string
+  }): Promise<boolean> => {
+    const allowTrustL1 = req.riskLevel === 'L1' && policy.getApprovalMode() === 'ask'
+    const res = await dialog.showMessageBox({
+      type: 'question',
+      buttons: allowTrustL1
+        ? ['Deny', 'Approve Once', 'Trust Session (L1)']
+        : ['Deny', 'Approve Once'],
+      defaultId: 0,
+      cancelId: 0,
+      title: `CubePlex Local Action (${req.riskLevel})`,
+      message: `Allow CubePlex agent to run ${req.namespace}.${req.method}?`,
+      detail: req.summary,
+    })
+    if (allowTrustL1 && res.response === 2 && !policy.isKillSwitchActive()) {
+      policy.setApprovalMode('trust_session')
+      emitBridgeState()
+      return true
+    }
+    return res.response === 1
+  }
+
+  const fsRunner = new FsRunner(policy, {
+    onChangedFilesUpdated: () => emitBridgeState(),
+    requestApproval: requestLocalApproval,
+  })
+  const shellRunner = new ShellRunner(policy, {
+    requestApproval: requestLocalApproval,
+  })
+
   const auth = new DesktopAuthManager({
     dataDir,
     appVersion: app.getVersion(),
@@ -181,8 +232,92 @@ async function bootstrap(): Promise<void> {
     },
   })
 
+  const buildBridgeSnapshot = (): BridgeStateSnapshot => ({
+    status: bridgeClient.getStatus(),
+    killSwitchActive: policy.isKillSwitchActive(),
+    approvalMode: policy.getApprovalMode(),
+    roots: policy.listRoots(),
+    changedFiles: fsRunner.getChangedFiles(),
+  })
+
+  emitBridgeState = () => {
+    sendToWindow('cubeplex:bridge-changed', buildBridgeSnapshot())
+  }
+
+  const bridgeClient = new BridgeWsClient({
+    appVersion: app.getVersion(),
+    platform: resolvePlatform(),
+    policy,
+    fsRunner,
+    shellRunner,
+    getConnectionInfo: async () => {
+      const activeProfile = profiles.getActive()
+      const state = auth.getState(activeProfile.id)
+      if (!state.authenticated || !state.deviceId) return null
+      const accessToken = await auth.getAccessToken(activeProfile.id)
+      if (!accessToken) return null
+      return { baseUrl: activeProfile.baseUrl, deviceId: state.deviceId, accessToken }
+    },
+    refreshAccessToken: () => auth.refreshAccessToken(profiles.getActive().id),
+    onStatusChanged: () => emitBridgeState(),
+  })
+
+  let activeBridgeKey: string | null = null
+  const syncBridgeWithAuth = (state: AuthState) => {
+    if (state.authenticated && state.deviceId) {
+      const nextKey = `${state.profileId}:${state.deviceId}`
+      if (nextKey !== activeBridgeKey) {
+        activeBridgeKey = nextKey
+        bridgeClient.stop()
+        bridgeClient.start()
+      } else if (bridgeClient.getStatus() === 'disconnected') {
+        bridgeClient.start()
+      }
+    } else {
+      activeBridgeKey = null
+      bridgeClient.stop()
+    }
+  }
+
   auth.onAuthChanged((state: AuthState) => {
     sendToWindow('cubeplex:auth-changed', state)
+    syncBridgeWithAuth(state)
+  })
+  syncBridgeWithAuth(auth.getState())
+
+  globalShortcut.register('CommandOrControl+Shift+.', () => {
+    bridgeClient.triggerEmergencyStop()
+    emitBridgeState()
+  })
+
+  ipcMain.handle('cubeplex:bridge:get-state', () => buildBridgeSnapshot())
+  ipcMain.handle('cubeplex:bridge:add-root-dialog', async () => {
+    const res = await dialog.showOpenDialog({
+      properties: ['openDirectory'],
+      title: 'Authorize Local Folder for CubePlex',
+    })
+    if (res.canceled || res.filePaths.length === 0) return null
+    const added = policy.addRoot(res.filePaths[0])
+    bridgeClient.sendCapabilitiesUpdate()
+    emitBridgeState()
+    return added
+  })
+  ipcMain.handle('cubeplex:bridge:remove-root', (_ev, rootId: string) => {
+    policy.removeRoot(rootId)
+    bridgeClient.sendCapabilitiesUpdate()
+    emitBridgeState()
+  })
+  ipcMain.handle('cubeplex:bridge:set-approval-mode', (_ev, mode: DesktopApprovalMode) => {
+    policy.setApprovalMode(mode)
+    emitBridgeState()
+  })
+  ipcMain.handle('cubeplex:bridge:kill-switch', () => {
+    bridgeClient.triggerEmergencyStop()
+    emitBridgeState()
+  })
+  ipcMain.handle('cubeplex:bridge:resume-kill-switch', () => {
+    policy.resetKillSwitch()
+    emitBridgeState()
   })
 
   ipcMain.handle('cubeplex:profiles:list', () => profiles.list())
@@ -193,12 +328,16 @@ async function bootstrap(): Promise<void> {
   })
   ipcMain.handle('cubeplex:profiles:switch', (_ev, profileId: string) => {
     profiles.switchActive(profileId)
-    sendToWindow('cubeplex:auth-changed', auth.getState(profileId))
+    const nextState = auth.getState(profileId)
+    sendToWindow('cubeplex:auth-changed', nextState)
+    syncBridgeWithAuth(nextState)
   })
   ipcMain.handle('cubeplex:profiles:remove', (_ev, profileId: string) => {
     profiles.remove(profileId)
     auth.clearProfile(profileId)
-    sendToWindow('cubeplex:auth-changed', auth.getState(profiles.list().activeProfileId))
+    const nextState = auth.getState(profiles.list().activeProfileId)
+    sendToWindow('cubeplex:auth-changed', nextState)
+    syncBridgeWithAuth(nextState)
   })
 
   ipcMain.handle('cubeplex:auth:get-state', () => auth.getState())
@@ -227,7 +366,8 @@ async function bootstrap(): Promise<void> {
     await shell.openExternal(url)
   })
   ipcMain.handle('cubeplex:shell:reveal-in-file-manager', (_ev, targetPath: string) => {
-    const safePath = validateSafeLocalPath(targetPath, [app.getPath('home')])
+    const allowedDirs = [app.getPath('home'), ...policy.listRoots().map((r) => r.path)]
+    const safePath = validateSafeLocalPath(targetPath, allowedDirs)
     shell.showItemInFolder(safePath)
   })
 
@@ -358,6 +498,9 @@ async function bootstrap(): Promise<void> {
 
   app.on('before-quit', () => {
     isQuitting = true
+    globalShortcut.unregisterAll()
+    bridgeClient.stop()
+    shellRunner.killAll()
     auth.dispose()
   })
 }

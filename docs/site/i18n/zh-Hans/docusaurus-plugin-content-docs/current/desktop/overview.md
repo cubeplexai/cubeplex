@@ -1,0 +1,30 @@
+---
+title: CubePlex 桌面客户端
+sidebar_label: 桌面客户端
+description: 通过受本地策略保护的 Local Bridge，将 macOS 或 Windows 设备安全接入 CubePlex。
+---
+
+# CubePlex 桌面客户端
+
+CubePlex 桌面客户端通过主动出站的加密 WebSocket 反向通道（**Local Bridge**），将你的本地设备安全连接到 **CubePlex Cloud** 或**自托管 CubePlex 服务器**。
+
+Agent Harness、对话历史、记忆、Skills 与审批流始终运行在服务端；在每次发送消息时，你可以在输入框工具栏按轮选择使用 **Cloud Sandbox** 或 **This Mac**（已配对的本地设备）执行工具。
+
+## 设备配对与登录
+
+1. 启动 **CubePlex 桌面客户端**，选择 **CubePlex Cloud** 或添加自托管服务器地址（`https://...`）。
+2. 点击 **Sign in with Browser**，客户端会通过系统浏览器打开 `/auth/desktop/authorize` 并完成 PKCE（`S256`）授权。
+3. 确认授权后，凭证将通过 macOS Keychain / Windows DPAPI（`safeStorage`）加密保存，并启用 Refresh Token 自动轮换与重放吊销保护。
+4. 你可以随时在客户端设置或 `/api/v1/me/desktop/devices` 查看、重命名或吊销已配对设备。
+
+## 本地访问策略与安全边界
+
+Local Bridge 的所有安全边界均在桌面端本地强制执行：
+
+- **授权目录白名单**：Agent 只能访问你在右侧 **This Mac** 面板中显式授权的目录（`+ Add Folder`）。任何通过 `../` 或符号链接逃逸授权目录的路径都会被无条件拒绝（`PATH_OUT_OF_SCOPE`）。
+- **敏感路径黑名单**：`~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.kube`、macOS Keychains 以及浏览器配置目录即使在 `Full auto` 模式下也无条件禁止访问（`SENSITIVE_PATH_DENIED`）。
+- **审批模式**：
+  - `Ask`（默认）：L0 只读操作自动放行；L1 文件修改与 L2 Shell 命令需要确认。
+  - `Trust session`：L0 只读与授权目录内 L1 文件修改自动放行；L2 Shell 命令仍需确认。
+  - `Full auto`：授权目录内的本地操作免弹窗执行（目录白名单与敏感路径黑名单依然生效）。
+- **全局紧急停止（Kill Switch）**：随时按下 `Cmd+Shift+.`（macOS）或 `Ctrl+Shift+.`（Windows），立即终止所有运行中的本地 Shell 进程树、阻断排队中的本地调用，并通知服务端停止当前运行。
