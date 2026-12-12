@@ -40,12 +40,27 @@ export interface ChangedFileItem {
   updatedAt: string
 }
 
+export interface BrowserTabItem {
+  tabId: string
+  url: string
+  title: string
+  active: boolean
+}
+
+export interface BrowserBridgeState {
+  connected: boolean
+  relayPort: number | null
+  pairingToken: string
+  authorizedTabs: BrowserTabItem[]
+}
+
 export interface BridgeStateSnapshot {
   status: BridgeStatus
   killSwitchActive: boolean
   approvalMode: DesktopApprovalMode
   roots: AuthorizedRoot[]
   changedFiles: ChangedFileItem[]
+  browser: BrowserBridgeState
 }
 
 export interface CubeplexDesktopBridge {
@@ -70,6 +85,8 @@ export interface CubeplexDesktopBridge {
     setApprovalMode(mode: DesktopApprovalMode): Promise<void>
     triggerKillSwitch(): Promise<void>
     resumeKillSwitch(): Promise<void>
+    disconnectBrowserTab(tabId: string): Promise<void>
+    disconnectAllBrowserTabs(): Promise<void>
     onStateChanged(cb: (snapshot: BridgeStateSnapshot) => void): () => void
   }
   settings: {

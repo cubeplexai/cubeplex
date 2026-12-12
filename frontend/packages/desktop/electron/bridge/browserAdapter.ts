@@ -1,0 +1,398 @@
+import crypto from 'node:crypto'
+import type { IncomingMessage } from 'node:http'
+import { WebSocketServer, type WebSocket } from 'ws'
+import { BridgeRpcError } from './fsRunner'
+import type { PolicyEngine } from './policyEngine'
+
+export interface AuthorizedBrowserTab {
+  tabId: string
+  url: string
+  title: string
+  active: boolean
+}
+
+export interface BrowserAdapterSnapshot {
+  connected: boolean
+  relayPort: number | null
+  pairingToken: string
+  authorizedTabs: AuthorizedBrowserTab[]
+}
+
+interface PendingBrowserRpc {
+  resolve: (result: Record<string, unknown>) => void
+  reject: (err: Error) => void
+  timer: ReturnType<typeof setTimeout>
+  tabId?: string
+  externalRequestId?: string
+}
+
+const DEFAULT_BROWSER_RPC_TIMEOUT_MS = 30_000
+const SCREENSHOT_BROWSER_RPC_TIMEOUT_MS = 45_000
+const MIN_BROWSER_RPC_TIMEOUT_MS = 1_000
+const MAX_BROWSER_RPC_TIMEOUT_MS = 120_000
+
+function timingSafeEqualToken(a: string, b: string): boolean {
+  const ba = Buffer.from(a, 'utf-8')
+  const bb = Buffer.from(b, 'utf-8')
+  if (ba.length !== bb.length) return false
+  return crypto.timingSafeEqual(ba, bb)
+}
+
+function isAllowedRelayOrigin(origin: string | undefined): boolean {
+  if (!origin) return true
+  return (
+    origin.startsWith('chrome-extension://') ||
+    origin.startsWith('moz-extension://') ||
+    origin.startsWith('extension://')
+  )
+}
+
+function isLoopbackHostHeader(host: string | undefined, expectedPort: number | null): boolean {
+  if (!host) return false
+  const normalized = host.trim().toLowerCase()
+  if (expectedPort !== null) {
+    return normalized === `127.0.0.1:${expectedPort}` || normalized === `localhost:${expectedPort}`
+  }
+  return normalized.startsWith('127.0.0.1:') || normalized.startsWith('localhost:')
+}
+
+function validateSafeBrowserUrl(raw: unknown, allowAboutBlank: boolean): string {
+  if (typeof raw !== 'string' || raw.trim().length === 0) {
+    throw new BridgeRpcError('INVALID_PARAMS', 'URL must be a non-empty string')
+  }
+  const trimmed = raw.trim()
+  if (allowAboutBlank && trimmed === 'about:blank') return trimmed
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    throw new BridgeRpcError('INVALID_PARAMS', `Invalid URL: ${trimmed}`)
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new BridgeRpcError(
+      'PERMISSION_DENIED',
+      `Disallowed URL scheme "${parsed.protocol}" (only http/https allowed)`,
+    )
+  }
+  return parsed.toString()
+}
+
+export class BrowserAdapter {
+  private readonly policy: PolicyEngine
+  private readonly onStateChanged?: () => void
+  private readonly pairingToken: string
+  private wss: WebSocketServer | null = null
+  private relayPort: number | null = null
+  private extSocket: WebSocket | null = null
+  private authorizedTabs = new Map<string, AuthorizedBrowserTab>()
+  private pending = new Map<string, PendingBrowserRpc>()
+
+  constructor(policy: PolicyEngine, opts?: { onStateChanged?: () => void }) {
+    this.policy = policy
+    this.onStateChanged = opts?.onStateChanged
+    this.pairingToken = crypto.randomBytes(24).toString('base64url')
+  }
+
+  getSnapshot(): BrowserAdapterSnapshot {
+    return {
+      connected: Boolean(this.extSocket && this.extSocket.readyState === 1),
+      relayPort: this.relayPort,
+      pairingToken: this.pairingToken,
+      authorizedTabs: Array.from(this.authorizedTabs.values()),
+    }
+  }
+
+  isConnected(): boolean {
+    return Boolean(this.extSocket && this.extSocket.readyState === 1)
+  }
+
+  async startRelay(): Promise<number> {
+    if (this.wss && this.relayPort !== null) return this.relayPort
+
+    return new Promise<number>((resolve, reject) => {
+      const wss = new WebSocketServer({
+        host: '127.0.0.1',
+        port: 0,
+        verifyClient: (info, done) => {
+          if (!isAllowedRelayOrigin(info.origin)) {
+            done(false, 403, 'Forbidden origin')
+            return
+          }
+          if (!isLoopbackHostHeader(info.req.headers.host, this.relayPort)) {
+            done(false, 403, 'Forbidden host')
+            return
+          }
+          try {
+            const parsed = new URL(info.req.url ?? '/', 'http://127.0.0.1')
+            if (parsed.pathname !== '/relay') {
+              done(false, 404, 'Not found')
+              return
+            }
+          } catch {
+            done(false, 400, 'Bad request URL')
+            return
+          }
+          done(true)
+        },
+      })
+      wss.on('error', reject)
+      wss.on('listening', () => {
+        const addr = wss.address()
+        if (!addr || typeof addr === 'string') {
+          wss.close()
+          reject(new Error('Failed to bind browser relay server'))
+          return
+        }
+        this.wss = wss
+        this.relayPort = addr.port
+        this.onStateChanged?.()
+        resolve(addr.port)
+      })
+
+      wss.on('connection', (socket: WebSocket, req: IncomingMessage) => {
+        socket.on('error', () => {
+          // Handled via close cleanup; prevent uncaught EventEmitter crash.
+        })
+
+        let reqUrl: URL
+        try {
+          reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1')
+        } catch {
+          socket.close(1008, 'Invalid request URL')
+          return
+        }
+        const token = reqUrl.searchParams.get('token') ?? ''
+        if (!timingSafeEqualToken(token, this.pairingToken)) {
+          socket.close(4401, 'Invalid pairing token')
+          return
+        }
+
+        if (this.extSocket && this.extSocket !== socket) {
+          const prior = this.extSocket
+          this.extSocket = null
+          this.authorizedTabs.clear()
+          this.rejectAllPending(
+            'BROWSER_EXTENSION_OFFLINE',
+            'Replaced by newer extension connection',
+          )
+          try {
+            prior.close(4002, 'Replaced by newer extension connection')
+          } catch {
+            // ignore
+          }
+        }
+        this.extSocket = socket
+        this.onStateChanged?.()
+
+        socket.on('message', (raw) => {
+          let msg: Record<string, unknown>
+          try {
+            msg = JSON.parse(raw.toString('utf-8')) as Record<string, unknown>
+          } catch {
+            return
+          }
+          if (msg.type === 'ping') {
+            if (socket.readyState === 1) {
+              socket.send(JSON.stringify({ type: 'pong', ts: msg.ts ?? null }))
+            }
+            return
+          }
+          if (msg.type === 'tabs.update' && Array.isArray(msg.tabs)) {
+            this.authorizedTabs.clear()
+            for (const t of msg.tabs) {
+              if (
+                t &&
+                typeof t === 'object' &&
+                typeof (t as { tabId?: unknown }).tabId === 'string'
+              ) {
+                const tab = t as AuthorizedBrowserTab
+                this.authorizedTabs.set(tab.tabId, {
+                  tabId: tab.tabId,
+                  url: String(tab.url ?? ''),
+                  title: String(tab.title ?? ''),
+                  active: Boolean(tab.active),
+                })
+              }
+            }
+            this.onStateChanged?.()
+            return
+          }
+          if (msg.type === 'rpc.response' && typeof msg.request_id === 'string') {
+            const entry = this.pending.get(msg.request_id)
+            if (!entry) return
+            this.pending.delete(msg.request_id)
+            clearTimeout(entry.timer)
+            if (msg.ok) {
+              entry.resolve((msg.result as Record<string, unknown>) ?? {})
+            } else {
+              const errObj = (msg.error as { code?: string; message?: string }) ?? {}
+              entry.reject(
+                new BridgeRpcError(
+                  errObj.code ?? 'INTERNAL_ERROR',
+                  errObj.message ?? 'Browser RPC failed',
+                ),
+              )
+            }
+          }
+        })
+
+        socket.on('close', () => {
+          if (this.extSocket === socket) {
+            this.extSocket = null
+            this.authorizedTabs.clear()
+            this.rejectAllPending('BROWSER_EXTENSION_OFFLINE', 'Browser extension disconnected')
+            this.onStateChanged?.()
+          }
+        })
+      })
+    })
+  }
+
+  private rejectAllPending(code: string, message: string): void {
+    for (const [reqId, entry] of this.pending.entries()) {
+      this.pending.delete(reqId)
+      clearTimeout(entry.timer)
+      entry.reject(new BridgeRpcError(code, message))
+    }
+  }
+
+  cancel(externalRequestId: string): void {
+    for (const [reqId, entry] of this.pending.entries()) {
+      if (entry.externalRequestId === externalRequestId) {
+        this.pending.delete(reqId)
+        clearTimeout(entry.timer)
+        entry.reject(new BridgeRpcError('CANCELLED', 'Browser RPC cancelled'))
+      }
+    }
+  }
+
+  async disconnectTab(tabId: string): Promise<void> {
+    this.authorizedTabs.delete(tabId)
+    for (const [reqId, entry] of this.pending.entries()) {
+      if (entry.tabId === tabId) {
+        this.pending.delete(reqId)
+        clearTimeout(entry.timer)
+        entry.reject(new BridgeRpcError('USER_ABORTED', `Tab ${tabId} was disconnected`))
+      }
+    }
+    if (this.extSocket && this.extSocket.readyState === 1) {
+      this.extSocket.send(JSON.stringify({ type: 'tab.disconnect', tab_id: tabId }))
+    }
+    this.onStateChanged?.()
+  }
+
+  async disconnectAll(): Promise<void> {
+    this.authorizedTabs.clear()
+    this.rejectAllPending('USER_ABORTED', 'Browser session detached by kill switch')
+    if (this.extSocket && this.extSocket.readyState === 1) {
+      this.extSocket.send(JSON.stringify({ type: 'disconnect_all' }))
+    }
+    this.onStateChanged?.()
+  }
+
+  async handle(
+    method: string,
+    params: Record<string, unknown>,
+    externalRequestId?: string,
+    timeoutMs?: number,
+  ): Promise<Record<string, unknown>> {
+    if (this.policy.isKillSwitchActive()) {
+      throw new BridgeRpcError('KILL_SWITCH_ACTIVE', 'Kill switch is active')
+    }
+    if (!this.extSocket || this.extSocket.readyState !== 1) {
+      throw new BridgeRpcError(
+        'BROWSER_EXTENSION_OFFLINE',
+        'CubePlex Browser Extension is not connected. Pair the extension from the Browser tab.',
+      )
+    }
+
+    if (method === 'list_tabs') {
+      return { tabs: Array.from(this.authorizedTabs.values()) }
+    }
+
+    const sanitizedParams: Record<string, unknown> = { ...params }
+    let resolvedTabId: string | undefined
+
+    if (method === 'open_tab') {
+      sanitizedParams.url =
+        params.url === undefined || params.url === null || params.url === ''
+          ? 'about:blank'
+          : validateSafeBrowserUrl(params.url, true)
+    } else {
+      if (params.tab_id !== undefined && params.tab_id !== null) {
+        if (typeof params.tab_id !== 'string' || params.tab_id.trim().length === 0) {
+          throw new BridgeRpcError('TAB_NOT_AUTHORIZED', 'tab_id must be a non-empty string')
+        }
+        if (!this.authorizedTabs.has(params.tab_id)) {
+          throw new BridgeRpcError(
+            'TAB_NOT_AUTHORIZED',
+            `Tab ${params.tab_id} is not authorized by the user`,
+          )
+        }
+        resolvedTabId = params.tab_id
+      } else if (this.authorizedTabs.size === 0) {
+        throw new BridgeRpcError(
+          'TAB_NOT_AUTHORIZED',
+          'No browser tabs are currently authorized. Approve a tab in the CubePlex extension.',
+        )
+      } else {
+        resolvedTabId = this.authorizedTabs.keys().next().value
+        if (resolvedTabId) {
+          sanitizedParams.tab_id = resolvedTabId
+        }
+      }
+
+      if (method === 'navigate') {
+        sanitizedParams.url = validateSafeBrowserUrl(params.url, false)
+      }
+    }
+
+    const requestId = `brpc-${crypto.randomBytes(8).toString('hex')}`
+    const socket = this.extSocket
+    const effectiveTimeoutMs =
+      typeof timeoutMs === 'number' && Number.isFinite(timeoutMs)
+        ? Math.min(MAX_BROWSER_RPC_TIMEOUT_MS, Math.max(MIN_BROWSER_RPC_TIMEOUT_MS, timeoutMs))
+        : method === 'screenshot'
+          ? SCREENSHOT_BROWSER_RPC_TIMEOUT_MS
+          : DEFAULT_BROWSER_RPC_TIMEOUT_MS
+    return new Promise<Record<string, unknown>>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(requestId)
+        reject(new BridgeRpcError('RPC_TIMEOUT', `Browser RPC ${method} timed out`))
+      }, effectiveTimeoutMs)
+
+      this.pending.set(requestId, {
+        resolve,
+        reject,
+        timer,
+        tabId: resolvedTabId,
+        externalRequestId,
+      })
+      socket.send(
+        JSON.stringify({
+          type: 'rpc.request',
+          request_id: requestId,
+          method,
+          params: sanitizedParams,
+        }),
+      )
+    })
+  }
+
+  async close(): Promise<void> {
+    await this.disconnectAll()
+    if (this.extSocket) {
+      try {
+        this.extSocket.close()
+      } catch {
+        // ignore
+      }
+      this.extSocket = null
+    }
+    if (this.wss) {
+      this.wss.close()
+      this.wss = null
+    }
+    this.relayPort = null
+  }
+}

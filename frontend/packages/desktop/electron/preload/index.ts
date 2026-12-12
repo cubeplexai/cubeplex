@@ -38,6 +38,9 @@ const bridge: CubeplexDesktopBridge = {
       ipcRenderer.invoke('cubeplex:bridge:set-approval-mode', mode),
     triggerKillSwitch: () => ipcRenderer.invoke('cubeplex:bridge:kill-switch'),
     resumeKillSwitch: () => ipcRenderer.invoke('cubeplex:bridge:resume-kill-switch'),
+    disconnectBrowserTab: (tabId: string) =>
+      ipcRenderer.invoke('cubeplex:bridge:browser-disconnect-tab', tabId),
+    disconnectAllBrowserTabs: () => ipcRenderer.invoke('cubeplex:bridge:browser-disconnect-all'),
     onStateChanged: (cb: (snapshot: BridgeStateSnapshot) => void) => {
       const listener = (_event: Electron.IpcRendererEvent, snap: BridgeStateSnapshot) => cb(snap)
       ipcRenderer.on('cubeplex:bridge-changed', listener)
