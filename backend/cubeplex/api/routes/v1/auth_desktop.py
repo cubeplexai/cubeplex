@@ -6,9 +6,11 @@ from typing import Annotated, Literal
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from cubeplex.api.middleware.rate_limit import limiter
 from cubeplex.auth.dependencies import current_active_user, resolve_current_org_id
 from cubeplex.auth.desktop import (
     mint_desktop_access_token,
@@ -17,7 +19,9 @@ from cubeplex.auth.desktop import (
     verify_pkce_s256,
 )
 from cubeplex.db import get_session
-from cubeplex.models import User
+from cubeplex.llm.errors import AmbiguousOrgError
+from cubeplex.models import OrganizationMembership, User
+from cubeplex.repositories import OrganizationMembershipRepository
 from cubeplex.repositories.desktop import DesktopAuthRepository
 
 router = APIRouter(prefix="/auth/desktop", tags=["auth-desktop"])
@@ -28,6 +32,7 @@ class DesktopAuthorizeIn(BaseModel):
     code_challenge_method: Literal["S256"] = "S256"
     redirect_uri: str = Field(min_length=1, max_length=255)
     state: str = Field(min_length=1, max_length=256)
+    org_id: str | None = Field(default=None, max_length=20)
 
 
 class DesktopAuthorizeOut(BaseModel):
@@ -45,6 +50,14 @@ class DesktopTokenExchangeIn(BaseModel):
     app_version: str = Field(min_length=1, max_length=32)
     device_id: str | None = Field(default=None, max_length=20)
 
+    @field_validator("device_name", "arch", "app_version")
+    @classmethod
+    def _strip_non_blank(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("Field must not be blank")
+        return stripped
+
 
 class DesktopTokenOut(BaseModel):
     access_token: str
@@ -61,6 +74,39 @@ class DesktopRefreshIn(BaseModel):
 
 class DesktopLogoutOut(BaseModel):
     revoked: bool
+
+
+async def _resolve_desktop_org_id(
+    *,
+    user: User,
+    requested_org_id: str | None,
+    session: AsyncSession,
+) -> str:
+    """Resolve the org for desktop sign-in; require explicit `org_id` for multi-org users."""
+    om_repo = OrganizationMembershipRepository(session)
+    if requested_org_id is not None:
+        role = await om_repo.get_role(user_id=user.id, org_id=requested_org_id)
+        if role is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You are not a member of the requested organization",
+            )
+        return requested_org_id
+
+    org_ids = list(
+        (
+            await session.execute(
+                select(OrganizationMembership.org_id).where(  # type: ignore[call-overload]
+                    OrganizationMembership.user_id == user.id
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if len(org_ids) > 1:
+        raise AmbiguousOrgError(org_ids=org_ids)
+    return await resolve_current_org_id(user, session)
 
 
 @router.post("/authorize", response_model=DesktopAuthorizeOut)
@@ -81,7 +127,7 @@ async def authorize_desktop(
             detail="Invalid PKCE code_challenge",
         )
 
-    org_id = await resolve_current_org_id(user, session)
+    org_id = await _resolve_desktop_org_id(user=user, requested_org_id=body.org_id, session=session)
     repo = DesktopAuthRepository(session)
     _, raw_code = await repo.create_oauth_code(
         user_id=user.id,
@@ -96,11 +142,14 @@ async def authorize_desktop(
 
 
 @router.post("/token", response_model=DesktopTokenOut)
+@limiter.limit("30/minute")
 async def exchange_desktop_token(
+    request: Request,
     body: DesktopTokenExchangeIn,
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> DesktopTokenOut:
     """Exchange a PKCE authorization code + verifier for desktop access and refresh tokens."""
+    del request
     if not validate_desktop_redirect_uri(body.redirect_uri):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -131,6 +180,16 @@ async def exchange_desktop_token(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="User is not active",
+        )
+
+    om_role = await OrganizationMembershipRepository(session).get_role(
+        user_id=user.id, org_id=code_row.org_id
+    )
+    if om_role is None:
+        await session.commit()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Organization membership revoked",
         )
 
     device = await repo.upsert_device(
@@ -165,15 +224,18 @@ async def exchange_desktop_token(
 
 
 @router.post("/refresh", response_model=DesktopTokenOut)
+@limiter.limit("30/minute")
 async def refresh_desktop_token(
+    request: Request,
     body: DesktopRefreshIn,
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> DesktopTokenOut:
-    """Rotate a desktop refresh token; replay of a rotated token revokes the entire session."""
+    """Rotate a desktop refresh token; replay of any rotated token revokes the entire session."""
+    del request
     repo = DesktopAuthRepository(session)
     result = await repo.rotate_refresh_token(body.refresh_token)
     if result.status != "ok" or result.session is None or result.device is None:
-        # Persist revocation on replay/revoked-device before returning 401.
+        # Persist revocation on replay/revoked-device/inactive-user before returning 401.
         await session.commit()
         detail = (
             "Refresh token reuse detected; session revoked"
@@ -182,19 +244,10 @@ async def refresh_desktop_token(
         )
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail)
 
-    user = await session.get(User, result.session.user_id)
-    if user is None or not user.is_active:
-        await repo.revoke_session(result.session.id, user_id=result.session.user_id)
-        await session.commit()
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="User is not active",
-        )
-
     await session.commit()
     assert result.new_refresh_token is not None
     access_token, expires_in = mint_desktop_access_token(
-        user_id=user.id,
+        user_id=result.session.user_id,
         org_id=result.session.org_id,
         session_id=result.session.id,
         device_id=result.device.id,

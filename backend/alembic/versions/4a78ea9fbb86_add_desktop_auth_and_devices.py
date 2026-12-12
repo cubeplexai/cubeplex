@@ -1,8 +1,8 @@
 """add desktop auth and devices
 
-Revision ID: 618b3a467161
+Revision ID: 4a78ea9fbb86
 Revises: 87ed4807ba5a
-Create Date: 2026-12-11 20:30:34.012908
+Create Date: 2026-12-11 21:06:05.837532
 
 """
 from typing import Sequence, Union
@@ -13,7 +13,7 @@ import sqlmodel  # noqa: F401  (referenced by sqlmodel.sql.sqltypes.AutoString i
 
 
 # revision identifiers, used by Alembic.
-revision: str = '618b3a467161'
+revision: str = '4a78ea9fbb86'
 down_revision: Union[str, Sequence[str], None] = '87ed4807ba5a'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
@@ -26,8 +26,8 @@ def upgrade() -> None:
     sa.Column('created_at', sa.DateTime(timezone=True), nullable=False),
     sa.Column('updated_at', sa.DateTime(timezone=True), nullable=False),
     sa.Column('id', sqlmodel.sql.sqltypes.AutoString(length=20), nullable=False),
-    sa.Column('org_id', sqlmodel.sql.sqltypes.AutoString(length=20), nullable=False),
-    sa.Column('user_id', sqlmodel.sql.sqltypes.AutoString(length=20), nullable=False),
+    sa.Column('org_id', sa.String(length=20), nullable=False),
+    sa.Column('user_id', sa.String(length=20), nullable=False),
     sa.Column('name', sqlmodel.sql.sqltypes.AutoString(length=120), nullable=False),
     sa.Column('platform', sqlmodel.sql.sqltypes.AutoString(length=16), nullable=False),
     sa.Column('arch', sqlmodel.sql.sqltypes.AutoString(length=32), nullable=False),
@@ -36,8 +36,8 @@ def upgrade() -> None:
     sa.Column('authorized_roots_json', sa.JSON(), nullable=True),
     sa.Column('status', sqlmodel.sql.sqltypes.AutoString(length=16), nullable=False),
     sa.Column('last_seen_at', sa.DateTime(timezone=True), nullable=True),
-    sa.ForeignKeyConstraint(['org_id'], ['organizations.id'], ),
-    sa.ForeignKeyConstraint(['user_id'], ['users.id'], ),
+    sa.ForeignKeyConstraint(['org_id'], ['organizations.id'], name='fk_desktop_devices_org_id', ondelete='CASCADE'),
+    sa.ForeignKeyConstraint(['user_id'], ['users.id'], name='fk_desktop_devices_user_id', ondelete='CASCADE'),
     sa.PrimaryKeyConstraint('id')
     )
     op.create_index('ix_desktop_devices_org_user', 'desktop_devices', ['org_id', 'user_id'], unique=False)
@@ -47,14 +47,14 @@ def upgrade() -> None:
     sa.Column('updated_at', sa.DateTime(timezone=True), nullable=False),
     sa.Column('id', sqlmodel.sql.sqltypes.AutoString(length=20), nullable=False),
     sa.Column('code_hash', sqlmodel.sql.sqltypes.AutoString(length=64), nullable=False),
-    sa.Column('user_id', sqlmodel.sql.sqltypes.AutoString(length=20), nullable=False),
-    sa.Column('org_id', sqlmodel.sql.sqltypes.AutoString(length=20), nullable=False),
+    sa.Column('user_id', sa.String(length=20), nullable=False),
+    sa.Column('org_id', sa.String(length=20), nullable=False),
     sa.Column('code_challenge', sqlmodel.sql.sqltypes.AutoString(length=128), nullable=False),
     sa.Column('redirect_uri', sqlmodel.sql.sqltypes.AutoString(length=255), nullable=False),
     sa.Column('expires_at', sa.DateTime(timezone=True), nullable=False),
     sa.Column('consumed_at', sa.DateTime(timezone=True), nullable=True),
-    sa.ForeignKeyConstraint(['org_id'], ['organizations.id'], ),
-    sa.ForeignKeyConstraint(['user_id'], ['users.id'], ),
+    sa.ForeignKeyConstraint(['org_id'], ['organizations.id'], name='fk_desktop_oauth_codes_org_id', ondelete='CASCADE'),
+    sa.ForeignKeyConstraint(['user_id'], ['users.id'], name='fk_desktop_oauth_codes_user_id', ondelete='CASCADE'),
     sa.PrimaryKeyConstraint('id')
     )
     op.create_index('ix_desktop_oauth_codes_user_id', 'desktop_oauth_codes', ['user_id'], unique=False)
@@ -64,37 +64,48 @@ def upgrade() -> None:
     sa.Column('updated_at', sa.DateTime(timezone=True), nullable=False),
     sa.Column('id', sqlmodel.sql.sqltypes.AutoString(length=20), nullable=False),
     sa.Column('device_id', sa.String(length=20), nullable=False),
-    sa.Column('org_id', sqlmodel.sql.sqltypes.AutoString(length=20), nullable=False),
-    sa.Column('user_id', sqlmodel.sql.sqltypes.AutoString(length=20), nullable=False),
-    sa.Column('refresh_token_hash', sqlmodel.sql.sqltypes.AutoString(length=64), nullable=False),
-    sa.Column('previous_refresh_token_hash', sqlmodel.sql.sqltypes.AutoString(length=64), nullable=True),
+    sa.Column('org_id', sa.String(length=20), nullable=False),
+    sa.Column('user_id', sa.String(length=20), nullable=False),
     sa.Column('expires_at', sa.DateTime(timezone=True), nullable=False),
     sa.Column('revoked_at', sa.DateTime(timezone=True), nullable=True),
     sa.Column('last_refreshed_at', sa.DateTime(timezone=True), nullable=True),
-    sa.ForeignKeyConstraint(['device_id'], ['desktop_devices.id'], ondelete='CASCADE'),
-    sa.ForeignKeyConstraint(['org_id'], ['organizations.id'], ),
-    sa.ForeignKeyConstraint(['user_id'], ['users.id'], ),
+    sa.ForeignKeyConstraint(['device_id'], ['desktop_devices.id'], name='fk_desktop_sessions_device_id', ondelete='CASCADE'),
+    sa.ForeignKeyConstraint(['org_id'], ['organizations.id'], name='fk_desktop_sessions_org_id', ondelete='CASCADE'),
+    sa.ForeignKeyConstraint(['user_id'], ['users.id'], name='fk_desktop_sessions_user_id', ondelete='CASCADE'),
     sa.PrimaryKeyConstraint('id')
     )
     op.create_index('ix_desktop_sessions_device_id', 'desktop_sessions', ['device_id'], unique=False)
-    op.create_index('ix_desktop_sessions_prev_refresh_hash', 'desktop_sessions', ['previous_refresh_token_hash'], unique=False)
+    op.create_index('ix_desktop_sessions_org_user', 'desktop_sessions', ['org_id', 'user_id'], unique=False)
     op.create_index('ix_desktop_sessions_user_id', 'desktop_sessions', ['user_id'], unique=False)
-    op.create_index('uq_desktop_sessions_refresh_hash', 'desktop_sessions', ['refresh_token_hash'], unique=True)
+    op.create_table('desktop_refresh_tokens',
+    sa.Column('created_at', sa.DateTime(timezone=True), nullable=False),
+    sa.Column('updated_at', sa.DateTime(timezone=True), nullable=False),
+    sa.Column('id', sqlmodel.sql.sqltypes.AutoString(length=20), nullable=False),
+    sa.Column('session_id', sa.String(length=20), nullable=False),
+    sa.Column('token_hash', sqlmodel.sql.sqltypes.AutoString(length=64), nullable=False),
+    sa.Column('consumed_at', sa.DateTime(timezone=True), nullable=True),
+    sa.ForeignKeyConstraint(['session_id'], ['desktop_sessions.id'], name='fk_desktop_refresh_tokens_session_id', ondelete='CASCADE'),
+    sa.PrimaryKeyConstraint('id')
+    )
+    op.create_index('ix_desktop_refresh_tokens_session_id', 'desktop_refresh_tokens', ['session_id'], unique=False)
+    op.create_index('uq_desktop_refresh_tokens_token_hash', 'desktop_refresh_tokens', ['token_hash'], unique=True)
     op.add_column('conversations', sa.Column('last_execution_target_type', sa.String(length=32), server_default='cloud_sandbox', nullable=False))
     op.add_column('conversations', sa.Column('last_execution_device_id', sa.String(length=20), nullable=True))
-    op.create_foreign_key(None, 'conversations', 'desktop_devices', ['last_execution_device_id'], ['id'], ondelete='SET NULL')
+    op.create_foreign_key('fk_conversations_last_execution_device_id', 'conversations', 'desktop_devices', ['last_execution_device_id'], ['id'], ondelete='SET NULL')
     # ### end Alembic commands ###
 
 
 def downgrade() -> None:
     """Downgrade schema."""
     # ### commands auto generated by Alembic - please adjust! ###
-    op.drop_constraint(None, 'conversations', type_='foreignkey')
+    op.drop_constraint('fk_conversations_last_execution_device_id', 'conversations', type_='foreignkey')
     op.drop_column('conversations', 'last_execution_device_id')
     op.drop_column('conversations', 'last_execution_target_type')
-    op.drop_index('uq_desktop_sessions_refresh_hash', table_name='desktop_sessions')
+    op.drop_index('uq_desktop_refresh_tokens_token_hash', table_name='desktop_refresh_tokens')
+    op.drop_index('ix_desktop_refresh_tokens_session_id', table_name='desktop_refresh_tokens')
+    op.drop_table('desktop_refresh_tokens')
     op.drop_index('ix_desktop_sessions_user_id', table_name='desktop_sessions')
-    op.drop_index('ix_desktop_sessions_prev_refresh_hash', table_name='desktop_sessions')
+    op.drop_index('ix_desktop_sessions_org_user', table_name='desktop_sessions')
     op.drop_index('ix_desktop_sessions_device_id', table_name='desktop_sessions')
     op.drop_table('desktop_sessions')
     op.drop_index('uq_desktop_oauth_codes_code_hash', table_name='desktop_oauth_codes')

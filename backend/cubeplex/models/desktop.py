@@ -1,4 +1,4 @@
-"""Desktop client models: devices, PKCE OAuth codes, and refresh-rotating sessions."""
+"""Desktop client models: devices, PKCE OAuth codes, sessions, and refresh-token families."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from cubeplex.models.mixins import CubeplexBase
 from cubeplex.models.public_id import (
     PREFIX_DESKTOP_DEVICE,
     PREFIX_DESKTOP_OAUTH_CODE,
+    PREFIX_DESKTOP_REFRESH_TOKEN,
     PREFIX_DESKTOP_SESSION,
 )
 
@@ -26,8 +27,20 @@ class DesktopDevice(CubeplexBase, table=True):
         Index("ix_desktop_devices_user_status", "user_id", "status"),
     )
 
-    org_id: str = Field(foreign_key="organizations.id", max_length=20)
-    user_id: str = Field(foreign_key="users.id", max_length=20)
+    org_id: str = Field(
+        sa_column=Column(
+            String(20),
+            ForeignKey("organizations.id", name="fk_desktop_devices_org_id", ondelete="CASCADE"),
+            nullable=False,
+        )
+    )
+    user_id: str = Field(
+        sa_column=Column(
+            String(20),
+            ForeignKey("users.id", name="fk_desktop_devices_user_id", ondelete="CASCADE"),
+            nullable=False,
+        )
+    )
     name: str = Field(max_length=120)
     platform: str = Field(max_length=16)  # "macos" | "windows"
     arch: str = Field(max_length=32)
@@ -44,34 +57,73 @@ class DesktopDevice(CubeplexBase, table=True):
 
 
 class DesktopSession(CubeplexBase, table=True):
-    """Desktop client refresh-token session with single-use rotation & replay detection."""
+    """Desktop client session owning a refresh-token family for replay detection."""
 
     _PREFIX: ClassVar[str] = PREFIX_DESKTOP_SESSION
     __tablename__ = "desktop_sessions"
     __table_args__ = (
         Index("ix_desktop_sessions_device_id", "device_id"),
         Index("ix_desktop_sessions_user_id", "user_id"),
-        Index("uq_desktop_sessions_refresh_hash", "refresh_token_hash", unique=True),
-        Index("ix_desktop_sessions_prev_refresh_hash", "previous_refresh_token_hash"),
+        Index("ix_desktop_sessions_org_user", "org_id", "user_id"),
     )
 
     device_id: str = Field(
         sa_column=Column(
             String(20),
-            ForeignKey("desktop_devices.id", ondelete="CASCADE"),
+            ForeignKey(
+                "desktop_devices.id", name="fk_desktop_sessions_device_id", ondelete="CASCADE"
+            ),
             nullable=False,
         )
     )
-    org_id: str = Field(foreign_key="organizations.id", max_length=20)
-    user_id: str = Field(foreign_key="users.id", max_length=20)
-    refresh_token_hash: str = Field(max_length=64)
-    previous_refresh_token_hash: str | None = Field(default=None, max_length=64)
+    org_id: str = Field(
+        sa_column=Column(
+            String(20),
+            ForeignKey("organizations.id", name="fk_desktop_sessions_org_id", ondelete="CASCADE"),
+            nullable=False,
+        )
+    )
+    user_id: str = Field(
+        sa_column=Column(
+            String(20),
+            ForeignKey("users.id", name="fk_desktop_sessions_user_id", ondelete="CASCADE"),
+            nullable=False,
+        )
+    )
     expires_at: datetime = Field(sa_column=Column(DateTime(timezone=True), nullable=False))
     revoked_at: datetime | None = Field(
         default=None,
         sa_column=Column(DateTime(timezone=True), nullable=True),
     )
     last_refreshed_at: datetime | None = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=True),
+    )
+
+
+class DesktopRefreshToken(CubeplexBase, table=True):
+    """Individual refresh token in a DesktopSession's rotation family."""
+
+    _PREFIX: ClassVar[str] = PREFIX_DESKTOP_REFRESH_TOKEN
+    __tablename__ = "desktop_refresh_tokens"
+    __table_args__ = (
+        Index("uq_desktop_refresh_tokens_token_hash", "token_hash", unique=True),
+        Index("ix_desktop_refresh_tokens_session_id", "session_id"),
+    )
+
+    session_id: str = Field(
+        sa_column=Column(
+            String(20),
+            ForeignKey(
+                "desktop_sessions.id",
+                name="fk_desktop_refresh_tokens_session_id",
+                ondelete="CASCADE",
+            ),
+            nullable=False,
+        )
+    )
+    token_hash: str = Field(max_length=64)
+    consumed_at: datetime | None = Field(
         default=None,
         sa_column=Column(DateTime(timezone=True), nullable=True),
     )
@@ -88,8 +140,22 @@ class DesktopOAuthCode(CubeplexBase, table=True):
     )
 
     code_hash: str = Field(max_length=64)
-    user_id: str = Field(foreign_key="users.id", max_length=20)
-    org_id: str = Field(foreign_key="organizations.id", max_length=20)
+    user_id: str = Field(
+        sa_column=Column(
+            String(20),
+            ForeignKey("users.id", name="fk_desktop_oauth_codes_user_id", ondelete="CASCADE"),
+            nullable=False,
+        )
+    )
+    org_id: str = Field(
+        sa_column=Column(
+            String(20),
+            ForeignKey(
+                "organizations.id", name="fk_desktop_oauth_codes_org_id", ondelete="CASCADE"
+            ),
+            nullable=False,
+        )
+    )
     code_challenge: str = Field(max_length=128)
     redirect_uri: str = Field(max_length=255)
     expires_at: datetime = Field(sa_column=Column(DateTime(timezone=True), nullable=False))

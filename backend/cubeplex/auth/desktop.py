@@ -10,18 +10,19 @@ import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from urllib.parse import urlparse
 
 import jwt
 
 from cubeplex.config import config
 
 DESKTOP_TOKEN_TYPE = "desktop"
+DESKTOP_JWT_ISSUER = "cubeplex-desktop"
 DESKTOP_AUTH_CODE_TTL_SECONDS = 60
 DESKTOP_ACCESS_TOKEN_TTL_SECONDS = 3600
 DESKTOP_REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 3600
 _PKCE_VERIFIER_RE = re.compile(r"^[A-Za-z0-9._~-]{43,128}$")
 _PKCE_CHALLENGE_RE = re.compile(r"^[A-Za-z0-9_-]{43,128}$")
+_LOOPBACK_REDIRECT_RE = re.compile(r"^http://127\.0\.0\.1:([1-9]\d{3,4})/callback$")
 
 
 @dataclass(frozen=True)
@@ -52,20 +53,11 @@ def validate_desktop_redirect_uri(redirect_uri: str) -> bool:
         return False
     if redirect_uri == "cubeplex://auth/callback":
         return True
-    parsed = urlparse(redirect_uri)
-    if (
-        parsed.scheme == "http"
-        and parsed.hostname == "127.0.0.1"
-        and parsed.port is not None
-        and 1024 <= parsed.port <= 65535
-        and parsed.path == "/callback"
-        and not parsed.query
-        and not parsed.fragment
-        and parsed.username is None
-        and parsed.password is None
-    ):
-        return True
-    return False
+    match = _LOOPBACK_REDIRECT_RE.fullmatch(redirect_uri)
+    if match is None:
+        return False
+    port = int(match.group(1))
+    return 1024 <= port <= 65535
 
 
 def validate_code_challenge(code_challenge: str) -> bool:
@@ -102,10 +94,11 @@ def mint_desktop_access_token(
     lifetime_seconds: int = DESKTOP_ACCESS_TOKEN_TTL_SECONDS,
     secret: str | None = None,
 ) -> tuple[str, int]:
-    """Mint a short-lived desktop Bearer JWT with explicit `typ='desktop'`."""
+    """Mint a short-lived desktop Bearer JWT with explicit `iss` and `typ='desktop'`."""
     now = datetime.now(UTC)
     exp = now + timedelta(seconds=lifetime_seconds)
     payload: dict[str, Any] = {
+        "iss": DESKTOP_JWT_ISSUER,
         "typ": DESKTOP_TOKEN_TYPE,
         "sub": user_id,
         "org": org_id,
@@ -114,7 +107,8 @@ def mint_desktop_access_token(
         "iat": int(now.timestamp()),
         "exp": int(exp.timestamp()),
     }
-    encoded = jwt.encode(payload, secret or _jwt_secret(), algorithm="HS256")
+    signing_key = secret if secret is not None else _jwt_secret()
+    encoded = jwt.encode(payload, signing_key, algorithm="HS256")
     return encoded, lifetime_seconds
 
 
@@ -124,12 +118,14 @@ def decode_desktop_access_token(
     secret: str | None = None,
 ) -> DesktopAccessClaims | None:
     """Decode and validate a desktop Bearer JWT; returns None for non-desktop or invalid tokens."""
+    signing_key = secret if secret is not None else _jwt_secret()
     try:
         payload = jwt.decode(
             token,
-            secret or _jwt_secret(),
+            signing_key,
             algorithms=["HS256"],
-            options={"require": ["typ", "sub", "org", "sid", "did", "exp"]},
+            issuer=DESKTOP_JWT_ISSUER,
+            options={"require": ["iss", "typ", "sub", "org", "sid", "did", "exp"]},
         )
     except jwt.PyJWTError:
         return None
@@ -160,3 +156,17 @@ def decode_desktop_access_token(
         device_id=did,
         expires_at=datetime.fromtimestamp(exp, tz=UTC),
     )
+
+
+def looks_like_desktop_jwt(token: str) -> bool:
+    """Cheap structural check to avoid querying `api_keys` for expired/invalid desktop JWTs."""
+    if token.count(".") != 2:
+        return False
+    try:
+        payload = jwt.decode(
+            token,
+            options={"verify_signature": False, "verify_exp": False},
+        )
+    except jwt.PyJWTError:
+        return False
+    return payload.get("typ") == DESKTOP_TOKEN_TYPE and payload.get("iss") == DESKTOP_JWT_ISSUER

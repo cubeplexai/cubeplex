@@ -76,7 +76,11 @@ class Conversation(CubeplexBase, OrgScopedMixin, table=True):
         default=None,
         sa_column=Column(
             String(20),
-            ForeignKey("desktop_devices.id", ondelete="SET NULL"),
+            ForeignKey(
+                "desktop_devices.id",
+                name="fk_conversations_last_execution_device_id",
+                ondelete="SET NULL",
+            ),
             nullable=True,
         ),
     )

@@ -39,9 +39,13 @@ class DefaultAuthProvider:
         running DB, so module-level imports of fastapi-users internals would
         fail there).
         """
-        bearer_user = await self._authenticate_bearer(request)
-        if bearer_user is not None:
-            return bearer_user
+        auth_header = request.headers.get("authorization") or request.headers.get("Authorization")
+        if auth_header:
+            scheme, _, raw_token = auth_header.partition(" ")
+            if scheme.lower() == "bearer" and raw_token.strip():
+                # Explicit Bearer credentials must never silently fall back to
+                # a browser cookie session when invalid, expired, or revoked.
+                return await self._authenticate_bearer_token(request, raw_token.strip())
 
         from fastapi_users_db_sqlalchemy import SQLAlchemyUserDatabase
 
@@ -65,19 +69,15 @@ class DefaultAuthProvider:
                 return None
         return None
 
-    async def _authenticate_bearer(self, request: Request) -> User | None:
+    async def _authenticate_bearer_token(self, request: Request, token: str) -> User | None:
         """Resolve a Bearer token as a desktop access JWT first, then a personal API key."""
-        auth_header = request.headers.get("authorization") or request.headers.get("Authorization")
-        if not auth_header:
-            return None
-        scheme, _, raw_token = auth_header.partition(" ")
-        token = raw_token.strip()
-        if scheme.lower() != "bearer" or not token:
-            return None
+        from cubeplex.auth.desktop import looks_like_desktop_jwt
 
         desktop_user = await self._authenticate_desktop_jwt(request, token)
         if desktop_user is not None:
             return desktop_user
+        if looks_like_desktop_jwt(token):
+            return None
 
         hashed = hashlib.sha256(token.encode("utf-8")).hexdigest()
         async with _db.async_session_maker() as session:
@@ -108,6 +108,7 @@ class DefaultAuthProvider:
                 session_id=claims.session_id,
                 device_id=claims.device_id,
                 user_id=claims.user_id,
+                org_id=claims.org_id,
             )
             if active is None:
                 return None

@@ -153,7 +153,7 @@ async def test_pkce_wrong_verifier_consumes_code_and_rejects(
 
 
 @pytest.mark.asyncio
-async def test_refresh_rotation_and_replay_revokes_session(
+async def test_refresh_rotation_and_multi_hop_replay_revokes_session(
     async_client: httpx.AsyncClient,
 ) -> None:
     tokens1 = await _issue_desktop_tokens(async_client)
@@ -163,7 +163,7 @@ async def test_refresh_rotation_and_replay_revokes_session(
         transport=async_client._transport,  # type: ignore[attr-defined]
         base_url=async_client.base_url,
     ) as public_client:
-        # Legitimate rotation succeeds.
+        # Rotate twice: T1 -> T2 -> T3.
         r2 = await public_client.post(
             "/api/v1/auth/desktop/refresh",
             json={"refresh_token": refresh1},
@@ -171,30 +171,120 @@ async def test_refresh_rotation_and_replay_revokes_session(
         assert r2.status_code == 200, r2.text
         tokens2 = r2.json()
         refresh2 = str(tokens2["refresh_token"])
-        access2 = str(tokens2["access_token"])
         assert refresh2 != refresh1
         assert tokens2["session_id"] == tokens1["session_id"]
         assert tokens2["device_id"] == tokens1["device_id"]
 
-        # Replaying the already-rotated refresh1 triggers session revocation.
+        r3 = await public_client.post(
+            "/api/v1/auth/desktop/refresh",
+            json={"refresh_token": refresh2},
+        )
+        assert r3.status_code == 200, r3.text
+        tokens3 = r3.json()
+        refresh3 = str(tokens3["refresh_token"])
+        access3 = str(tokens3["access_token"])
+
+        # Replaying the older T1 (two rotations behind T3) must STILL revoke the whole session.
         replay = await public_client.post(
             "/api/v1/auth/desktop/refresh",
             json={"refresh_token": refresh1},
         )
         assert replay.status_code == 401
 
-        # Both the newer refresh2 AND access2 are now rejected.
-        r3 = await public_client.post(
+        # Both the latest refresh3 AND access3 are now rejected.
+        r4 = await public_client.post(
             "/api/v1/auth/desktop/refresh",
-            json={"refresh_token": refresh2},
+            json={"refresh_token": refresh3},
         )
-        assert r3.status_code == 401
+        assert r4.status_code == 401
 
         me_after_revoke = await public_client.get(
             "/api/v1/auth/me",
-            headers={"Authorization": f"Bearer {access2}"},
+            headers={"Authorization": f"Bearer {access3}"},
         )
         assert me_after_revoke.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_revoked_bearer_does_not_fallback_to_cookie(
+    async_client: httpx.AsyncClient,
+) -> None:
+    tokens = await _issue_desktop_tokens(async_client)
+    access = str(tokens["access_token"])
+
+    # Logout revokes the desktop session.
+    async with httpx.AsyncClient(
+        transport=async_client._transport,  # type: ignore[attr-defined]
+        base_url=async_client.base_url,
+        headers={"Authorization": f"Bearer {access}"},
+    ) as desktop_client:
+        out = await desktop_client.post("/api/v1/auth/desktop/logout")
+        assert out.status_code == 200
+
+    # Presenting the revoked Bearer alongside valid browser cookies must return 401, not cookie user.
+    me = await async_client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {access}"})
+    assert me.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_delete_account_cleans_up_desktop_auth_rows(
+    async_client: httpx.AsyncClient,
+) -> None:
+    from tests.e2e.helpers import csrf_cookie_name
+
+    email = f"desktop-del-{secrets.token_hex(6)}@example.com"
+    password = "StrongPassword123!"
+
+    async with httpx.AsyncClient(
+        transport=async_client._transport,  # type: ignore[attr-defined]
+        base_url=async_client.base_url,
+    ) as user_client:
+        reg = await user_client.post(
+            "/api/v1/auth/register", json={"email": email, "password": password}
+        )
+        assert reg.status_code == 201, reg.text
+        await user_client.get("/api/v1/auth/me")
+        csrf_name = csrf_cookie_name()
+        csrf = user_client.cookies.get(csrf_name) or ""
+        login = await user_client.post(
+            "/api/v1/auth/login",
+            data={"username": email, "password": password},
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert login.status_code in (200, 204), login.text
+        user_client.headers["X-CSRF-Token"] = user_client.cookies.get(csrf_name) or csrf
+
+        # Invite the new user as an org member (not sole owner) so delete-account is allowed.
+        inv = await async_client.post(
+            "/api/v1/admin/orgs/invites",
+            json={"email": email, "role": "member"},
+        )
+        assert inv.status_code in (200, 201), inv.text
+        inv_token = inv.json()["token"]
+        acc = await user_client.post(
+            "/api/v1/orgs/invites/accept",
+            json={"token": inv_token},
+        )
+        assert acc.status_code == 200, acc.text
+
+        tokens = await _issue_desktop_tokens(user_client)
+        assert str(tokens["device_id"]).startswith("ddev-")
+
+        # Hard-deleting the account must succeed without FK violations.
+        del_resp = await user_client.post(
+            "/api/v1/auth/delete-account",
+            json={"password": password},
+        )
+        assert del_resp.status_code == 200, del_resp.text
+        assert del_resp.json()["deleted"] is True
+
+
+@pytest.mark.asyncio
+async def test_logout_requires_desktop_bearer_and_rejects_cookie_only(
+    async_client: httpx.AsyncClient,
+) -> None:
+    resp = await async_client.post("/api/v1/auth/desktop/logout")
+    assert resp.status_code == 400
 
 
 @pytest.mark.asyncio

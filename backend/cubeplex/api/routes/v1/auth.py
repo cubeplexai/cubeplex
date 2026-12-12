@@ -833,8 +833,13 @@ async def delete_account(
             )
         )
 
+    from cubeplex.models.desktop import DesktopDevice, DesktopOAuthCode, DesktopSession
+
     # Delete user-owned rows (deepest FK dependents first).
     for model, user_col in [
+        (DesktopOAuthCode, DesktopOAuthCode.user_id),
+        (DesktopSession, DesktopSession.user_id),
+        (DesktopDevice, DesktopDevice.user_id),
         (EgressRef, EgressRef.user_id),
         (MemoryItem, MemoryItem.owner_user_id),
         (SandboxEnvVar, SandboxEnvVar.user_id),

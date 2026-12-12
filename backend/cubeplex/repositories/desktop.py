@@ -1,4 +1,4 @@
-"""Repository for desktop PKCE OAuth codes, devices, and refresh-rotating sessions."""
+"""Repository for desktop PKCE OAuth codes, devices, and refresh-token families."""
 
 from __future__ import annotations
 
@@ -15,7 +15,14 @@ from cubeplex.auth.desktop import (
     generate_opaque_token,
     hash_secret_token,
 )
-from cubeplex.models.desktop import DesktopDevice, DesktopOAuthCode, DesktopSession
+from cubeplex.models.desktop import (
+    DesktopDevice,
+    DesktopOAuthCode,
+    DesktopRefreshToken,
+    DesktopSession,
+)
+from cubeplex.models.organization_membership import OrganizationMembership
+from cubeplex.models.user import User
 
 
 @dataclass(frozen=True)
@@ -125,19 +132,33 @@ class DesktopAuthRepository:
         user_id: str,
         ttl_seconds: int = DESKTOP_REFRESH_TOKEN_TTL_SECONDS,
     ) -> tuple[DesktopSession, str]:
-        """Create a desktop session and return `(row, raw_refresh_token)`."""
+        """Create a desktop session with its initial refresh-token family member."""
         raw_refresh = generate_opaque_token("cpdr_")
         now = datetime.now(UTC)
-        row = DesktopSession(
+        desktop_session = DesktopSession(
             device_id=device_id,
             org_id=org_id,
             user_id=user_id,
-            refresh_token_hash=hash_secret_token(raw_refresh),
             expires_at=now + timedelta(seconds=ttl_seconds),
         )
-        self._session.add(row)
+        self._session.add(desktop_session)
         await self._session.flush()
-        return row, raw_refresh
+
+        token_row = DesktopRefreshToken(
+            session_id=desktop_session.id,
+            token_hash=hash_secret_token(raw_refresh),
+        )
+        self._session.add(token_row)
+        await self._session.flush()
+        return desktop_session, raw_refresh
+
+    async def _has_org_membership(self, *, user_id: str, org_id: str) -> bool:
+        stmt = (
+            select(OrganizationMembership)
+            .where(OrganizationMembership.user_id == user_id)  # type: ignore[arg-type]
+            .where(OrganizationMembership.org_id == org_id)  # type: ignore[arg-type]
+        )
+        return (await self._session.execute(stmt)).first() is not None
 
     async def rotate_refresh_token(
         self,
@@ -145,62 +166,97 @@ class DesktopAuthRepository:
         *,
         ttl_seconds: int = DESKTOP_REFRESH_TOKEN_TTL_SECONDS,
     ) -> RefreshRotationResult:
-        """Rotate a refresh token; revoke the whole session on replay of a rotated token."""
+        """Rotate a refresh token; replay of any previously consumed token revokes the session."""
         now = datetime.now(UTC)
         token_hash = hash_secret_token(raw_refresh_token)
 
-        # 1. Check active hash first (lock row to serialize concurrent refresh attempts).
-        stmt = (
+        tok_lookup = select(DesktopRefreshToken).where(
+            DesktopRefreshToken.token_hash == token_hash  # type: ignore[arg-type]
+        )
+        found_tok = (await self._session.execute(tok_lookup)).scalar_one_or_none()
+        if found_tok is None:
+            return RefreshRotationResult(status="invalid")
+
+        # Lock the parent DesktopSession to serialize concurrent refresh attempts in this family.
+        sess_stmt = (
             select(DesktopSession)
-            .where(DesktopSession.refresh_token_hash == token_hash)  # type: ignore[arg-type]
+            .where(DesktopSession.id == found_tok.session_id)  # type: ignore[arg-type]
             .with_for_update()
         )
-        desktop_session = (await self._session.execute(stmt)).scalar_one_or_none()
-        if desktop_session is not None:
-            if desktop_session.revoked_at is not None:
-                return RefreshRotationResult(status="revoked", session=desktop_session)
-            device = await self._session.get(DesktopDevice, desktop_session.device_id)
-            if device is None or device.status == "revoked":
+        desktop_session = (await self._session.execute(sess_stmt)).scalar_one_or_none()
+        if desktop_session is None:
+            return RefreshRotationResult(status="invalid")
+
+        token_stmt = select(DesktopRefreshToken).where(
+            DesktopRefreshToken.token_hash == token_hash,  # type: ignore[arg-type]
+            DesktopRefreshToken.session_id == desktop_session.id,  # type: ignore[arg-type]
+        )
+        token_row = (await self._session.execute(token_stmt)).scalar_one_or_none()
+        if token_row is None:
+            return RefreshRotationResult(status="invalid")
+
+        # Replay of any consumed token in the family immediately revokes the whole session.
+        if token_row.consumed_at is not None:
+            if desktop_session.revoked_at is None:
                 desktop_session.revoked_at = now
                 desktop_session.updated_at = now
                 await self._session.flush()
-                return RefreshRotationResult(status="revoked", session=desktop_session)
-            if desktop_session.expires_at <= now:
-                return RefreshRotationResult(status="expired", session=desktop_session)
+            return RefreshRotationResult(status="reused", session=desktop_session)
 
-            new_refresh = generate_opaque_token("cpdr_")
-            desktop_session.previous_refresh_token_hash = desktop_session.refresh_token_hash
-            desktop_session.refresh_token_hash = hash_secret_token(new_refresh)
-            desktop_session.last_refreshed_at = now
-            desktop_session.expires_at = now + timedelta(seconds=ttl_seconds)
+        if desktop_session.revoked_at is not None:
+            return RefreshRotationResult(status="revoked", session=desktop_session)
+
+        device = await self._session.get(DesktopDevice, desktop_session.device_id)
+        if (
+            device is None
+            or device.status == "revoked"
+            or device.org_id != desktop_session.org_id
+            or device.user_id != desktop_session.user_id
+        ):
+            desktop_session.revoked_at = now
             desktop_session.updated_at = now
-            device.last_seen_at = now
-            device.updated_at = now
             await self._session.flush()
-            return RefreshRotationResult(
-                status="ok",
-                session=desktop_session,
-                device=device,
-                new_refresh_token=new_refresh,
-            )
+            return RefreshRotationResult(status="revoked", session=desktop_session)
 
-        # 2. Replay check: was this token previously rotated out of an active session?
-        prev_stmt = (
-            select(DesktopSession)
-            .where(
-                DesktopSession.previous_refresh_token_hash == token_hash  # type: ignore[arg-type]
+        user = await self._session.get(User, desktop_session.user_id)
+        if user is None or not user.is_active:
+            desktop_session.revoked_at = now
+            desktop_session.updated_at = now
+            await self._session.flush()
+            return RefreshRotationResult(status="revoked", session=desktop_session)
+
+        if not await self._has_org_membership(
+            user_id=desktop_session.user_id, org_id=desktop_session.org_id
+        ):
+            desktop_session.revoked_at = now
+            desktop_session.updated_at = now
+            await self._session.flush()
+            return RefreshRotationResult(status="revoked", session=desktop_session)
+
+        if desktop_session.expires_at <= now:
+            return RefreshRotationResult(status="expired", session=desktop_session)
+
+        new_refresh = generate_opaque_token("cpdr_")
+        token_row.consumed_at = now
+        token_row.updated_at = now
+        self._session.add(
+            DesktopRefreshToken(
+                session_id=desktop_session.id,
+                token_hash=hash_secret_token(new_refresh),
             )
-            .with_for_update()
         )
-        replayed = (await self._session.execute(prev_stmt)).scalar_one_or_none()
-        if replayed is not None:
-            if replayed.revoked_at is None:
-                replayed.revoked_at = now
-                replayed.updated_at = now
-                await self._session.flush()
-            return RefreshRotationResult(status="reused", session=replayed)
-
-        return RefreshRotationResult(status="invalid")
+        desktop_session.last_refreshed_at = now
+        desktop_session.expires_at = now + timedelta(seconds=ttl_seconds)
+        desktop_session.updated_at = now
+        device.last_seen_at = now
+        device.updated_at = now
+        await self._session.flush()
+        return RefreshRotationResult(
+            status="ok",
+            session=desktop_session,
+            device=device,
+            new_refresh_token=new_refresh,
+        )
 
     async def revoke_session(self, session_id: str, *, user_id: str) -> bool:
         """Revoke a desktop session owned by `user_id`."""
@@ -216,21 +272,52 @@ class DesktopAuthRepository:
         result = await self._session.execute(stmt)
         return result.scalars().first() is not None
 
+    async def revoke_user_org_desktop_access(self, *, user_id: str, org_id: str) -> None:
+        """Revoke all desktop sessions and devices for `(user_id, org_id)` on org removal."""
+        now = datetime.now(UTC)
+        await self._session.execute(
+            update(DesktopSession)
+            .where(DesktopSession.user_id == user_id)  # type: ignore[arg-type]
+            .where(DesktopSession.org_id == org_id)  # type: ignore[arg-type]
+            .where(DesktopSession.revoked_at.is_(None))  # type: ignore[union-attr]
+            .values(revoked_at=now, updated_at=now)
+        )
+        await self._session.execute(
+            update(DesktopDevice)
+            .where(DesktopDevice.user_id == user_id)  # type: ignore[arg-type]
+            .where(DesktopDevice.org_id == org_id)  # type: ignore[arg-type]
+            .where(DesktopDevice.status != "revoked")  # type: ignore[arg-type]
+            .values(status="revoked", updated_at=now)
+        )
+
     async def get_active_session_and_device(
-        self, *, session_id: str, device_id: str, user_id: str
+        self,
+        *,
+        session_id: str,
+        device_id: str,
+        user_id: str,
+        org_id: str,
     ) -> tuple[DesktopSession, DesktopDevice] | None:
-        """Return `(session, device)` only if both exist, match `user_id`, and are active."""
+        """Return `(session, device)` only if both match `(user_id, org_id)` and are active."""
         now = datetime.now(UTC)
         desktop_session = await self._session.get(DesktopSession, session_id)
         if (
             desktop_session is None
             or desktop_session.user_id != user_id
+            or desktop_session.org_id != org_id
             or desktop_session.device_id != device_id
             or desktop_session.revoked_at is not None
             or desktop_session.expires_at <= now
         ):
             return None
         device = await self._session.get(DesktopDevice, device_id)
-        if device is None or device.user_id != user_id or device.status == "revoked":
+        if (
+            device is None
+            or device.user_id != user_id
+            or device.org_id != org_id
+            or device.status == "revoked"
+        ):
+            return None
+        if not await self._has_org_membership(user_id=user_id, org_id=org_id):
             return None
         return desktop_session, device
