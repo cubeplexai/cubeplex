@@ -258,11 +258,27 @@ async def handle_desktop_bridge_ws(
                 stop_event.set()
                 return
             if frame_type == "rpc.request":
+                target_gw = payload.get("target_gateway_id")
+                if isinstance(target_gw, str) and target_gw != gateway_id:
+                    continue
                 req_id = payload.get("request_id")
                 run_id = payload.get("run_id")
                 if isinstance(req_id, str) and isinstance(run_id, str):
                     in_flight_requests[req_id] = run_id
                     _track_run(run_id)
+                payload.pop("target_gateway_id", None)
+                await _send_text(json.dumps(payload))
+                continue
+            if frame_type == "rpc.cancel":
+                target_gw = payload.get("target_gateway_id")
+                if isinstance(target_gw, str) and target_gw != gateway_id:
+                    continue
+                req_id = payload.get("request_id")
+                if isinstance(req_id, str):
+                    in_flight_requests.pop(req_id, None)
+                payload.pop("target_gateway_id", None)
+                await _send_text(json.dumps(payload))
+                continue
             await _send_text(payload_str)
 
     async def _ws_to_redis() -> None:
