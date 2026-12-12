@@ -17,8 +17,14 @@ afterEach(() => {
 describe('Windows Desktop Support invariants', () => {
   it('blocks Windows reserved device names, drive-relative paths, ADS, and UNC/device prefixes', () => {
     expect(isUnsafeWindowsPath('\\\\server\\share\\file.txt')).toBe(true)
+    expect(isUnsafeWindowsPath('/\\attacker.com\\share\\file.txt')).toBe(true)
+    expect(isUnsafeWindowsPath('\\/attacker.com/share/file.txt')).toBe(true)
+    expect(isUnsafeWindowsPath('/\\?\\C:\\Users\\alice\\file.txt')).toBe(true)
     expect(isUnsafeWindowsPath('\\\\?\\C:\\Users\\alice\\file.txt')).toBe(true)
     expect(isUnsafeWindowsPath('\\\\.\\PhysicalDrive0')).toBe(true)
+    expect(isUnsafeWindowsPath('C:\\Users\\alice\\.ssh.\\authorized_keys')).toBe(true)
+    expect(isUnsafeWindowsPath('C:\\Users\\alice\\NTUSER.DAT.')).toBe(true)
+    expect(isUnsafeWindowsPath('C:\\Users\\alice\\file ')).toBe(true)
     expect(isUnsafeWindowsPath('C:CON')).toBe(true)
     expect(isUnsafeWindowsPath('C:secret.txt')).toBe(true)
     expect(isUnsafeWindowsPath('C:\\Projects\\demo\\CON')).toBe(true)
@@ -55,6 +61,20 @@ describe('Windows Desktop Support invariants', () => {
     expect(engine.evaluatePath(path.join(credsDir, 'vault'), 'L0')).toMatchObject({
       allowed: false,
       denyCode: 'SENSITIVE_PATH_DENIED',
+    })
+    expect(engine.evaluatePath('/\\attacker.com\\share\\x', 'L0')).toMatchObject({
+      allowed: false,
+      denyCode: 'INVALID_PATH',
+    })
+    expect(
+      engine.evaluatePath(path.join(fakeHome, '.ssh.', 'authorized_keys'), 'L1'),
+    ).toMatchObject({
+      allowed: false,
+      denyCode: 'INVALID_PATH',
+    })
+    expect(engine.evaluatePath(path.join(fakeHome, 'NTUSER.DAT.'), 'L1')).toMatchObject({
+      allowed: false,
+      denyCode: 'INVALID_PATH',
     })
   })
 

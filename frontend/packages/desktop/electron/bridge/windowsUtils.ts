@@ -31,7 +31,7 @@ export function isBlockedWindowsEnvKey(upperKey: string): boolean {
  */
 export function isUnsafeWindowsPath(rawPath: string): boolean {
   if (!rawPath || rawPath.includes('\0')) return true
-  if (rawPath.startsWith('\\\\') || rawPath.startsWith('//')) return true
+  if (/^[\\/]{2}/.test(rawPath)) return true
 
   // Check Alternate Data Streams and drive-relative paths:
   // colon is allowed only at index 1 as `<Drive>:\` or `<Drive>:/`.
@@ -51,6 +51,11 @@ export function isUnsafeWindowsPath(rawPath: string): boolean {
   for (let i = 0; i < segments.length; i += 1) {
     const seg = segments[i]
     if (i === 0 && /^[A-Za-z]:$/.test(seg)) continue
+    // Win32 silently strips trailing dots and spaces, which can bypass
+    // sensitive-path checks on dangling paths (e.g. `.ssh.` or `NTUSER.DAT.`).
+    if (seg !== '.' && seg !== '..' && /[. ]$/.test(seg)) {
+      return true
+    }
     const normalized = seg.trim().replace(/[. ]+$/, '')
     if (WINDOWS_RESERVED_BASENAME_RE.test(normalized)) {
       return true

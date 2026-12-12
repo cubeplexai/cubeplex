@@ -202,8 +202,7 @@ export class PolicyEngine {
     if (
       !rawPath ||
       rawPath.includes('\0') ||
-      rawPath.startsWith('\\\\') ||
-      rawPath.startsWith('//') ||
+      /^[\\/]{2}/.test(rawPath) ||
       (this.platform === 'win32' && isUnsafeWindowsPath(rawPath))
     ) {
       throw new Error('Invalid root directory path')
@@ -261,7 +260,10 @@ export class PolicyEngine {
       const segments = rel
         .split(path.sep)
         .filter(Boolean)
-        .map((s) => s.toLowerCase())
+        .map((s) => {
+          const lowerSeg = s.toLowerCase()
+          return this.platform === 'win32' ? lowerSeg.replace(/[. ]+$/, '') : lowerSeg
+        })
       for (const denied of SENSITIVE_RELATIVE_SEGMENTS) {
         if (segments.length >= denied.length && denied.every((seg, idx) => segments[idx] === seg)) {
           return true
@@ -291,8 +293,7 @@ export class PolicyEngine {
       typeof rawPath !== 'string' ||
       rawPath.trim().length === 0 ||
       rawPath.includes('\0') ||
-      rawPath.startsWith('\\\\') ||
-      rawPath.startsWith('//') ||
+      /^[\\/]{2}/.test(rawPath) ||
       (this.platform === 'win32' && isUnsafeWindowsPath(rawPath))
     ) {
       return {
