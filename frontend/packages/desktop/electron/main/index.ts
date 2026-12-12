@@ -15,6 +15,7 @@ import {
 } from 'electron'
 import { DesktopAuthManager, type TokenCipher } from './auth'
 import { ProfileStore } from './profiles'
+import { BrowserAdapter } from '../bridge/browserAdapter'
 import { FsRunner } from '../bridge/fsRunner'
 import { PolicyEngine } from '../bridge/policyEngine'
 import { ShellRunner } from '../bridge/shellRunner'
@@ -156,6 +157,13 @@ async function bootstrap(): Promise<void> {
   const shellRunner = new ShellRunner(policy, {
     requestApproval: requestLocalApproval,
   })
+  const browserAdapter = new BrowserAdapter(policy, {
+    onStateChanged: () => {
+      bridgeClient?.sendCapabilitiesUpdate()
+      emitBridgeState()
+    },
+  })
+  void browserAdapter.startRelay().catch(() => {})
 
   const auth = new DesktopAuthManager({
     dataDir,
@@ -176,6 +184,7 @@ async function bootstrap(): Promise<void> {
     approvalMode: policy.getApprovalMode(),
     roots: policy.listRoots(),
     changedFiles: fsRunner.getChangedFiles(),
+    browser: browserAdapter.getSnapshot(),
   })
 
   emitBridgeState = () => {
@@ -188,6 +197,7 @@ async function bootstrap(): Promise<void> {
     policy,
     fsRunner,
     shellRunner,
+    browserAdapter,
     getConnectionInfo: async () => {
       const activeProfile = profiles.getActive()
       const state = auth.getState(activeProfile.id)
@@ -248,6 +258,12 @@ async function bootstrap(): Promise<void> {
   ipcMain.handle('cubeplex:bridge:resume-kill-switch', () => {
     policy.resetKillSwitch()
     emitBridgeState()
+  })
+  ipcMain.handle('cubeplex:bridge:browser-disconnect-tab', async (_ev, tabId: string) => {
+    await browserAdapter.disconnectTab(tabId)
+  })
+  ipcMain.handle('cubeplex:bridge:browser-disconnect-all', async () => {
+    await browserAdapter.disconnectAll()
   })
 
   ipcMain.handle('cubeplex:profiles:list', () => profiles.list())
@@ -416,6 +432,7 @@ async function bootstrap(): Promise<void> {
     globalShortcut.unregisterAll()
     bridgeClient.stop()
     shellRunner.killAll()
+    void browserAdapter.close()
     auth.dispose()
   })
 }

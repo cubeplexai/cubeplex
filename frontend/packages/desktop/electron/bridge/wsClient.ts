@@ -1,4 +1,5 @@
 import WebSocket from 'ws'
+import type { BrowserAdapter } from './browserAdapter'
 import { BridgeRpcError, type FsRunner } from './fsRunner'
 import type { PolicyEngine } from './policyEngine'
 import type { ShellRunner } from './shellRunner'
@@ -12,6 +13,7 @@ interface BridgeWsClientOptions {
   policy: PolicyEngine
   fsRunner: FsRunner
   shellRunner: ShellRunner
+  browserAdapter?: BrowserAdapter
   getConnectionInfo: () => Promise<{
     baseUrl: string
     deviceId: string
@@ -79,7 +81,12 @@ export class BridgeWsClient {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return
     this.sendJson({
       type: 'capabilities.update',
-      capabilities: { fs: true, shell: true, browser: false, gui: false },
+      capabilities: {
+        fs: true,
+        shell: true,
+        browser: Boolean(this.opts.browserAdapter?.isConnected()),
+        gui: false,
+      },
       authorized_roots: this.opts.policy.listRootMetadata(),
     })
   }
@@ -87,6 +94,7 @@ export class BridgeWsClient {
   triggerEmergencyStop(): void {
     this.opts.policy.activateKillSwitch()
     this.opts.shellRunner.killAll()
+    void this.opts.browserAdapter?.disconnectAll()
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.sendJson({
         type: 'emergency.stop',
@@ -167,7 +175,12 @@ export class BridgeWsClient {
         app_version: this.opts.appVersion,
         platform: this.opts.platform,
         arch: process.arch,
-        capabilities: { fs: true, shell: true, browser: false, gui: false },
+        capabilities: {
+          fs: true,
+          shell: true,
+          browser: Boolean(this.opts.browserAdapter?.isConnected()),
+          gui: false,
+        },
         authorized_roots: this.opts.policy.listRootMetadata(),
       })
       this.heartbeatTimer = setInterval(() => {
@@ -252,6 +265,8 @@ export class BridgeWsClient {
       let result: Record<string, unknown>
       if (namespace === 'fs') {
         result = await this.opts.fsRunner.handle(method, params)
+      } else if (namespace === 'browser' && this.opts.browserAdapter) {
+        result = await this.opts.browserAdapter.handle(method, params)
       } else if (namespace === 'shell' && method === 'execute') {
         result = await this.opts.shellRunner.execute(requestId, params, (stream, data) => {
           this.sendJson({

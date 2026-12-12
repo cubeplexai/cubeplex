@@ -1,0 +1,253 @@
+import crypto from 'node:crypto'
+import type { IncomingMessage } from 'node:http'
+import { WebSocketServer, type WebSocket } from 'ws'
+import { BridgeRpcError } from './fsRunner'
+import type { PolicyEngine } from './policyEngine'
+
+export interface AuthorizedBrowserTab {
+  tabId: string
+  url: string
+  title: string
+  active: boolean
+}
+
+export interface BrowserAdapterSnapshot {
+  connected: boolean
+  relayPort: number | null
+  pairingToken: string
+  authorizedTabs: AuthorizedBrowserTab[]
+}
+
+interface PendingBrowserRpc {
+  resolve: (result: Record<string, unknown>) => void
+  reject: (err: Error) => void
+  timer: ReturnType<typeof setTimeout>
+}
+
+const DEFAULT_BROWSER_RPC_TIMEOUT_MS = 30_000
+
+function timingSafeEqualToken(a: string, b: string): boolean {
+  const ba = Buffer.from(a, 'utf-8')
+  const bb = Buffer.from(b, 'utf-8')
+  if (ba.length !== bb.length) return false
+  return crypto.timingSafeEqual(ba, bb)
+}
+
+export class BrowserAdapter {
+  private readonly policy: PolicyEngine
+  private readonly onStateChanged?: () => void
+  private readonly pairingToken: string
+  private wss: WebSocketServer | null = null
+  private relayPort: number | null = null
+  private extSocket: WebSocket | null = null
+  private authorizedTabs = new Map<string, AuthorizedBrowserTab>()
+  private pending = new Map<string, PendingBrowserRpc>()
+
+  constructor(policy: PolicyEngine, opts?: { onStateChanged?: () => void }) {
+    this.policy = policy
+    this.onStateChanged = opts?.onStateChanged
+    this.pairingToken = crypto.randomBytes(24).toString('base64url')
+  }
+
+  getSnapshot(): BrowserAdapterSnapshot {
+    return {
+      connected: Boolean(this.extSocket && this.extSocket.readyState === 1),
+      relayPort: this.relayPort,
+      pairingToken: this.pairingToken,
+      authorizedTabs: Array.from(this.authorizedTabs.values()),
+    }
+  }
+
+  isConnected(): boolean {
+    return Boolean(this.extSocket && this.extSocket.readyState === 1)
+  }
+
+  async startRelay(): Promise<number> {
+    if (this.wss && this.relayPort !== null) return this.relayPort
+
+    return new Promise<number>((resolve, reject) => {
+      const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+      wss.on('error', reject)
+      wss.on('listening', () => {
+        const addr = wss.address()
+        if (!addr || typeof addr === 'string') {
+          wss.close()
+          reject(new Error('Failed to bind browser relay server'))
+          return
+        }
+        this.wss = wss
+        this.relayPort = addr.port
+        this.onStateChanged?.()
+        resolve(addr.port)
+      })
+
+      wss.on('connection', (socket: WebSocket, req: IncomingMessage) => {
+        const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1')
+        const token = reqUrl.searchParams.get('token') ?? ''
+        if (!timingSafeEqualToken(token, this.pairingToken)) {
+          socket.close(4401, 'Invalid pairing token')
+          return
+        }
+
+        if (this.extSocket && this.extSocket !== socket) {
+          try {
+            this.extSocket.close(4002, 'Replaced by newer extension connection')
+          } catch {
+            // ignore
+          }
+        }
+        this.extSocket = socket
+        this.onStateChanged?.()
+
+        socket.on('message', (raw) => {
+          let msg: Record<string, unknown>
+          try {
+            msg = JSON.parse(raw.toString('utf-8')) as Record<string, unknown>
+          } catch {
+            return
+          }
+          if (msg.type === 'tabs.update' && Array.isArray(msg.tabs)) {
+            this.authorizedTabs.clear()
+            for (const t of msg.tabs) {
+              if (
+                t &&
+                typeof t === 'object' &&
+                typeof (t as { tabId?: unknown }).tabId === 'string'
+              ) {
+                const tab = t as AuthorizedBrowserTab
+                this.authorizedTabs.set(tab.tabId, {
+                  tabId: tab.tabId,
+                  url: String(tab.url ?? ''),
+                  title: String(tab.title ?? ''),
+                  active: Boolean(tab.active),
+                })
+              }
+            }
+            this.onStateChanged?.()
+            return
+          }
+          if (msg.type === 'rpc.response' && typeof msg.request_id === 'string') {
+            const entry = this.pending.get(msg.request_id)
+            if (!entry) return
+            this.pending.delete(msg.request_id)
+            clearTimeout(entry.timer)
+            if (msg.ok) {
+              entry.resolve((msg.result as Record<string, unknown>) ?? {})
+            } else {
+              const errObj = (msg.error as { code?: string; message?: string }) ?? {}
+              entry.reject(
+                new BridgeRpcError(
+                  errObj.code ?? 'INTERNAL_ERROR',
+                  errObj.message ?? 'Browser RPC failed',
+                ),
+              )
+            }
+          }
+        })
+
+        socket.on('close', () => {
+          if (this.extSocket === socket) {
+            this.extSocket = null
+            this.authorizedTabs.clear()
+            this.rejectAllPending('BROWSER_EXTENSION_OFFLINE', 'Browser extension disconnected')
+            this.onStateChanged?.()
+          }
+        })
+      })
+    })
+  }
+
+  private rejectAllPending(code: string, message: string): void {
+    for (const [reqId, entry] of this.pending.entries()) {
+      this.pending.delete(reqId)
+      clearTimeout(entry.timer)
+      entry.reject(new BridgeRpcError(code, message))
+    }
+  }
+
+  async disconnectTab(tabId: string): Promise<void> {
+    this.authorizedTabs.delete(tabId)
+    if (this.extSocket && this.extSocket.readyState === 1) {
+      this.extSocket.send(JSON.stringify({ type: 'tab.disconnect', tab_id: tabId }))
+    }
+    this.onStateChanged?.()
+  }
+
+  async disconnectAll(): Promise<void> {
+    this.authorizedTabs.clear()
+    this.rejectAllPending('USER_ABORTED', 'Browser session detached by kill switch')
+    if (this.extSocket && this.extSocket.readyState === 1) {
+      this.extSocket.send(JSON.stringify({ type: 'disconnect_all' }))
+    }
+    this.onStateChanged?.()
+  }
+
+  async handle(method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (this.policy.isKillSwitchActive()) {
+      throw new BridgeRpcError('KILL_SWITCH_ACTIVE', 'Kill switch is active')
+    }
+    if (!this.extSocket || this.extSocket.readyState !== 1) {
+      throw new BridgeRpcError(
+        'BROWSER_EXTENSION_OFFLINE',
+        'CubePlex Browser Extension is not connected. Pair the extension from the Browser tab.',
+      )
+    }
+
+    if (method === 'list_tabs') {
+      return { tabs: Array.from(this.authorizedTabs.values()) }
+    }
+
+    if (method !== 'open_tab') {
+      const requestedTabId = typeof params.tab_id === 'string' ? params.tab_id : undefined
+      if (requestedTabId) {
+        if (!this.authorizedTabs.has(requestedTabId)) {
+          throw new BridgeRpcError(
+            'TAB_NOT_AUTHORIZED',
+            `Tab ${requestedTabId} is not authorized by the user`,
+          )
+        }
+      } else if (this.authorizedTabs.size === 0) {
+        throw new BridgeRpcError(
+          'TAB_NOT_AUTHORIZED',
+          'No browser tabs are currently authorized. Approve a tab in the CubePlex extension.',
+        )
+      }
+    }
+
+    const requestId = `brpc-${crypto.randomBytes(8).toString('hex')}`
+    const socket = this.extSocket
+    return new Promise<Record<string, unknown>>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(requestId)
+        reject(new BridgeRpcError('RPC_TIMEOUT', `Browser RPC ${method} timed out`))
+      }, DEFAULT_BROWSER_RPC_TIMEOUT_MS)
+
+      this.pending.set(requestId, { resolve, reject, timer })
+      socket.send(
+        JSON.stringify({
+          type: 'rpc.request',
+          request_id: requestId,
+          method,
+          params,
+        }),
+      )
+    })
+  }
+
+  async close(): Promise<void> {
+    await this.disconnectAll()
+    if (this.extSocket) {
+      try {
+        this.extSocket.close()
+      } catch {
+        // ignore
+      }
+      this.extSocket = null
+    }
+    if (this.wss) {
+      this.wss.close()
+      this.wss = null
+    }
+    this.relayPort = null
+  }
+}

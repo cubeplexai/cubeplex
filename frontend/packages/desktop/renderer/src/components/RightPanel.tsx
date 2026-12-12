@@ -1,11 +1,14 @@
+import { useState } from 'react'
 import {
   FileCode2,
   FolderOpen,
   FolderPlus,
+  Globe,
   OctagonX,
   Play,
   Trash2,
   ExternalLink,
+  Unplug,
   X,
 } from 'lucide-react'
 import type { ExecutionTargetType } from '@cubeplex/core'
@@ -25,6 +28,8 @@ interface RightPanelProps {
   onRevealPath: (targetPath: string) => void
   onTriggerKillSwitch: () => void
   onResumeKillSwitch: () => void
+  onDisconnectBrowserTab: (tabId: string) => void
+  onDisconnectAllBrowserTabs: () => void
 }
 
 export function RightPanel({
@@ -39,7 +44,10 @@ export function RightPanel({
   onRevealPath,
   onTriggerKillSwitch,
   onResumeKillSwitch,
+  onDisconnectBrowserTab,
+  onDisconnectAllBrowserTabs,
 }: RightPanelProps) {
+  const [envSubTab, setEnvSubTab] = useState<'files' | 'browser'>('files')
   const statusColor =
     bridgeState.status === 'connected'
       ? 'bg-emerald-500'
@@ -122,87 +130,185 @@ export function RightPanel({
               )}
             </div>
 
-            {/* Changed in this task (prioritized above Authorized Folders per spec) */}
-            <div className="space-y-1.5">
-              <div className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-                Changed in this task
-              </div>
-              {bridgeState.changedFiles.length === 0 ? (
-                <p className="rounded-md border border-border px-3 py-2 text-muted-foreground">
-                  No local files modified yet.
-                </p>
-              ) : (
-                <div className="space-y-1">
-                  {bridgeState.changedFiles.slice(0, 10).map((f) => (
-                    <button
-                      key={f.path}
-                      type="button"
-                      onClick={() => onRevealPath(f.path)}
-                      className="flex w-full items-center justify-between gap-2 rounded-md border border-border bg-card px-2.5 py-1.5 text-left hover:bg-muted"
-                    >
-                      <span className="truncate font-mono text-[11px] text-foreground">
-                        {f.path}
-                      </span>
-                      <ExternalLink className="size-3 shrink-0 text-muted-foreground" />
-                    </button>
-                  ))}
-                </div>
-              )}
+            {/* Sub-tabs: Files | Browser */}
+            <div className="flex items-center gap-1 rounded-md border border-border bg-muted/40 p-0.5">
+              <button
+                type="button"
+                onClick={() => setEnvSubTab('files')}
+                className={`flex-1 rounded px-2 py-1 text-xs font-medium transition-colors ${
+                  envSubTab === 'files'
+                    ? 'bg-background text-foreground shadow-xs'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                Files
+              </button>
+              <button
+                type="button"
+                onClick={() => setEnvSubTab('browser')}
+                className={`flex-1 rounded px-2 py-1 text-xs font-medium transition-colors ${
+                  envSubTab === 'browser'
+                    ? 'bg-background text-foreground shadow-xs'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                Browser ({bridgeState.browser.authorizedTabs.length})
+              </button>
             </div>
 
-            {/* Authorized Folders */}
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-                  Authorized Folders
-                </span>
-                <button
-                  type="button"
-                  onClick={onAddRoot}
-                  className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
-                >
-                  <FolderPlus className="size-3.5" />
-                  <span>Add Folder</span>
-                </button>
-              </div>
-              {bridgeState.roots.length === 0 ? (
-                <p className="rounded-md border border-dashed border-border px-3 py-3 text-muted-foreground">
-                  No folders authorized yet. Add a folder to let agents read, edit, and run commands
-                  inside it.
-                </p>
-              ) : (
-                <div className="space-y-1.5">
-                  {bridgeState.roots.map((root) => (
-                    <div
-                      key={root.id}
-                      className="flex items-center justify-between gap-2 rounded-md border border-border bg-card px-2.5 py-2"
+            {envSubTab === 'browser' ? (
+              <div className="space-y-3">
+                <div className="space-y-1.5 rounded-md border border-border bg-card p-3">
+                  <div className="flex items-center justify-between">
+                    <span className="font-medium text-foreground">Extension Relay</span>
+                    <span className="font-mono text-[11px] text-muted-foreground">
+                      {bridgeState.browser.connected ? 'connected' : 'waiting'}
+                    </span>
+                  </div>
+                  <div className="font-mono text-[11px] text-muted-foreground">
+                    Port: {bridgeState.browser.relayPort ?? 'starting…'}
+                  </div>
+                  <div className="truncate font-mono text-[10px] text-muted-foreground">
+                    Token: {bridgeState.browser.pairingToken}
+                  </div>
+                  {bridgeState.browser.authorizedTabs.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={onDisconnectAllBrowserTabs}
+                      className="mt-1 flex w-full items-center justify-center gap-1.5 rounded-md border border-border px-2 py-1 text-xs text-destructive hover:bg-muted"
                     >
-                      <button
-                        type="button"
-                        onClick={() => onRevealPath(root.path)}
-                        className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                      <Unplug className="size-3.5" />
+                      <span>Disconnect All Tabs</span>
+                    </button>
+                  )}
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                    Authorized Tabs
+                  </div>
+                  {bridgeState.browser.authorizedTabs.length === 0 ? (
+                    <p className="rounded-md border border-dashed border-border px-3 py-3 text-muted-foreground">
+                      No browser tabs authorized. Pair the CubePlex Browser Relay extension and
+                      approve a tab to let agents inspect or interact with it.
+                    </p>
+                  ) : (
+                    bridgeState.browser.authorizedTabs.map((t) => (
+                      <div
+                        key={t.tabId}
+                        className="flex items-center justify-between gap-2 rounded-md border border-border bg-card px-2.5 py-2"
                       >
-                        <FolderOpen className="size-3.5 shrink-0 text-muted-foreground" />
-                        <div className="min-w-0">
-                          <div className="truncate font-medium text-foreground">{root.label}</div>
-                          <div className="truncate font-mono text-[10px] text-muted-foreground">
-                            {root.path}
+                        <div className="flex min-w-0 flex-1 items-center gap-2">
+                          <Globe className="size-3.5 shrink-0 text-muted-foreground" />
+                          <div className="min-w-0">
+                            <div className="truncate font-medium text-foreground">
+                              {t.title || t.url}
+                            </div>
+                            <div className="truncate font-mono text-[10px] text-muted-foreground">
+                              {t.url}
+                            </div>
                           </div>
                         </div>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onRemoveRoot(root.id)}
-                        aria-label={`Remove ${root.label}`}
-                        className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-destructive"
-                      >
-                        <Trash2 className="size-3.5" />
-                      </button>
-                    </div>
-                  ))}
+                        <button
+                          type="button"
+                          onClick={() => onDisconnectBrowserTab(t.tabId)}
+                          aria-label={`Disconnect ${t.title || t.tabId}`}
+                          className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-destructive"
+                        >
+                          <Unplug className="size-3.5" />
+                        </button>
+                      </div>
+                    ))
+                  )}
                 </div>
-              )}
-            </div>
+              </div>
+            ) : (
+              <>
+                {/* Changed in this task (prioritized above Authorized Folders per spec) */}
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                    Changed in this task
+                  </div>
+                  {bridgeState.changedFiles.length === 0 ? (
+                    <p className="rounded-md border border-border px-3 py-2 text-muted-foreground">
+                      No local files modified yet.
+                    </p>
+                  ) : (
+                    <div className="space-y-1">
+                      {bridgeState.changedFiles.slice(0, 10).map((f) => (
+                        <button
+                          key={f.path}
+                          type="button"
+                          onClick={() => onRevealPath(f.path)}
+                          className="flex w-full items-center justify-between gap-2 rounded-md border border-border bg-card px-2.5 py-1.5 text-left hover:bg-muted"
+                        >
+                          <span className="truncate font-mono text-[11px] text-foreground">
+                            {f.path}
+                          </span>
+                          <ExternalLink className="size-3 shrink-0 text-muted-foreground" />
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Authorized Folders */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                      Authorized Folders
+                    </span>
+                    <button
+                      type="button"
+                      onClick={onAddRoot}
+                      className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
+                    >
+                      <FolderPlus className="size-3.5" />
+                      <span>Add Folder</span>
+                    </button>
+                  </div>
+                  {bridgeState.roots.length === 0 ? (
+                    <p className="rounded-md border border-dashed border-border px-3 py-3 text-muted-foreground">
+                      No folders authorized yet. Add a folder to let agents read, edit, and run
+                      commands inside it.
+                    </p>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {bridgeState.roots.map((root) => (
+                        <div
+                          key={root.id}
+                          className="flex items-center justify-between gap-2 rounded-md border border-border bg-card px-2.5 py-2"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => onRevealPath(root.path)}
+                            className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                          >
+                            <FolderOpen className="size-3.5 shrink-0 text-muted-foreground" />
+                            <div className="min-w-0">
+                              <div className="truncate font-medium text-foreground">
+                                {root.label}
+                              </div>
+                              <div className="truncate font-mono text-[10px] text-muted-foreground">
+                                {root.path}
+                              </div>
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onRemoveRoot(root.id)}
+                            aria-label={`Remove ${root.label}`}
+                            className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-destructive"
+                          >
+                            <Trash2 className="size-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
           </div>
         ) : (
           <div className="flex flex-col items-center justify-center py-16 text-center text-muted-foreground">

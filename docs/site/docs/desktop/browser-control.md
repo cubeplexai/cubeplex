@@ -1,0 +1,21 @@
+---
+title: Local Browser Control
+sidebar_label: Browser Control
+description: Authorize specific tabs in your logged-in Chrome or Edge browser for CubePlex Desktop agents.
+---
+
+# Local Browser Control
+
+CubePlex Desktop lets agents inspect and interact with **explicitly authorized tabs** in your local Chrome or Edge browser without exporting cookies or credentials to the cloud.
+
+## Pairing the CubePlex Browser Relay Extension
+
+1. Load the unpacked extension from `frontend/packages/browser-extension/` in `chrome://extensions` (or `edge://extensions`) with **Developer mode** enabled.
+2. Open the **This Mac -> Browser** tab in CubePlex Desktop and copy the **Relay Port** and **Pairing Token**.
+3. Click the **CubePlex Browser Relay** extension icon, enter the port and token, and click **Connect to Desktop**.
+
+## Tab Authorization & Safety
+
+- **Explicit Tab Approval**: Agents can only access tabs you approve via **Authorize Current Tab** in the extension popup. Any call targeting an unapproved tab is rejected locally with `TAB_NOT_AUTHORIZED`.
+- **Per-Tab Disconnect**: Detach any single tab from the Desktop **Browser** tab or the extension popup.
+- **Instant Kill Switch**: Pressing `Cmd+Shift+.` (macOS) or `Ctrl+Shift+.` (Windows) immediately detaches `chrome.debugger` from all authorized tabs and aborts in-flight browser actions.

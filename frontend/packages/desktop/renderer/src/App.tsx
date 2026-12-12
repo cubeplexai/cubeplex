@@ -53,6 +53,12 @@ export function App() {
     approvalMode: 'ask',
     roots: [],
     changedFiles: [],
+    browser: {
+      connected: false,
+      relayPort: null,
+      pairingToken: '',
+      authorizedTabs: [],
+    },
   })
 
   const abortRef = useRef<AbortController | null>(null)
@@ -493,6 +499,12 @@ export function App() {
           }
           onTriggerKillSwitch={() => void bridge.bridge.triggerKillSwitch().catch(() => {})}
           onResumeKillSwitch={() => void bridge.bridge.resumeKillSwitch().catch(() => {})}
+          onDisconnectBrowserTab={(tabId) =>
+            void bridge.bridge.disconnectBrowserTab(tabId).catch(() => {})
+          }
+          onDisconnectAllBrowserTabs={() =>
+            void bridge.bridge.disconnectAllBrowserTabs().catch(() => {})
+          }
         />
       )}
 
