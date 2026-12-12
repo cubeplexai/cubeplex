@@ -45,6 +45,9 @@ async def list_my_workspaces(
     session: Annotated[AsyncSession, Depends(get_session)],
     include_archived: bool = False,
 ) -> list[dict[str, str | None]]:
+    from cubeplex.auth.dependencies import get_desktop_org_id
+
+    desktop_org_id = get_desktop_org_id()
     mem_repo = MembershipRepository(session)
     ws_repo = WorkspaceRepository(session)
     memberships = await mem_repo.list_user_workspaces(user.id)
@@ -52,6 +55,8 @@ async def list_my_workspaces(
     for m in memberships:
         ws = await ws_repo.get(m.workspace_id)
         if ws is None:
+            continue
+        if desktop_org_id is not None and ws.org_id != desktop_org_id:
             continue
         if not include_archived and ws.archived_at is not None:
             continue
@@ -113,7 +118,15 @@ async def create_workspace(
                 detail="not a member of this org",
             )
 
+    from cubeplex.auth.dependencies import get_desktop_org_id
     from cubeplex.mcp.workspace_bootstrap import enroll_workspace_in_org_wide_mcp
+
+    desktop_org_id = get_desktop_org_id()
+    if desktop_org_id is not None and org_id != desktop_org_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Desktop session is scoped to a different organization",
+        )
 
     ws_repo = WorkspaceRepository(session)
     mem_repo = MembershipRepository(session)
@@ -175,8 +188,18 @@ async def leave_workspace(
 ) -> LeaveWorkspaceResponse:
     from sqlalchemy import delete as sa_delete
 
+    from cubeplex.auth.dependencies import get_desktop_org_id
     from cubeplex.models import Membership
     from cubeplex.plugins.audit import audit_log
+
+    desktop_org_id = get_desktop_org_id()
+    if desktop_org_id is not None:
+        ws = await WorkspaceRepository(session).get(workspace_id)
+        if ws is not None and ws.org_id != desktop_org_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Desktop session is scoped to a different organization",
+            )
 
     mem_repo = MembershipRepository(session)
     role = await mem_repo.get_role(user_id=user.id, workspace_id=workspace_id)

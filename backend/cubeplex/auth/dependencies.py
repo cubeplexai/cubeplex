@@ -1,6 +1,7 @@
 """FastAPI dependencies for auth + scoping."""
 
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from typing import Annotated, Any, cast
 
 from fastapi import Depends, HTTPException, Path, Request, status
@@ -15,29 +16,45 @@ from cubeplex.plugins import PermissionChecker, PermissionResource, get_registry
 from cubeplex.plugins.defaults.permissions import DefaultPermissionChecker
 from cubeplex.repositories import MembershipRepository, WorkspaceRepository
 
+_desktop_org_id_var: ContextVar[str | None] = ContextVar("desktop_org_id", default=None)
+
+
+def get_desktop_org_id() -> str | None:
+    """Return the org_id pinned by a desktop Bearer token for the current request, if any."""
+    return _desktop_org_id_var.get()
+
+
+def _sync_desktop_org_context(request: Request) -> None:
+    raw = getattr(request.state, "desktop_org_id", None)
+    _desktop_org_id_var.set(raw if isinstance(raw, str) and raw else None)
+
 
 async def current_active_user(request: Request) -> User:
     """Resolve the active user via the configured AuthProvider.
 
     CE default = fastapi-users JWT cookie. EE plugins (e.g. SAML) override.
     """
+    _desktop_org_id_var.set(None)
     user = await get_registry().get_auth_provider().authenticate(request)  # type: ignore[attr-defined]
     if user is None or not getattr(user, "is_active", True):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required",
         )
+    _sync_desktop_org_context(request)
     return user  # type: ignore[no-any-return]
 
 
 async def optional_current_user(request: Request) -> User | None:
     """Like current_active_user but returns None instead of 401."""
+    _desktop_org_id_var.set(None)
     try:
         user = await get_registry().get_auth_provider().authenticate(request)  # type: ignore[attr-defined]
     except Exception:
         return None
     if user is None or not getattr(user, "is_active", True):
         return None
+    _sync_desktop_org_context(request)
     return user  # type: ignore[no-any-return]
 
 
@@ -62,8 +79,8 @@ async def request_context(
             detail=f"Workspace '{workspace_id}' not found",
         )
 
-    desktop_org_id = getattr(request.state, "desktop_org_id", None)
-    if isinstance(desktop_org_id, str) and workspace.org_id != desktop_org_id:
+    desktop_org_id = get_desktop_org_id()
+    if desktop_org_id is not None and workspace.org_id != desktop_org_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Desktop session is scoped to a different organization",
@@ -138,6 +155,10 @@ async def resolve_unambiguous_admin_org_id(user: User, session: AsyncSession) ->
     Single-org admins are the common case (single_tenant deployments and
     most multi_tenant accounts) and continue to work transparently.
     """
+    desktop_org_id = get_desktop_org_id()
+    if desktop_org_id is not None:
+        return desktop_org_id
+
     admin_roles = (OrgRole.OWNER.value, OrgRole.ADMIN.value)
     role_col = cast(Any, OrganizationMembership.role)
     stmt = (
@@ -161,6 +182,10 @@ async def resolve_current_org_id(user: User, session: AsyncSession) -> str:
     Falls back to the user's oldest workspace's org (for legacy data where the
     org_memberships row may be missing) before giving up with 403.
     """
+    desktop_org_id = get_desktop_org_id()
+    if desktop_org_id is not None:
+        return desktop_org_id
+
     role_priority = case(
         (OrganizationMembership.role == OrgRole.OWNER.value, 0),  # type: ignore[arg-type]
         (OrganizationMembership.role == OrgRole.ADMIN.value, 1),  # type: ignore[arg-type]
@@ -193,19 +218,13 @@ async def resolve_current_org_id(user: User, session: AsyncSession) -> str:
 
 
 async def require_org_admin(
-    request: Request,
     user: Annotated[User, Depends(current_active_user)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> User:
     """Require one unambiguous org-level admin or owner membership."""
     from cubeplex.repositories import OrganizationMembershipRepository
 
-    desktop_org_id = getattr(request.state, "desktop_org_id", None)
-    org_id = (
-        desktop_org_id
-        if isinstance(desktop_org_id, str) and desktop_org_id
-        else await resolve_unambiguous_admin_org_id(user, session)
-    )
+    org_id = await resolve_unambiguous_admin_org_id(user, session)
     is_admin = await OrganizationMembershipRepository(session).is_admin(
         user_id=user.id, org_id=org_id
     )

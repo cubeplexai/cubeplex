@@ -226,6 +226,10 @@ async def test_revoked_bearer_does_not_fallback_to_cookie(
     me = await async_client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {access}"})
     assert me.status_code == 401
 
+    # Malformed empty Bearer alongside valid browser cookies must also return 401.
+    empty_bearer = await async_client.get("/api/v1/auth/me", headers={"Authorization": "Bearer   "})
+    assert empty_bearer.status_code == 401
+
 
 @pytest.mark.asyncio
 async def test_delete_account_cleans_up_desktop_auth_rows(

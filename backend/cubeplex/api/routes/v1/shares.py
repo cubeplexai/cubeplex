@@ -146,6 +146,15 @@ async def create_share(
     if (await session.execute(mem_stmt)).scalar_one_or_none() is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
 
+    from cubeplex.auth.dependencies import get_desktop_org_id
+
+    desktop_org_id = get_desktop_org_id()
+    if desktop_org_id is not None and conv.org_id != desktop_org_id:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "Desktop session is scoped to a different organization",
+        )
+
     if body.scope == ShareScope.org:
         org_check = select(OrganizationMembership).where(
             OrganizationMembership.user_id == user.id,  # type: ignore[arg-type]
@@ -207,10 +216,16 @@ async def list_shares(
     limit: int = 50,
     offset: int = 0,
 ) -> dict[str, object]:
+    from cubeplex.auth.dependencies import get_desktop_org_id
+
+    desktop_org_id = get_desktop_org_id()
     repo = ConversationShareRepository(session)
     items, total = await repo.list_by_creator(
         user.id, workspace_id=workspace_id, limit=limit, offset=offset
     )
+    if desktop_org_id is not None:
+        items = [s for s in items if s.org_id == desktop_org_id]
+        total = len(items)
     return {
         "items": [_serialize(s) for s in items],
         "total": total,
@@ -271,6 +286,19 @@ async def get_share(
 
     await _check_scope_access(share, user, session)
 
+    from cubeplex.auth.dependencies import get_desktop_org_id
+
+    desktop_org_id = get_desktop_org_id()
+    if (
+        share.scope == ShareScope.org
+        and desktop_org_id is not None
+        and share.org_id != desktop_org_id
+    ):
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "Desktop session is scoped to a different organization",
+        )
+
     # Legacy snapshots (created before the build_snapshot fix) still hold the
     # dispatcher form; unwrap on read so old share links don't render
     # mismatched cards. Newer snapshots are already unwrapped — the helper
@@ -294,7 +322,17 @@ async def revoke_share(
     user: Annotated[User, Depends(current_active_user)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> dict[str, object]:
+    from cubeplex.auth.dependencies import get_desktop_org_id
+
+    desktop_org_id = get_desktop_org_id()
     repo = ConversationShareRepository(session)
+    if desktop_org_id is not None:
+        existing_check = await repo.get_active(share_id)
+        if existing_check is not None and existing_check.org_id != desktop_org_id:
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN,
+                "Desktop session is scoped to a different organization",
+            )
     share = await repo.revoke(share_id, user.id)
     if share is not None:
         return _serialize(share)
@@ -338,6 +376,19 @@ async def get_share_artifact(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Share not found")
 
     await _check_scope_access(share, user, session)
+
+    from cubeplex.auth.dependencies import get_desktop_org_id
+
+    desktop_org_id = get_desktop_org_id()
+    if (
+        share.scope == ShareScope.org
+        and desktop_org_id is not None
+        and share.org_id != desktop_org_id
+    ):
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "Desktop session is scoped to a different organization",
+        )
 
     key = f"shares/{share_id}/artifacts/{artifact_id}/v{version}/{file_path}"
     store = get_objectstore_client()
