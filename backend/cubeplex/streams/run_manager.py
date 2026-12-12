@@ -4457,18 +4457,13 @@ class RunManager:
             except Exception as _exc:
                 logger.warning("load_skill unavailable for cubeloop run: {}", _exc)
 
-        # view_images — per-request DI: objectstore + LLM capabilities.
-        # Must come after memory tools and load_skill to preserve the
-        # cache-prefix tool order.
+        # Compute model input capabilities once so view_images and desktop
+        # screenshot tools share the same primary + fallback capability view.
+        _llm_capabilities = None
         try:
             from cubeplex.llm.capabilities import LLMCapabilities
             from cubeplex.llm.config import LLMConfig
-            from cubeplex.objectstore import get_objectstore_client
-            from cubeplex.tools.builtin.view_images import make_view_images_tool
 
-            # LLMCapabilities reads providers + default/fallback refs off LLMConfig.
-            # Build a thin adapter from the snapshot so view_images sees the
-            # input modalities the full model chain (primary + fallbacks) supports.
             _fallback_refs: list[str] = []
             if isinstance(this_run_model, FallbackBoundModel):
                 _fallback_refs = [
@@ -4481,17 +4476,29 @@ class RunManager:
                     "providers": {slug: cfg.model_dump() for slug, cfg in snap.providers.items()},
                 }
             )
-            _builtin_tools.append(
-                make_view_images_tool(
-                    org_id=ctx.org_id,
-                    workspace_id=ctx.workspace_id,
-                    objectstore=get_objectstore_client(),
-                    capabilities=LLMCapabilities(_caps_cfg),
-                    sandbox=sandbox,
-                )
-            )
+            _llm_capabilities = LLMCapabilities(_caps_cfg)
         except Exception as _exc:
-            logger.warning("view_images unavailable for cubeloop run: {}", _exc)
+            logger.warning("LLMCapabilities unavailable for cubeloop run: {}", _exc)
+
+        # view_images — per-request DI: objectstore + LLM capabilities.
+        # Must come after memory tools and load_skill to preserve the
+        # cache-prefix tool order.
+        if _llm_capabilities is not None:
+            try:
+                from cubeplex.objectstore import get_objectstore_client
+                from cubeplex.tools.builtin.view_images import make_view_images_tool
+
+                _builtin_tools.append(
+                    make_view_images_tool(
+                        org_id=ctx.org_id,
+                        workspace_id=ctx.workspace_id,
+                        objectstore=get_objectstore_client(),
+                        capabilities=_llm_capabilities,
+                        sandbox=sandbox,
+                    )
+                )
+            except Exception as _exc:
+                logger.warning("view_images unavailable for cubeloop run: {}", _exc)
 
         # show_widget — UI-only tool; no DI. Fixed position in the builtin tool
         # order to keep the prompt-cache prefix stable.
@@ -4515,6 +4522,7 @@ class RunManager:
                         device_id=ctx.execution_device_id,
                         run_id=run_id,
                         conversation_id=conversation_id,
+                        capabilities=_llm_capabilities,
                     )
                 )
 
