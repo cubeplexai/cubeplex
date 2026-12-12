@@ -199,8 +199,7 @@ export class FsRunner {
       }
 
       case 'write_bytes': {
-        const decision = this.assertPath(rawPath, 'L1')
-        const canonical = decision.canonicalPath
+        let decision = this.assertPath(rawPath, 'L1')
         const contentB64 = String(params.content_b64 ?? '')
         const buf = Buffer.from(contentB64, 'base64')
         if (buf.length > DEFAULT_MAX_BINARY_BYTES) {
@@ -217,13 +216,19 @@ export class FsRunner {
             riskLevel: 'L1',
             namespace: 'fs',
             method: 'write_bytes',
-            target: canonical,
-            summary: `Write ${buf.length} bytes to ${canonical}`,
+            target: decision.canonicalPath,
+            summary: `Write ${buf.length} bytes to ${decision.canonicalPath}`,
           })
           if (!approved) {
             throw new BridgeRpcError('PERMISSION_DENIED', 'User denied local file write')
           }
+          if (this.policy.isKillSwitchActive()) {
+            throw new BridgeRpcError('USER_ABORTED', 'Aborted by user kill switch')
+          }
+          // Re-validate path after approval in case roots or parent symlinks changed.
+          decision = this.assertPath(rawPath, 'L1')
         }
+        const canonical = decision.canonicalPath
         try {
           await fs.mkdir(path.dirname(canonical), { recursive: true })
           await this.ensureNotSymlink(canonical)

@@ -130,7 +130,13 @@ export class BridgeWsClient {
     if (this.stopped || myGen !== this.connectGen) return
     const info = await this.opts.getConnectionInfo()
     if (!info || this.stopped || myGen !== this.connectGen) {
-      if (myGen === this.connectGen) this.setStatus('disconnected')
+      if (myGen === this.connectGen) {
+        this.setStatus('disconnected')
+        // Transient offline / 5xx refresh returns null while !this.stopped; retry with backoff.
+        if (!this.stopped) {
+          this.scheduleReconnect(myGen)
+        }
+      }
       return
     }
 

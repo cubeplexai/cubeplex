@@ -90,7 +90,10 @@ export function resolveCanonicalPath(targetPath: string, hops = 0): string {
         const lst = fs.lstatSync(cursor)
         if (lst.isSymbolicLink()) {
           const linkTarget = fs.readlinkSync(cursor)
-          const resolvedLink = path.resolve(path.dirname(cursor), linkTarget)
+          const linkBase = path.isAbsolute(linkTarget) ? '' : fs.realpathSync(path.dirname(cursor))
+          const resolvedLink = path.isAbsolute(linkTarget)
+            ? path.resolve(linkTarget)
+            : path.resolve(linkBase, linkTarget)
           const next = trailing.length > 0 ? path.join(resolvedLink, ...trailing) : resolvedLink
           return resolveCanonicalPath(next, hops + 1)
         }

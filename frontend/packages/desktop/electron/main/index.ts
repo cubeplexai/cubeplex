@@ -132,16 +132,19 @@ async function bootstrap(): Promise<void> {
     target: string
     summary: string
   }): Promise<boolean> => {
+    const allowTrustL1 = req.riskLevel === 'L1' && policy.getApprovalMode() === 'ask'
     const res = await dialog.showMessageBox({
       type: 'question',
-      buttons: ['Deny', 'Approve Once', 'Trust Session (L1)'],
+      buttons: allowTrustL1
+        ? ['Deny', 'Approve Once', 'Trust Session (L1)']
+        : ['Deny', 'Approve Once'],
       defaultId: 0,
       cancelId: 0,
       title: `CubePlex Local Action (${req.riskLevel})`,
       message: `Allow CubePlex agent to run ${req.namespace}.${req.method}?`,
       detail: req.summary,
     })
-    if (res.response === 2) {
+    if (allowTrustL1 && res.response === 2) {
       policy.setApprovalMode('trust_session')
       emitBridgeState()
       return true
