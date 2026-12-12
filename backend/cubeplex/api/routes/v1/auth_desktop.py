@@ -248,11 +248,14 @@ async def refresh_desktop_token(
     ):
         # Persist revocation on replay/revoked-device/inactive-user before returning 401.
         await session.commit()
-        if result.status == "reused" and result.device is not None:
+        if result.status in {"reused", "revoked"} and result.session is not None:
             bridge_router = getattr(request.app.state, "desktop_device_router", None)
             if bridge_router is not None:
-                await bridge_router.mark_offline(result.device.id)
-                await bridge_router.disconnect_device(result.device.id, reason="refresh_reused")
+                await bridge_router.mark_offline(result.session.device_id)
+                await bridge_router.disconnect_device(
+                    result.session.device_id,
+                    reason="refresh_reused" if result.status == "reused" else "session_revoked",
+                )
         detail = (
             "Refresh token reuse detected; session revoked"
             if result.status == "reused"

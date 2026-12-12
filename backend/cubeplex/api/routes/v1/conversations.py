@@ -1724,30 +1724,6 @@ async def send_message(
     except ValueError as exc:
         raise InvalidInputError(message=str(exc)) from exc
 
-    # Persist sticky execution preference ONLY after conversation access &
-    # admission succeed. Turns that omit execution_target_type default to
-    # cloud_sandbox and reset the sticky pointer so HITL resume stays aligned.
-    from sqlalchemy import update as _sa_update
-
-    sticky_target: Literal["cloud_sandbox", "desktop_device"] = (
-        effective_target_type or "cloud_sandbox"
-    )
-    sticky_device_id = effective_device_id if sticky_target == "desktop_device" else None
-    async with async_session_maker() as _pref_session:
-        await _pref_session.execute(
-            _sa_update(Conversation)
-            .where(
-                Conversation.id == conversation_id,  # type: ignore[arg-type]
-                Conversation.org_id == ctx.org_id,  # type: ignore[arg-type]
-                Conversation.workspace_id == ctx.workspace_id,  # type: ignore[arg-type]
-            )
-            .values(
-                last_execution_target_type=sticky_target,
-                last_execution_device_id=sticky_device_id,
-            )
-        )
-        await _pref_session.commit()
-
     (
         _topic_id,
         _is_group_chat,
@@ -1792,6 +1768,30 @@ async def send_message(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),
         ) from exc
+
+    # Persist sticky execution preference ONLY after start_run succeeds so
+    # 409 active-run / paused-HITL rejections never clobber an in-flight turn's
+    # HITL resume target.
+    from sqlalchemy import update as _sa_update
+
+    sticky_target: Literal["cloud_sandbox", "desktop_device"] = (
+        effective_target_type or "cloud_sandbox"
+    )
+    sticky_device_id = effective_device_id if sticky_target == "desktop_device" else None
+    async with async_session_maker() as _pref_session:
+        await _pref_session.execute(
+            _sa_update(Conversation)
+            .where(
+                Conversation.id == conversation_id,  # type: ignore[arg-type]
+                Conversation.org_id == ctx.org_id,  # type: ignore[arg-type]
+                Conversation.workspace_id == ctx.workspace_id,  # type: ignore[arg-type]
+            )
+            .values(
+                last_execution_target_type=sticky_target,
+                last_execution_device_id=sticky_device_id,
+            )
+        )
+        await _pref_session.commit()
 
     accept = raw_request.headers.get("accept", "")
     if "text/event-stream" in accept:
