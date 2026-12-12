@@ -1,6 +1,7 @@
+import { constants as fsConstants } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import type { PolicyEngine } from './policyEngine'
+import type { PolicyDecision, PolicyEngine } from './policyEngine'
 
 const DEFAULT_MAX_TEXT_BYTES = 2 * 1024 * 1024
 const DEFAULT_MAX_BINARY_BYTES = 10 * 1024 * 1024
@@ -22,12 +23,30 @@ export interface ChangedFileEntry {
   updatedAt: string
 }
 
+export type ApprovalCallback = (req: {
+  riskLevel: 'L1' | 'L2'
+  namespace: 'fs' | 'shell'
+  method: string
+  target: string
+  summary: string
+}) => Promise<boolean>
+
 export class FsRunner {
   private readonly policy: PolicyEngine
+  private readonly onChangedFilesUpdated?: () => void
+  private readonly requestApproval?: ApprovalCallback
   private changedFiles: ChangedFileEntry[] = []
 
-  constructor(policy: PolicyEngine) {
+  constructor(
+    policy: PolicyEngine,
+    opts?: {
+      onChangedFilesUpdated?: () => void
+      requestApproval?: ApprovalCallback
+    },
+  ) {
     this.policy = policy
+    this.onChangedFilesUpdated = opts?.onChangedFilesUpdated
+    this.requestApproval = opts?.requestApproval
   }
 
   getChangedFiles(): ChangedFileEntry[] {
@@ -36,6 +55,7 @@ export class FsRunner {
 
   clearChangedFiles(): void {
     this.changedFiles = []
+    this.onChangedFilesUpdated?.()
   }
 
   private recordChangedFile(canonicalPath: string): void {
@@ -43,9 +63,13 @@ export class FsRunner {
       { path: canonicalPath, updatedAt: new Date().toISOString() },
       ...this.changedFiles.filter((f) => f.path !== canonicalPath),
     ].slice(0, MAX_CHANGED_FILES)
+    this.onChangedFilesUpdated?.()
   }
 
-  private assertPath(rawPath: string, risk: 'L0' | 'L1'): string {
+  private assertPath(
+    rawPath: string,
+    risk: 'L0' | 'L1',
+  ): PolicyDecision & { canonicalPath: string } {
     const decision = this.policy.evaluatePath(rawPath, risk)
     if (!decision.allowed || !decision.canonicalPath) {
       throw new BridgeRpcError(
@@ -53,14 +77,28 @@ export class FsRunner {
         decision.reason ?? 'Path denied by local policy',
       )
     }
-    return decision.canonicalPath
+    return decision as PolicyDecision & { canonicalPath: string }
+  }
+
+  private async ensureNotSymlink(filePath: string): Promise<void> {
+    try {
+      const lst = await fs.lstat(filePath)
+      if (lst.isSymbolicLink()) {
+        throw new BridgeRpcError('PATH_OUT_OF_SCOPE', 'Direct symlink write/read is not allowed')
+      }
+    } catch (err) {
+      if (err instanceof BridgeRpcError) throw err
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw this.mapFsError(err)
+      }
+    }
   }
 
   async handle(method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
     const rawPath = String(params.path ?? '')
     switch (method) {
       case 'list_dir': {
-        const canonical = this.assertPath(rawPath || '.', 'L0')
+        const { canonicalPath: canonical } = this.assertPath(rawPath || '.', 'L0')
         let dirents
         try {
           dirents = await fs.readdir(canonical, { withFileTypes: true })
@@ -70,6 +108,12 @@ export class FsRunner {
         const entries = []
         for (const d of dirents) {
           const full = path.join(canonical, d.name)
+          // Re-validate symlinks against PolicyEngine so list_dir never leaks
+          // metadata for targets outside authorized roots or in sensitive paths.
+          if (d.isSymbolicLink()) {
+            const linkDecision = this.policy.evaluatePath(full, 'L0')
+            if (!linkDecision.allowed) continue
+          }
           try {
             const st = await fs.stat(full)
             entries.push({
@@ -87,7 +131,7 @@ export class FsRunner {
       }
 
       case 'stat_file': {
-        const canonical = this.assertPath(rawPath, 'L0')
+        const { canonicalPath: canonical } = this.assertPath(rawPath, 'L0')
         try {
           const st = await fs.stat(canonical)
           return {
@@ -103,21 +147,27 @@ export class FsRunner {
       }
 
       case 'read_text': {
-        const canonical = this.assertPath(rawPath, 'L0')
+        const { canonicalPath: canonical } = this.assertPath(rawPath, 'L0')
         const maxBytes =
           typeof params.max_bytes === 'number' && params.max_bytes > 0
             ? Math.min(params.max_bytes, DEFAULT_MAX_BINARY_BYTES)
             : DEFAULT_MAX_TEXT_BYTES
         try {
-          const st = await fs.stat(canonical)
-          if (st.size > maxBytes) {
-            throw new BridgeRpcError(
-              'FILE_TOO_LARGE',
-              `File exceeds max_bytes limit (${st.size} > ${maxBytes})`,
-            )
+          await this.ensureNotSymlink(canonical)
+          const fh = await fs.open(canonical, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0))
+          try {
+            const st = await fh.stat()
+            if (st.size > maxBytes) {
+              throw new BridgeRpcError(
+                'FILE_TOO_LARGE',
+                `File exceeds max_bytes limit (${st.size} > ${maxBytes})`,
+              )
+            }
+            const content = await fh.readFile({ encoding: 'utf-8' })
+            return { content }
+          } finally {
+            await fh.close()
           }
-          const content = await fs.readFile(canonical, 'utf-8')
-          return { content }
         } catch (err) {
           if (err instanceof BridgeRpcError) throw err
           throw this.mapFsError(err)
@@ -125,17 +175,23 @@ export class FsRunner {
       }
 
       case 'read_bytes': {
-        const canonical = this.assertPath(rawPath, 'L0')
+        const { canonicalPath: canonical } = this.assertPath(rawPath, 'L0')
         try {
-          const st = await fs.stat(canonical)
-          if (st.size > DEFAULT_MAX_BINARY_BYTES) {
-            throw new BridgeRpcError(
-              'FILE_TOO_LARGE',
-              `File exceeds binary transfer limit (${st.size} > ${DEFAULT_MAX_BINARY_BYTES})`,
-            )
+          await this.ensureNotSymlink(canonical)
+          const fh = await fs.open(canonical, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0))
+          try {
+            const st = await fh.stat()
+            if (st.size > DEFAULT_MAX_BINARY_BYTES) {
+              throw new BridgeRpcError(
+                'FILE_TOO_LARGE',
+                `File exceeds binary transfer limit (${st.size} > ${DEFAULT_MAX_BINARY_BYTES})`,
+              )
+            }
+            const buf = await fh.readFile()
+            return { content_b64: buf.toString('base64') }
+          } finally {
+            await fh.close()
           }
-          const buf = await fs.readFile(canonical)
-          return { content_b64: buf.toString('base64') }
         } catch (err) {
           if (err instanceof BridgeRpcError) throw err
           throw this.mapFsError(err)
@@ -143,18 +199,49 @@ export class FsRunner {
       }
 
       case 'write_bytes': {
-        const canonical = this.assertPath(rawPath, 'L1')
+        const decision = this.assertPath(rawPath, 'L1')
+        const canonical = decision.canonicalPath
         const contentB64 = String(params.content_b64 ?? '')
         const buf = Buffer.from(contentB64, 'base64')
         if (buf.length > DEFAULT_MAX_BINARY_BYTES) {
           throw new BridgeRpcError('FILE_TOO_LARGE', 'Payload exceeds binary write limit')
         }
+        if (decision.requiresApproval) {
+          if (!this.requestApproval) {
+            throw new BridgeRpcError(
+              'PERMISSION_DENIED',
+              'User approval is required for local file writes in current approval mode',
+            )
+          }
+          const approved = await this.requestApproval({
+            riskLevel: 'L1',
+            namespace: 'fs',
+            method: 'write_bytes',
+            target: canonical,
+            summary: `Write ${buf.length} bytes to ${canonical}`,
+          })
+          if (!approved) {
+            throw new BridgeRpcError('PERMISSION_DENIED', 'User denied local file write')
+          }
+        }
         try {
           await fs.mkdir(path.dirname(canonical), { recursive: true })
-          await fs.writeFile(canonical, buf)
+          await this.ensureNotSymlink(canonical)
+          const flags =
+            fsConstants.O_WRONLY |
+            fsConstants.O_CREAT |
+            fsConstants.O_TRUNC |
+            (fsConstants.O_NOFOLLOW ?? 0)
+          const fh = await fs.open(canonical, flags, 0o644)
+          try {
+            await fh.writeFile(buf)
+          } finally {
+            await fh.close()
+          }
           this.recordChangedFile(canonical)
           return { written: buf.length, path: canonical }
         } catch (err) {
+          if (err instanceof BridgeRpcError) throw err
           throw this.mapFsError(err)
         }
       }
@@ -169,7 +256,7 @@ export class FsRunner {
     if (code === 'ENOENT') {
       return new BridgeRpcError('FILE_NOT_FOUND', 'File or directory not found')
     }
-    if (code === 'EACCES' || code === 'EPERM') {
+    if (code === 'EACCES' || code === 'EPERM' || code === 'ELOOP') {
       return new BridgeRpcError('PERMISSION_DENIED', 'OS denied file access')
     }
     return new BridgeRpcError(

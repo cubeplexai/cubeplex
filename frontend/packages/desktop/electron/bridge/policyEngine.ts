@@ -24,6 +24,8 @@ export interface PolicyDecision {
   reason?: string
 }
 
+const VALID_APPROVAL_MODES = new Set<ApprovalMode>(['ask', 'trust_session', 'full_auto'])
+
 const SENSITIVE_RELATIVE_SEGMENTS: string[][] = [
   ['.ssh'],
   ['.aws'],
@@ -43,7 +45,16 @@ const SENSITIVE_RELATIVE_SEGMENTS: string[][] = [
   ['appdata', 'roaming', 'mozilla', 'firefox'],
 ]
 
-const SENSITIVE_SYSTEM_PREFIXES = ['/etc/shadow', '/etc/sudoers', '/private/etc/shadow']
+const SENSITIVE_SYSTEM_PREFIXES = [
+  '/etc/shadow',
+  '/etc/sudoers',
+  '/etc/sudoers.d',
+  '/private/etc/shadow',
+  '/private/etc/sudoers',
+  '/private/etc/sudoers.d',
+]
+
+const MAX_SYMLINK_HOPS = 40
 
 function normalizeForComparison(p: string, platform: NodeJS.Platform): string {
   const resolved = path.resolve(p)
@@ -58,28 +69,40 @@ function isContainedIn(child: string, parent: string, platform: NodeJS.Platform)
 }
 
 /**
- * Resolve symlinks for an existing path OR for the nearest existing ancestor
- * when the target file does not exist yet (e.g. creating a new file).
+ * Resolve symlinks for both existing paths AND dangling symlinks (whose target
+ * does not exist yet), so `fs.write_bytes` cannot escape an authorized folder
+ * by writing through a dangling symlink.
  */
-export function resolveCanonicalPath(targetPath: string): string {
+export function resolveCanonicalPath(targetPath: string, hops = 0): string {
+  if (hops > MAX_SYMLINK_HOPS) {
+    throw new Error('Too many symbolic link hops')
+  }
   const abs = path.resolve(targetPath)
   try {
     return fs.realpathSync(abs)
   } catch {
+    // Walk up from `abs` checking lstat at each component so any dangling
+    // symlink (leaf or intermediate) is followed via readlinkSync.
     const trailing: string[] = []
     let cursor = abs
     while (true) {
-      const parent = path.dirname(cursor)
-      if (parent === cursor) {
-        return abs
-      }
-      trailing.unshift(path.basename(cursor))
-      cursor = parent
       try {
-        const realParent = fs.realpathSync(cursor)
-        return path.join(realParent, ...trailing)
+        const lst = fs.lstatSync(cursor)
+        if (lst.isSymbolicLink()) {
+          const linkTarget = fs.readlinkSync(cursor)
+          const resolvedLink = path.resolve(path.dirname(cursor), linkTarget)
+          const next = trailing.length > 0 ? path.join(resolvedLink, ...trailing) : resolvedLink
+          return resolveCanonicalPath(next, hops + 1)
+        }
+        const realExisting = fs.realpathSync(cursor)
+        return trailing.length > 0 ? path.join(realExisting, ...trailing) : realExisting
       } catch {
-        // Walk up until an existing ancestor is found.
+        const parent = path.dirname(cursor)
+        if (parent === cursor) {
+          return abs
+        }
+        trailing.unshift(path.basename(cursor))
+        cursor = parent
       }
     }
   }
@@ -135,6 +158,9 @@ export class PolicyEngine {
   }
 
   setApprovalMode(mode: ApprovalMode): void {
+    if (!VALID_APPROVAL_MODES.has(mode)) {
+      throw new Error(`Invalid approval mode: ${String(mode)}`)
+    }
     this.approvalMode = mode
   }
 
@@ -171,6 +197,12 @@ export class PolicyEngine {
     const stat = fs.statSync(canonical)
     if (!stat.isDirectory()) {
       throw new Error('Authorized root must be a directory')
+    }
+    if (path.dirname(canonical) === canonical) {
+      throw new Error('Filesystem root cannot be authorized directly')
+    }
+    if (this.isSensitivePath(canonical)) {
+      throw new Error(`Sensitive directory cannot be authorized: ${canonical}`)
     }
     const existing = this.roots.find(
       (r) =>
@@ -256,14 +288,24 @@ export class PolicyEngine {
       }
     }
 
-    // Resolve relative paths against the first authorized root if available.
     const candidate = path.isAbsolute(rawPath)
       ? rawPath
       : this.roots[0]
         ? path.resolve(this.roots[0].path, rawPath)
         : path.resolve(rawPath)
 
-    const canonical = resolveCanonicalPath(candidate)
+    let canonical: string
+    try {
+      canonical = resolveCanonicalPath(candidate)
+    } catch {
+      return {
+        allowed: false,
+        requiresApproval: false,
+        riskLevel,
+        denyCode: 'INVALID_PATH',
+        reason: 'Unable to resolve canonical path',
+      }
+    }
 
     if (this.isSensitivePath(canonical)) {
       return {

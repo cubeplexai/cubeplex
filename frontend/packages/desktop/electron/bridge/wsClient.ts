@@ -30,6 +30,8 @@ export class BridgeWsClient {
   private ws: WebSocket | null = null
   private status: BridgeConnectionStatus = 'disconnected'
   private stopped = true
+  private connectGen = 0
+  private missedPongs = 0
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null
   private backoffMs = INITIAL_BACKOFF_MS
@@ -53,19 +55,22 @@ export class BridgeWsClient {
     if (!this.stopped) return
     this.stopped = false
     this.backoffMs = INITIAL_BACKOFF_MS
-    void this.connect()
+    this.connectGen += 1
+    void this.connect(this.connectGen)
   }
 
   stop(): void {
     this.stopped = true
+    this.connectGen += 1
     this.clearTimers()
     if (this.ws) {
+      const old = this.ws
+      this.ws = null
       try {
-        this.ws.close(1000, 'Client stopping')
+        old.close(1000, 'Client stopping')
       } catch {
         // ignore
       }
-      this.ws = null
     }
     this.setStatus('disconnected')
   }
@@ -109,25 +114,39 @@ export class BridgeWsClient {
     }
   }
 
-  private scheduleReconnect(): void {
-    if (this.stopped || this.reconnectTimer) return
+  private scheduleReconnect(expectedGen: number): void {
+    if (this.stopped || expectedGen !== this.connectGen || this.reconnectTimer) return
     const delay = this.backoffMs
     this.backoffMs = Math.min(this.backoffMs * 2, MAX_BACKOFF_MS)
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null
-      void this.connect()
+      if (!this.stopped && expectedGen === this.connectGen) {
+        void this.connect(expectedGen)
+      }
     }, delay)
   }
 
-  private async connect(): Promise<void> {
-    if (this.stopped) return
+  private async connect(myGen: number): Promise<void> {
+    if (this.stopped || myGen !== this.connectGen) return
     const info = await this.opts.getConnectionInfo()
-    if (!info || this.stopped) {
-      this.setStatus('disconnected')
+    if (!info || this.stopped || myGen !== this.connectGen) {
+      if (myGen === this.connectGen) this.setStatus('disconnected')
       return
     }
 
+    // Close any prior socket before replacing this.ws to prevent leaks.
+    if (this.ws) {
+      const prior = this.ws
+      this.ws = null
+      try {
+        prior.terminate()
+      } catch {
+        // ignore
+      }
+    }
+
     this.setStatus('connecting')
+    this.missedPongs = 0
     const wsUrl = `${info.baseUrl.replace(/^http/i, 'ws').replace(/\/+$/, '')}/api/v1/desktop/bridge/ws`
     const ws = new WebSocket(wsUrl, {
       headers: { Authorization: `Bearer ${info.accessToken}` },
@@ -135,8 +154,12 @@ export class BridgeWsClient {
     this.ws = ws
 
     ws.on('open', () => {
-      if (this.ws !== ws) return
+      if (this.ws !== ws || myGen !== this.connectGen) {
+        ws.terminate()
+        return
+      }
       this.backoffMs = INITIAL_BACKOFF_MS
+      this.missedPongs = 0
       this.setStatus('connected')
       this.sendJson({
         type: 'hello',
@@ -148,21 +171,31 @@ export class BridgeWsClient {
         authorized_roots: this.opts.policy.listRootMetadata(),
       })
       this.heartbeatTimer = setInterval(() => {
+        if (this.ws !== ws || myGen !== this.connectGen) return
+        if (this.missedPongs >= 2) {
+          ws.terminate()
+          return
+        }
+        this.missedPongs += 1
         this.sendJson({ type: 'ping', ts: Math.floor(Date.now() / 1000) })
       }, HEARTBEAT_MS)
     })
 
     ws.on('message', (raw: WebSocket.RawData) => {
-      if (this.ws !== ws) return
+      if (this.ws !== ws || myGen !== this.connectGen) return
       let frame: Record<string, unknown>
       try {
         frame = JSON.parse(raw.toString('utf-8')) as Record<string, unknown>
       } catch {
         return
       }
+      this.missedPongs = 0
       const type = frame.type
       if (type === 'ping') {
         this.sendJson({ type: 'pong', ts: frame.ts ?? null })
+        return
+      }
+      if (type === 'pong') {
         return
       }
       if (type === 'rpc.cancel' && typeof frame.request_id === 'string') {
@@ -179,17 +212,22 @@ export class BridgeWsClient {
       this.ws = null
       this.clearTimers()
       this.setStatus('disconnected')
-      // Permanent auth/revocation rejections stop auto-reconnect.
+      if (this.stopped || myGen !== this.connectGen) return
+      // Permanent revocation/mismatch stops auto-reconnect.
       if (code === 4001 || code === 4403) {
         return
       }
       if (code === 4401) {
-        void this.opts.refreshAccessToken().then((ok) => {
-          if (ok && !this.stopped) this.scheduleReconnect()
+        void this.opts.refreshAccessToken().then(() => {
+          // If auth.onAuthChanged already restarted or stopped the client, myGen
+          // will have incremented and scheduleReconnect is a safe no-op.
+          if (!this.stopped && myGen === this.connectGen) {
+            this.scheduleReconnect(myGen)
+          }
         })
         return
       }
-      this.scheduleReconnect()
+      this.scheduleReconnect(myGen)
     })
 
     ws.on('error', () => {

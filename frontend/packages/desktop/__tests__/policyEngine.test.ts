@@ -54,6 +54,16 @@ describe('PolicyEngine, FsRunner & ShellRunner', () => {
     expect(symlinkEscape.allowed).toBe(false)
     expect(symlinkEscape.denyCode).toBe('PATH_OUT_OF_SCOPE')
 
+    // Dangling symlink pointing to a non-existent file outside root is also blocked.
+    const danglingLink = path.join(workspace, 'dangling-out.txt')
+    fs.symlinkSync(path.join(outside, 'created-via-dangling.txt'), danglingLink)
+    const danglingDecision = engine.evaluatePath(danglingLink, 'L1')
+    expect(danglingDecision.allowed).toBe(false)
+    expect(danglingDecision.denyCode).toBe('PATH_OUT_OF_SCOPE')
+
+    // Sensitive directories cannot be added as authorized roots.
+    expect(() => engine.addRoot(sshDir)).toThrow(/Sensitive directory/i)
+
     const validFile = engine.evaluatePath(path.join(workspace, 'src', 'index.ts'), 'L1')
     expect(validFile.allowed).toBe(true)
     expect(validFile.requiresApproval).toBe(false)
@@ -81,17 +91,34 @@ describe('PolicyEngine, FsRunner & ShellRunner', () => {
     expect(engine.evaluateShell(workspace).requiresApproval).toBe(false)
   })
 
-  it('supports bounded FS read/write and blocks operations while kill switch is active', async () => {
+  it('supports bounded FS read/write, enforces approval gating, and blocks on kill switch', async () => {
     const workspace = makeTempDir('cubeplex-fs-')
     const engine = new PolicyEngine({ homeDir: makeTempDir('cubeplex-h-') })
     engine.addRoot(workspace)
-    const runner = new FsRunner(engine)
+    let changedNotified = 0
+    let approve = false
+    const runner = new FsRunner(engine, {
+      onChangedFilesUpdated: () => {
+        changedNotified += 1
+      },
+      requestApproval: async () => approve,
+    })
 
     const filePath = path.join(workspace, 'hello.txt')
+    // In default 'ask' mode, denied approval blocks write_bytes.
+    await expect(
+      runner.handle('write_bytes', {
+        path: filePath,
+        content_b64: Buffer.from('blocked').toString('base64'),
+      }),
+    ).rejects.toThrow(/denied/i)
+
+    approve = true
     await runner.handle('write_bytes', {
       path: filePath,
       content_b64: Buffer.from('hello desktop').toString('base64'),
     })
+    expect(changedNotified).toBe(1)
     expect(runner.getChangedFiles()[0]?.path).toBe(fs.realpathSync(filePath))
 
     const readRes = await runner.handle('read_text', { path: filePath })
@@ -105,18 +132,27 @@ describe('PolicyEngine, FsRunner & ShellRunner', () => {
     expect(readAgain.content).toBe('hello desktop')
   })
 
-  it('terminates running shell commands promptly when killAll is triggered', async () => {
+  it('sanitizes shell envs, handles cancel, and terminates on killAll', async () => {
     const workspace = makeTempDir('cubeplex-sh-')
     const engine = new PolicyEngine({ homeDir: makeTempDir('cubeplex-h-') })
     engine.addRoot(workspace)
+    engine.setApprovalMode('full_auto')
     const shellRunner = new ShellRunner(engine)
 
     const ok = await shellRunner.execute('req-ok', {
-      command: 'echo cubeplex-local',
+      command: 'echo "$SAFE_VAR|$LD_PRELOAD"',
+      cwd: workspace,
+      envs: { SAFE_VAR: 'cubeplex-local', LD_PRELOAD: '/tmp/evil.so' },
+    })
+    expect(String(ok.output).trim()).toBe('cubeplex-local|')
+    expect(ok.exit_code).toBe(0)
+
+    const cancelPromise = shellRunner.execute('req-cancel', {
+      command: 'sleep 30',
       cwd: workspace,
     })
-    expect(String(ok.output)).toContain('cubeplex-local')
-    expect(ok.exit_code).toBe(0)
+    setTimeout(() => shellRunner.cancel('req-cancel'), 60)
+    await expect(cancelPromise).rejects.toThrow(/cancelled/i)
 
     const start = Date.now()
     const longPromise = shellRunner.execute('req-sleep', {

@@ -1,9 +1,44 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { BridgeRpcError } from './fsRunner'
+import { BridgeRpcError, type ApprovalCallback } from './fsRunner'
 import type { PolicyEngine } from './policyEngine'
 
 const MAX_OUTPUT_BYTES = 512 * 1024
 const DEFAULT_TIMEOUT_MS = 60_000
+
+const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
+const BLOCKED_ENV_KEYS = new Set([
+  'PATH',
+  'HOME',
+  'SHELL',
+  'ENV',
+  'BASH_ENV',
+  'ZDOTDIR',
+  'IFS',
+  'CDPATH',
+  'PS4',
+  'PROMPT_COMMAND',
+  'NODE_OPTIONS',
+  'ELECTRON_RUN_AS_NODE',
+  'PYTHONSTARTUP',
+  'PYTHONPATH',
+  'RUBYOPT',
+  'PERL5OPT',
+])
+
+function sanitizeExtraEnvs(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v !== 'string' || v.includes('\0')) continue
+    if (!ENV_KEY_RE.test(k)) continue
+    const upper = k.toUpperCase()
+    if (upper.startsWith('LD_') || upper.startsWith('DYLD_') || BLOCKED_ENV_KEYS.has(upper)) {
+      continue
+    }
+    out[k] = v
+  }
+  return out
+}
 
 function killProcessTree(child: ChildProcess): void {
   const pid = child.pid
@@ -12,7 +47,6 @@ function killProcessTree(child: ChildProcess): void {
     if (process.platform === 'win32') {
       spawn('taskkill', ['/T', '/F', '/PID', String(pid)], { stdio: 'ignore' })
     } else {
-      // Negative PID targets the entire detached process group on POSIX.
       process.kill(-pid, 'SIGKILL')
     }
   } catch {
@@ -24,26 +58,33 @@ function killProcessTree(child: ChildProcess): void {
   }
 }
 
+interface ActiveExecution {
+  child: ChildProcess
+  abort: (code: string, message: string) => void
+}
+
 export class ShellRunner {
   private readonly policy: PolicyEngine
-  private active = new Map<string, ChildProcess>()
+  private readonly requestApproval?: ApprovalCallback
+  private active = new Map<string, ActiveExecution>()
 
-  constructor(policy: PolicyEngine) {
+  constructor(policy: PolicyEngine, opts?: { requestApproval?: ApprovalCallback }) {
     this.policy = policy
+    this.requestApproval = opts?.requestApproval
   }
 
   cancel(requestId: string): void {
-    const child = this.active.get(requestId)
-    if (child) {
-      killProcessTree(child)
+    const entry = this.active.get(requestId)
+    if (entry) {
       this.active.delete(requestId)
+      entry.abort('RPC_CANCELLED', 'Command cancelled by caller')
     }
   }
 
   killAll(): void {
-    for (const [reqId, child] of this.active.entries()) {
-      killProcessTree(child)
+    for (const [reqId, entry] of this.active.entries()) {
       this.active.delete(reqId)
+      entry.abort('USER_ABORTED', 'Aborted by user kill switch')
     }
   }
 
@@ -67,17 +108,34 @@ export class ShellRunner {
       )
     }
 
+    if (decision.requiresApproval) {
+      if (!this.requestApproval) {
+        throw new BridgeRpcError(
+          'PERMISSION_DENIED',
+          'User approval is required for local shell commands in current approval mode',
+        )
+      }
+      const approved = await this.requestApproval({
+        riskLevel: 'L2',
+        namespace: 'shell',
+        method: 'execute',
+        target: decision.canonicalPath,
+        summary: `Run command in ${decision.canonicalPath}:\n${command}`,
+      })
+      if (!approved) {
+        throw new BridgeRpcError('PERMISSION_DENIED', 'User denied local shell execution')
+      }
+      if (this.policy.isKillSwitchActive()) {
+        throw new BridgeRpcError('USER_ABORTED', 'Aborted by user kill switch')
+      }
+    }
+
     const timeoutMs =
       typeof params.timeout_ms === 'number' && params.timeout_ms >= 1_000
         ? Math.min(params.timeout_ms, 595_000)
         : DEFAULT_TIMEOUT_MS
 
-    const extraEnvs: Record<string, string> = {}
-    if (params.envs && typeof params.envs === 'object') {
-      for (const [k, v] of Object.entries(params.envs as Record<string, unknown>)) {
-        if (typeof v === 'string') extraEnvs[k] = v
-      }
-    }
+    const extraEnvs = sanitizeExtraEnvs(params.envs)
 
     const shellBin = process.platform === 'win32' ? 'powershell.exe' : '/bin/sh'
     const shellArgs =
@@ -93,40 +151,46 @@ export class ShellRunner {
         stdio: ['ignore', 'pipe', 'pipe'],
       })
 
-      this.active.set(requestId, child)
       let output = ''
       let truncated = false
       let settled = false
 
-      const timer = setTimeout(() => {
+      const settleError = (code: string, message: string) => {
         if (settled) return
         settled = true
-        killProcessTree(child)
+        clearTimeout(timer)
         this.active.delete(requestId)
-        reject(new BridgeRpcError('RPC_TIMEOUT', `Command timed out after ${timeoutMs}ms`))
+        killProcessTree(child)
+        reject(new BridgeRpcError(code, message))
+      }
+
+      const timer = setTimeout(() => {
+        settleError('RPC_TIMEOUT', `Command timed out after ${timeoutMs}ms`)
       }, timeoutMs)
 
+      this.active.set(requestId, { child, abort: settleError })
+
       const appendChunk = (stream: 'stdout' | 'stderr', chunk: Buffer) => {
+        if (settled) return
         const text = chunk.toString('utf-8')
         if (output.length + text.length <= MAX_OUTPUT_BYTES) {
           output += text
+          onChunk?.(stream, text)
         } else if (!truncated) {
-          output += text.slice(0, Math.max(0, MAX_OUTPUT_BYTES - output.length))
-          output += '\n[output truncated]'
+          const remaining = Math.max(0, MAX_OUTPUT_BYTES - output.length)
+          const slice = text.slice(0, remaining)
+          output += slice + '\n[output truncated]'
           truncated = true
+          if (slice) onChunk?.(stream, slice)
+          onChunk?.(stream, '\n[output truncated]')
         }
-        onChunk?.(stream, text)
       }
 
       child.stdout?.on('data', (chunk: Buffer) => appendChunk('stdout', chunk))
       child.stderr?.on('data', (chunk: Buffer) => appendChunk('stderr', chunk))
 
       child.on('error', (err) => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        this.active.delete(requestId)
-        reject(new BridgeRpcError('INTERNAL_ERROR', err.message))
+        settleError('INTERNAL_ERROR', err.message)
       })
 
       child.on('close', (code) => {

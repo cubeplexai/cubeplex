@@ -122,8 +122,40 @@ async function bootstrap(): Promise<void> {
   let settings = loadSettings(dataDir)
   const profiles = new ProfileStore(dataDir)
   const policy = new PolicyEngine({ dataDir })
-  const fsRunner = new FsRunner(policy)
-  const shellRunner = new ShellRunner(policy)
+
+  let emitBridgeState = () => {}
+
+  const requestLocalApproval = async (req: {
+    riskLevel: 'L1' | 'L2'
+    namespace: 'fs' | 'shell'
+    method: string
+    target: string
+    summary: string
+  }): Promise<boolean> => {
+    const res = await dialog.showMessageBox({
+      type: 'question',
+      buttons: ['Deny', 'Approve Once', 'Trust Session (L1)'],
+      defaultId: 0,
+      cancelId: 0,
+      title: `CubePlex Local Action (${req.riskLevel})`,
+      message: `Allow CubePlex agent to run ${req.namespace}.${req.method}?`,
+      detail: req.summary,
+    })
+    if (res.response === 2) {
+      policy.setApprovalMode('trust_session')
+      emitBridgeState()
+      return true
+    }
+    return res.response === 1
+  }
+
+  const fsRunner = new FsRunner(policy, {
+    onChangedFilesUpdated: () => emitBridgeState(),
+    requestApproval: requestLocalApproval,
+  })
+  const shellRunner = new ShellRunner(policy, {
+    requestApproval: requestLocalApproval,
+  })
 
   const auth = new DesktopAuthManager({
     dataDir,
@@ -146,7 +178,7 @@ async function bootstrap(): Promise<void> {
     changedFiles: fsRunner.getChangedFiles(),
   })
 
-  const emitBridgeState = () => {
+  emitBridgeState = () => {
     sendToWindow('cubeplex:bridge-changed', buildBridgeSnapshot())
   }
 
@@ -226,12 +258,16 @@ async function bootstrap(): Promise<void> {
   })
   ipcMain.handle('cubeplex:profiles:switch', (_ev, profileId: string) => {
     profiles.switchActive(profileId)
-    sendToWindow('cubeplex:auth-changed', auth.getState(profileId))
+    const nextState = auth.getState(profileId)
+    sendToWindow('cubeplex:auth-changed', nextState)
+    syncBridgeWithAuth(nextState)
   })
   ipcMain.handle('cubeplex:profiles:remove', (_ev, profileId: string) => {
     profiles.remove(profileId)
     auth.clearProfile(profileId)
-    sendToWindow('cubeplex:auth-changed', auth.getState(profiles.list().activeProfileId))
+    const nextState = auth.getState(profiles.list().activeProfileId)
+    sendToWindow('cubeplex:auth-changed', nextState)
+    syncBridgeWithAuth(nextState)
   })
 
   ipcMain.handle('cubeplex:auth:get-state', () => auth.getState())
