@@ -13,7 +13,7 @@ import {
   type Message,
   type Workspace,
 } from '@cubeplex/core'
-import type { AuthState, DesktopSettings, ServerProfile } from '@shared/types'
+import type { AuthState, BridgeStateSnapshot, DesktopSettings, ServerProfile } from '@shared/types'
 import { createDesktopApiClient, getDesktopBridge } from './lib/desktopBridge'
 import { ServerLoginScreen } from './components/ServerLoginScreen'
 import { Sidebar } from './components/Sidebar'
@@ -47,6 +47,13 @@ export function App() {
   const [rightPanelOpen, setRightPanelOpen] = useState(false)
   const [rightPanelTab, setRightPanelTab] = useState<RightPanelTab>('environment')
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [bridgeState, setBridgeState] = useState<BridgeStateSnapshot>({
+    status: 'disconnected',
+    killSwitchActive: false,
+    approvalMode: 'ask',
+    roots: [],
+    changedFiles: [],
+  })
 
   const abortRef = useRef<AbortController | null>(null)
   const activeRunIdRef = useRef<string | null>(null)
@@ -81,11 +88,18 @@ export function App() {
 
   useEffect(() => {
     let active = true
-    void Promise.all([refreshProfiles(), bridge.auth.getState(), bridge.settings.get()])
-      .then(([, authState, desktopSettings]) => {
+    void Promise.all([
+      refreshProfiles(),
+      bridge.auth.getState(),
+      bridge.settings.get(),
+      bridge.bridge.getState(),
+    ])
+      .then(([, authState, desktopSettings, snap]) => {
         if (!active) return
         setAuth(authState)
         setSettings(desktopSettings)
+        setBridgeState(snap)
+        setApprovalMode(snap.approvalMode)
         setBootstrapError(null)
       })
       .catch((err: unknown) => {
@@ -94,7 +108,7 @@ export function App() {
           err instanceof Error ? err.message : 'Failed to initialize CubePlex Desktop',
         )
       })
-    const unsubscribe = bridge.auth.onAuthChanged((next) => {
+    const unsubAuth = bridge.auth.onAuthChanged((next) => {
       setAuth((prev) => {
         if (prev && (prev.profileId !== next.profileId || !next.authenticated)) {
           resetWorkbenchState()
@@ -102,9 +116,14 @@ export function App() {
         return next
       })
     })
+    const unsubBridge = bridge.bridge.onStateChanged((snap) => {
+      setBridgeState(snap)
+      setApprovalMode(snap.approvalMode)
+    })
     return () => {
       active = false
-      unsubscribe()
+      unsubAuth()
+      unsubBridge()
     }
   }, [bridge, refreshProfiles, resetWorkbenchState])
 
@@ -448,7 +467,10 @@ export function App() {
         executionTarget={executionTarget}
         onChangeExecutionTarget={setExecutionTarget}
         approvalMode={approvalMode}
-        onChangeApprovalMode={setApprovalMode}
+        onChangeApprovalMode={(mode) => {
+          setApprovalMode(mode)
+          void bridge.bridge.setApprovalMode(mode).catch(() => {})
+        }}
         hasLocalDevice={Boolean(auth.deviceId)}
         rightPanelOpen={rightPanelOpen}
         onToggleRightPanel={() => setRightPanelOpen((v) => !v)}
@@ -463,6 +485,14 @@ export function App() {
           onClose={() => setRightPanelOpen(false)}
           executionTarget={executionTarget}
           deviceId={auth.deviceId}
+          bridgeState={bridgeState}
+          onAddRoot={() => void bridge.bridge.addRootDialog().catch(() => {})}
+          onRemoveRoot={(id) => void bridge.bridge.removeRoot(id).catch(() => {})}
+          onRevealPath={(targetPath) =>
+            void bridge.shell.revealInFileManager(targetPath).catch(() => {})
+          }
+          onTriggerKillSwitch={() => void bridge.bridge.triggerKillSwitch().catch(() => {})}
+          onResumeKillSwitch={() => void bridge.bridge.resumeKillSwitch().catch(() => {})}
         />
       )}
 
