@@ -79,7 +79,7 @@ describe('Windows Desktop Support invariants', () => {
   })
 
   it('builds non-interactive PowerShell arguments with UTF-8 + LASTEXITCODE and strips dangerous Windows/CLR env keys', () => {
-    const args = buildWindowsShellArgs('Get-ChildItem')
+    const args = buildWindowsShellArgs('Get-ChildItem # trailing comment')
     expect(args.slice(0, 5)).toEqual([
       '-NoProfile',
       '-NonInteractive',
@@ -87,9 +87,17 @@ describe('Windows Desktop Support invariants', () => {
       'Bypass',
       '-Command',
     ])
-    expect(args[5]).toContain('[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)')
-    expect(args[5]).toContain('Get-ChildItem')
-    expect(args[5]).toContain('$LASTEXITCODE')
+    const lines = args[5].split('\n')
+    expect(lines).toContain('$__utf8 = [System.Text.UTF8Encoding]::new($false)')
+    expect(lines).toContain('$OutputEncoding = $__utf8')
+    expect(lines).toContain('try { [Console]::OutputEncoding = $__utf8 } catch {}')
+    expect(lines).toContain('Get-ChildItem # trailing comment')
+    expect(lines.indexOf('$__ok = $?')).toBeGreaterThan(
+      lines.indexOf('Get-ChildItem # trailing comment'),
+    )
+    expect(lines.indexOf('if (-not $__ok) { exit 1 }')).toBeGreaterThan(
+      lines.indexOf('if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }'),
+    )
 
     const sanitized = sanitizeExtraEnvs({
       SAFE_KEY: 'ok',

@@ -80,12 +80,14 @@ export function resolveWindowsSystemBinary(
 
 export function buildWindowsShellArgs(command: string): string[] {
   const wrapped = [
-    '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
-    '$OutputEncoding = [Console]::OutputEncoding',
+    '$__utf8 = [System.Text.UTF8Encoding]::new($false)',
+    '$OutputEncoding = $__utf8',
+    'try { [Console]::OutputEncoding = $__utf8 } catch {}',
     '$global:LASTEXITCODE = 0',
     command,
+    '$__ok = $?',
     'if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }',
-    'if (-not $?) { exit 1 }',
-  ].join('; ')
+    'if (-not $__ok) { exit 1 }',
+  ].join('\n')
   return ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', wrapped]
 }
