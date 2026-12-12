@@ -74,6 +74,17 @@ describe('PolicyEngine, FsRunner & ShellRunner', () => {
     const validFile = engine.evaluatePath(path.join(workspace, 'src', 'index.ts'), 'L1')
     expect(validFile.allowed).toBe(true)
     expect(validFile.requiresApproval).toBe(false)
+
+    // >40-hop dangling symlink chain ending in outside target must fail closed with INVALID_PATH.
+    const chainDir = path.join(workspace, 'chain')
+    fs.mkdirSync(chainDir, { recursive: true })
+    fs.symlinkSync(path.join(outside, 'dangling-chain-target.txt'), path.join(chainDir, 's45'))
+    for (let i = 44; i >= 0; i -= 1) {
+      fs.symlinkSync(path.join(chainDir, `s${i + 1}`), path.join(chainDir, `s${i}`))
+    }
+    const chainDecision = engine.evaluatePath(path.join(chainDir, 's0'), 'L0')
+    expect(chainDecision.allowed).toBe(false)
+    expect(chainDecision.denyCode).toBe('INVALID_PATH')
   })
 
   it('enforces L0/L1/L2 approval matrix across ask, trust_session, and full_auto', () => {

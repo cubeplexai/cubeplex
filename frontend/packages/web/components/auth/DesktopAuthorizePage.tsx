@@ -15,14 +15,14 @@ import {
 import { Button, buttonVariants } from '@/components/ui/button'
 
 const CODE_CHALLENGE_RE = /^[A-Za-z0-9_-]{43,128}$/
-const LOOPBACK_REDIRECT_RE = /^http:\/\/(127\.0\.0\.1|localhost):([0-9]{1,5})\/callback$/
+const LOOPBACK_REDIRECT_RE = /^http:\/\/127\.0\.0\.1:([0-9]{1,5})\/callback$/
 
 export function isValidDesktopRedirectUri(uri: string): boolean {
   if (uri === 'cubeplex://auth/callback') return true
   const match = LOOPBACK_REDIRECT_RE.exec(uri)
   if (!match) return false
-  const port = Number(match[2])
-  return Number.isInteger(port) && port >= 1 && port <= 65535
+  const port = Number(match[1])
+  return Number.isInteger(port) && port >= 1024 && port <= 65535
 }
 
 export function isSafeDesktopRedirectUrl(url: string): boolean {
