@@ -9,6 +9,7 @@ if the browser extension is temporarily disconnected.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import json
@@ -186,7 +187,18 @@ class _SelectArgs(BaseModel):
         return _validate_optional_tab_id(v)
 
 
-def _normalize_screenshot_result(result: dict[str, Any]) -> AgentToolResult:
+def _decode_and_resize_screenshot(cleaned_b64: str) -> bytes:
+    raw_bytes = base64.b64decode(cleaned_b64, validate=True)
+    if not raw_bytes:
+        raise ValueError("empty image bytes")
+    return resize_to_long_edge(
+        raw_bytes,
+        target=_SCREENSHOT_TARGET_LONG_EDGE,
+        jpeg_quality=_SCREENSHOT_JPEG_QUALITY,
+    )
+
+
+async def _normalize_screenshot_result(result: dict[str, Any]) -> AgentToolResult:
     raw_b64 = result.get("image_b64")
     if not isinstance(raw_b64, str) or not raw_b64.strip():
         return AgentToolResult(
@@ -208,14 +220,7 @@ def _normalize_screenshot_result(result: dict[str, Any]) -> AgentToolResult:
             is_error=True,
         )
     try:
-        raw_bytes = base64.b64decode(cleaned_b64, validate=True)
-        if not raw_bytes:
-            raise ValueError("empty image bytes")
-        normalized_jpeg = resize_to_long_edge(
-            raw_bytes,
-            target=_SCREENSHOT_TARGET_LONG_EDGE,
-            jpeg_quality=_SCREENSHOT_JPEG_QUALITY,
-        )
+        normalized_jpeg = await asyncio.to_thread(_decode_and_resize_screenshot, cleaned_b64)
     except (
         binascii.Error,
         ValueError,
@@ -237,7 +242,7 @@ def _normalize_screenshot_result(result: dict[str, Any]) -> AgentToolResult:
     return AgentToolResult(content=blocks)
 
 
-def _format_rpc_result(method: str, result: dict[str, Any]) -> AgentToolResult:
+async def _format_rpc_result(method: str, result: dict[str, Any]) -> AgentToolResult:
     if method == "snapshot":
         yaml_snapshot = result.get("yamlSnapshot")
         if not isinstance(yaml_snapshot, str):
@@ -250,7 +255,7 @@ def _format_rpc_result(method: str, result: dict[str, Any]) -> AgentToolResult:
         header = f"URL: {result.get('url', '')}\nTitle: {result.get('title', '')}\n\n"
         return AgentToolResult(content=[TextContent(text=header + yaml_snapshot)])
     if method == "screenshot":
-        return _normalize_screenshot_result(result)
+        return await _normalize_screenshot_result(result)
     return AgentToolResult(content=[TextContent(text=json.dumps(result, ensure_ascii=False))])
 
 
@@ -284,7 +289,7 @@ def make_desktop_browser_tools(
                 params={k: v for k, v in params.items() if v is not None},
                 timeout_ms=timeout_ms,
             )
-            return _format_rpc_result(method, res)
+            return await _format_rpc_result(method, res)
         except DesktopBridgeError as exc:
             return _format_bridge_error(exc)
         except Exception:
