@@ -972,3 +972,76 @@ async def test_validate_desktop_device_access_rejects_revoked_and_wrong_owner(
     await conv_mod._validate_desktop_device_access(
         device_id="ddev-ok", org_id="org-1", user_id="usr-1"
     )
+
+
+@pytest.mark.asyncio
+async def test_write_file_tool_uses_stat_file_not_execute_on_desktop_bridge() -> None:
+    from cubeplex.middleware.sandbox import _make_write_file_tool
+
+    class _RecordingRouter:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+            self.exists = False
+
+        async def call_rpc(self, device_id: str, **kwargs: Any) -> dict[str, Any]:
+            self.calls.append({"device_id": device_id, **kwargs})
+            if kwargs["namespace"] == "fs" and kwargs["method"] == "stat_file":
+                if not self.exists:
+                    raise DesktopBridgeError("FILE_NOT_FOUND", "missing")
+                return {
+                    "path": "/work/existing.txt",
+                    "name": "existing.txt",
+                    "is_dir": False,
+                    "size": 5,
+                }
+            return {"ok": True}
+
+    router = _RecordingRouter()
+    sandbox = DesktopBridgeSandbox(
+        router=router,  # type: ignore[arg-type]
+        device_id="ddev-1",
+        run_id="run-1",
+        conversation_id="conv-1",
+    )
+    tool = _make_write_file_tool(sandbox)
+
+    # New file: fs.stat_file returns FILE_NOT_FOUND -> uploads without ever calling shell.execute.
+    res = await tool.execute("tc-1", tool.parameters(file_path="/work/new.txt", content="hi"))
+    assert not res.is_error
+    assert [f"{c['namespace']}.{c['method']}" for c in router.calls] == [
+        "fs.stat_file",
+        "fs.write_bytes",
+    ]
+
+    # Existing file: fs.stat_file returns is_dir=False -> refuses overwrite without calling execute.
+    router.calls.clear()
+    router.exists = True
+    res2 = await tool.execute(
+        "tc-2", tool.parameters(file_path="/work/existing.txt", content="overwrite")
+    )
+    assert res2.is_error is True
+    assert [f"{c['namespace']}.{c['method']}" for c in router.calls] == ["fs.stat_file"]
+
+
+def test_protocol_frame_size_caps() -> None:
+    from pydantic import ValidationError
+
+    # > 128 authorized_roots rejected.
+    with pytest.raises(ValidationError):
+        parse_client_frame(
+            {
+                "type": "capabilities.update",
+                "authorized_roots": [{"id": f"r{i}", "label": f"Root {i}"} for i in range(129)],
+            }
+        )
+
+    # > 262_144 chars in rpc.chunk rejected.
+    with pytest.raises(ValidationError):
+        parse_client_frame(
+            {
+                "type": "rpc.chunk",
+                "request_id": "req-1",
+                "stream": "stdout",
+                "data": "x" * 262_145,
+            }
+        )
