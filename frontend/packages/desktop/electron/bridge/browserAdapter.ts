@@ -266,7 +266,7 @@ export class BrowserAdapter {
   async disconnectTab(tabId: string): Promise<void> {
     this.authorizedTabs.delete(tabId)
     for (const [reqId, entry] of this.pending.entries()) {
-      if (entry.tabId === tabId || (!entry.tabId && this.authorizedTabs.size === 0)) {
+      if (entry.tabId === tabId) {
         this.pending.delete(reqId)
         clearTimeout(entry.timer)
         entry.reject(new BridgeRpcError('USER_ABORTED', `Tab ${tabId} was disconnected`))

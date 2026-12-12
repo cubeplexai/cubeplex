@@ -2,6 +2,7 @@ const authorizedTabIds = new Set()
 let socket = null
 let keepaliveTimer = null
 let detachEpoch = 0
+let broadcastSeq = 0
 
 function isSafeBrowserUrl(raw, allowAboutBlank) {
   if (typeof raw !== 'string' || raw.trim().length === 0) return false
@@ -24,10 +25,12 @@ function stopKeepalive() {
 
 async function broadcastTabs() {
   if (!socket || socket.readyState !== WebSocket.OPEN) return
+  const seq = ++broadcastSeq
   const tabs = []
   for (const tabId of Array.from(authorizedTabIds)) {
     try {
       const tab = await chrome.tabs.get(tabId)
+      if (!authorizedTabIds.has(tabId)) continue
       tabs.push({
         tabId: String(tab.id),
         url: tab.url || '',
@@ -38,6 +41,7 @@ async function broadcastTabs() {
       authorizedTabIds.delete(tabId)
     }
   }
+  if (seq !== broadcastSeq) return
   if (socket && socket.readyState === WebSocket.OPEN) {
     socket.send(JSON.stringify({ type: 'tabs.update', tabs }))
   }
@@ -138,6 +142,15 @@ async function handleRpc(frame) {
 
     if (!Number.isInteger(tabId) || !authorizedTabIds.has(tabId)) {
       sendRpcError(requestId, 'TAB_NOT_AUTHORIZED', 'Tab is not authorized by user')
+      return
+    }
+
+    if (method !== 'navigate' && method !== 'screenshot' && method !== 'snapshot') {
+      sendRpcError(requestId, 'INVALID_PARAMS', `Unsupported browser method: ${String(method)}`)
+      return
+    }
+    if (method === 'navigate' && !isSafeBrowserUrl(params.url, false)) {
+      sendRpcError(requestId, 'PERMISSION_DENIED', 'Disallowed URL scheme for navigate')
       return
     }
 
