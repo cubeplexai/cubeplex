@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { uploadAttachment } from '../../src/api/attachments'
 import { createApiClient } from '../../src/api/client'
 import { authorizeDesktopClient, listDesktopDevices } from '../../src/api/desktopDevices'
 import { streamMessages } from '../../src/api/stream'
@@ -222,5 +223,74 @@ describe('ApiClient Bearer & multi-server mode', () => {
     expect(r1.status).toBe(200)
     expect(r2.status).toBe(200)
     expect(refreshAccessToken).toHaveBeenCalledTimes(1)
+  })
+
+  it('uploads attachments using baseUrl, Bearer auth, credentials omit, and 401 refresh retry', async () => {
+    let token = 'expired-upload-jwt'
+    const calls: Array<{ url: string; headers: Record<string, string>; withCredentials: boolean }> =
+      []
+
+    class FakeXHR {
+      status = 200
+      responseText = ''
+      withCredentials = true
+      upload: { onprogress: ((ev: ProgressEvent) => void) | null } = { onprogress: null }
+      onload: (() => void) | null = null
+      onerror: (() => void) | null = null
+      onabort: (() => void) | null = null
+      private _url = ''
+      private _headers: Record<string, string> = {}
+
+      open(_method: string, url: string) {
+        this._url = url
+      }
+      setRequestHeader(k: string, v: string) {
+        this._headers[k] = v
+      }
+      send() {
+        calls.push({
+          url: this._url,
+          headers: { ...this._headers },
+          withCredentials: this.withCredentials,
+        })
+        if (this._headers.Authorization === 'Bearer expired-upload-jwt') {
+          this.status = 401
+          this.responseText = JSON.stringify({ detail: 'Unauthorized' })
+        } else {
+          this.status = 200
+          this.responseText = JSON.stringify({ id: 'att-1', filename: 'a.txt' })
+        }
+        queueMicrotask(() => this.onload?.())
+      }
+      abort() {
+        this.onabort?.()
+      }
+    }
+
+    vi.stubGlobal('XMLHttpRequest', FakeXHR)
+
+    const refreshAccessToken = vi.fn(async () => {
+      token = 'fresh-upload-jwt'
+      return true
+    })
+    const client = createApiClient('https://selfhosted.example.com/', {
+      authMode: 'bearer',
+      getAccessToken: async () => token,
+      refreshAccessToken,
+    })
+    client.setWorkspaceId('ws-7')
+
+    const file = new File(['hello'], 'a.txt', { type: 'text/plain' })
+    const dto = await uploadAttachment(client, 'conv-9', file)
+
+    expect(dto.id).toBe('att-1')
+    expect(refreshAccessToken).toHaveBeenCalledTimes(1)
+    expect(calls).toHaveLength(2)
+    expect(calls[0].url).toBe(
+      'https://selfhosted.example.com/api/v1/ws/ws-7/conversations/conv-9/attachments',
+    )
+    expect(calls[0].withCredentials).toBe(false)
+    expect(calls[0].headers.Authorization).toBe('Bearer expired-upload-jwt')
+    expect(calls[1].headers.Authorization).toBe('Bearer fresh-upload-jwt')
   })
 })

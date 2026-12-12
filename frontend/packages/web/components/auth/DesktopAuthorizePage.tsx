@@ -34,16 +34,41 @@ export function isSafeDesktopRedirectUrl(url: string): boolean {
 type Status = 'loading' | 'ready' | 'submitting' | 'authorized' | 'cancelled' | 'error'
 
 export function DesktopAuthorizePage() {
-  const t = useTranslations('auth.desktopAuthorize')
   const searchParams = useSearchParams()
+  const paramsKey = searchParams.toString()
+  return (
+    <DesktopAuthorizeContent
+      key={paramsKey}
+      paramsKey={paramsKey}
+      codeChallenge={searchParams.get('code_challenge') ?? ''}
+      codeChallengeMethod={searchParams.get('code_challenge_method') ?? 'S256'}
+      redirectUri={searchParams.get('redirect_uri') ?? ''}
+      state={searchParams.get('state') ?? ''}
+      initialOrgId={searchParams.get('org_id') ?? ''}
+    />
+  )
+}
+
+interface DesktopAuthorizeContentProps {
+  paramsKey: string
+  codeChallenge: string
+  codeChallengeMethod: string
+  redirectUri: string
+  state: string
+  initialOrgId: string
+}
+
+function DesktopAuthorizeContent({
+  paramsKey,
+  codeChallenge,
+  codeChallengeMethod,
+  redirectUri,
+  state,
+  initialOrgId,
+}: DesktopAuthorizeContentProps) {
+  const t = useTranslations('auth.desktopAuthorize')
   const router = useRouter()
   const client = useMemo(() => createApiClient(''), [])
-
-  const codeChallenge = searchParams.get('code_challenge') ?? ''
-  const codeChallengeMethod = searchParams.get('code_challenge_method') ?? 'S256'
-  const redirectUri = searchParams.get('redirect_uri') ?? ''
-  const state = searchParams.get('state') ?? ''
-  const initialOrgId = searchParams.get('org_id') ?? ''
 
   const paramsValid =
     CODE_CHALLENGE_RE.test(codeChallenge) &&
@@ -59,7 +84,6 @@ export function DesktopAuthorizePage() {
   const [selectedOrgId, setSelectedOrgId] = useState<string>(initialOrgId)
   const [redirectUrl, setRedirectUrl] = useState<string>('')
   const submittingRef = useRef(false)
-  const paramsKey = searchParams.toString()
 
   const buildLoginRedirect = () => {
     const nextPath = `/auth/desktop/authorize${paramsKey ? `?${paramsKey}` : ''}`
@@ -67,17 +91,7 @@ export function DesktopAuthorizePage() {
   }
 
   useEffect(() => {
-    submittingRef.current = false
-    setRedirectUrl('')
-    setOrgChoices([])
-    setSelectedOrgId(initialOrgId)
-    if (!paramsValid) {
-      setStatus('error')
-      setErrorMsg(t('invalidParams'))
-      return
-    }
-    setStatus('loading')
-    setErrorMsg('')
+    if (!paramsValid) return
     let active = true
     getMe(client)
       .then((profile) => {
@@ -106,8 +120,8 @@ export function DesktopAuthorizePage() {
     return () => {
       active = false
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- router, t, and buildLoginRedirect derive from paramsKey
-  }, [client, initialOrgId, paramsKey, paramsValid])
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed by paramsKey; router/t are stable
+  }, [client, paramsValid])
 
   const handleAuthorize = async () => {
     if (!paramsValid || status !== 'ready' || submittingRef.current) return

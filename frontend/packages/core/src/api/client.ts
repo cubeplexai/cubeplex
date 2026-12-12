@@ -44,6 +44,8 @@ export interface ApiClient {
     init?: RequestInit,
     options?: { skipWorkspaceRewrite?: boolean },
   ): Promise<Response>
+  getRequestHeaders(method: string): Promise<Record<string, string>>
+  refreshSession(): Promise<boolean>
   get(
     path: string,
     options?: { headers?: Record<string, string>; cache?: RequestCache },
@@ -241,6 +243,13 @@ export function createApiClient(baseUrl: string, config: ApiClientConfig = {}): 
     resolvePath,
     fetchRaw(path, init = {}, options) {
       return doFetch(path, init, options)
+    },
+    async getRequestHeaders(method) {
+      const m = method.toUpperCase()
+      return authMode === 'bearer' ? buildBearerHeaders({}) : buildCookieHeaders(m, {})
+    },
+    refreshSession() {
+      return refreshAccessTokenCoalesced(refreshGeneration)
     },
     get(path, options) {
       return doFetch(path, {
