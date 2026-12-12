@@ -86,24 +86,33 @@ export function resolveCanonicalPath(targetPath: string, hops = 0): string {
     const trailing: string[] = []
     let cursor = abs
     while (true) {
+      let lst: fs.Stats | null = null
       try {
-        const lst = fs.lstatSync(cursor)
-        if (lst.isSymbolicLink()) {
-          const linkTarget = fs.readlinkSync(cursor)
-          const resolvedLink = path.resolve(path.dirname(cursor), linkTarget)
-          const next = trailing.length > 0 ? path.join(resolvedLink, ...trailing) : resolvedLink
-          return resolveCanonicalPath(next, hops + 1)
+        lst = fs.lstatSync(cursor)
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code
+        if (code === 'ENOENT' || code === 'ENOTDIR') {
+          const parent = path.dirname(cursor)
+          if (parent === cursor) {
+            return abs
+          }
+          trailing.unshift(path.basename(cursor))
+          cursor = parent
+          continue
         }
-        const realExisting = fs.realpathSync(cursor)
-        return trailing.length > 0 ? path.join(realExisting, ...trailing) : realExisting
-      } catch {
-        const parent = path.dirname(cursor)
-        if (parent === cursor) {
-          return abs
-        }
-        trailing.unshift(path.basename(cursor))
-        cursor = parent
+        throw err
       }
+      if (lst.isSymbolicLink()) {
+        const linkTarget = fs.readlinkSync(cursor)
+        const linkBase = path.isAbsolute(linkTarget) ? '' : fs.realpathSync(path.dirname(cursor))
+        const resolvedLink = path.isAbsolute(linkTarget)
+          ? path.resolve(linkTarget)
+          : path.resolve(linkBase, linkTarget)
+        const next = trailing.length > 0 ? path.join(resolvedLink, ...trailing) : resolvedLink
+        return resolveCanonicalPath(next, hops + 1)
+      }
+      const realExisting = fs.realpathSync(cursor)
+      return trailing.length > 0 ? path.join(realExisting, ...trailing) : realExisting
     }
   }
 }
@@ -318,9 +327,13 @@ export class PolicyEngine {
       }
     }
 
-    const insideAuthorizedRoot = this.roots.some((root) =>
-      isContainedIn(canonical, resolveCanonicalPath(root.path), this.platform),
-    )
+    const insideAuthorizedRoot = this.roots.some((root) => {
+      try {
+        return isContainedIn(canonical, resolveCanonicalPath(root.path), this.platform)
+      } catch {
+        return false
+      }
+    })
     if (!insideAuthorizedRoot) {
       return {
         allowed: false,
@@ -341,6 +354,15 @@ export class PolicyEngine {
   }
 
   evaluateShell(cwd: string | undefined): PolicyDecision {
+    if (this.aborted) {
+      return {
+        allowed: false,
+        requiresApproval: false,
+        riskLevel: 'L2',
+        denyCode: 'KILL_SWITCH_ACTIVE',
+        reason: 'Local bridge kill switch is active',
+      }
+    }
     const targetCwd = cwd && cwd !== '.' ? cwd : (this.roots[0]?.path ?? '')
     if (!targetCwd) {
       return {

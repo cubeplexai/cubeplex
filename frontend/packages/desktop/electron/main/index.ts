@@ -136,18 +136,19 @@ async function bootstrap(): Promise<void> {
     summary: string
     isStale?: () => boolean
   }): Promise<boolean> => {
-    const isL2 = req.riskLevel === 'L2'
-    const buttons = isL2 ? ['Deny', 'Approve Once'] : ['Deny', 'Approve Once', 'Trust Session (L1)']
+    const allowTrustL1 = req.riskLevel === 'L1' && policy.getApprovalMode() === 'ask'
     const res = await dialog.showMessageBox({
       type: 'question',
-      buttons,
+      buttons: allowTrustL1
+        ? ['Deny', 'Approve Once', 'Trust Session (L1)']
+        : ['Deny', 'Approve Once'],
       defaultId: 0,
       cancelId: 0,
       title: `CubePlex Local Action (${req.riskLevel})`,
       message: `Allow CubePlex agent to run ${req.namespace}.${req.method}?`,
       detail: req.summary,
     })
-    if (!isL2 && res.response === 2 && !policy.isKillSwitchActive() && !req.isStale?.()) {
+    if (allowTrustL1 && res.response === 2 && !policy.isKillSwitchActive() && !req.isStale?.()) {
       policy.setApprovalMode('trust_session')
       emitBridgeState()
       return true
@@ -170,7 +171,9 @@ async function bootstrap(): Promise<void> {
       emitBridgeState()
     },
   })
-  void browserAdapter.startRelay().catch(() => {})
+  void browserAdapter.startRelay().catch((err: unknown) => {
+    console.error('[cubeplex-desktop] Browser relay failed to start:', err)
+  })
 
   const checkMacPermissions = () => {
     if (process.platform !== 'darwin') {
@@ -248,11 +251,19 @@ async function bootstrap(): Promise<void> {
     onStatusChanged: () => emitBridgeState(),
   })
 
+  let activeBridgeKey: string | null = null
   const syncBridgeWithAuth = (state: AuthState) => {
     if (state.authenticated && state.deviceId) {
-      bridgeClient.stop()
-      bridgeClient.start()
+      const nextKey = `${state.profileId}:${state.deviceId}`
+      if (nextKey !== activeBridgeKey) {
+        activeBridgeKey = nextKey
+        bridgeClient.stop()
+        bridgeClient.start()
+      } else if (bridgeClient.getStatus() === 'disconnected') {
+        bridgeClient.start()
+      }
     } else {
+      activeBridgeKey = null
       bridgeClient.stop()
     }
   }
