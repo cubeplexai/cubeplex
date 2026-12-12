@@ -123,20 +123,23 @@ export class ShellRunner {
           'User approval is required for local shell commands in current approval mode',
         )
       }
+      const approvedCanonicalPath = decision.canonicalPath
       this.pendingApprovals.add(requestId)
       let approved = false
+      let wasCancelled = false
       try {
         approved = await this.requestApproval({
           riskLevel: 'L2',
           namespace: 'shell',
           method: 'execute',
-          target: decision.canonicalPath,
-          summary: `Run command in ${decision.canonicalPath}:\n${command}`,
+          target: approvedCanonicalPath,
+          summary: `Run command in ${approvedCanonicalPath}:\n${command}`,
         })
       } finally {
         this.pendingApprovals.delete(requestId)
+        wasCancelled = this.cancelledPending.delete(requestId)
       }
-      if (this.cancelledPending.delete(requestId)) {
+      if (wasCancelled) {
         throw new BridgeRpcError(
           this.policy.isKillSwitchActive() ? 'USER_ABORTED' : 'RPC_CANCELLED',
           this.policy.isKillSwitchActive()
@@ -155,6 +158,12 @@ export class ShellRunner {
         throw new BridgeRpcError(
           decision.denyCode ?? 'PERMISSION_DENIED',
           decision.reason ?? 'Shell execution denied by local policy',
+        )
+      }
+      if (decision.canonicalPath !== approvedCanonicalPath) {
+        throw new BridgeRpcError(
+          'PERMISSION_DENIED',
+          'Shell working directory changed while awaiting approval',
         )
       }
     }

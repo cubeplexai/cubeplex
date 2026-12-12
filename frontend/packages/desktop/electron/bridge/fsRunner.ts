@@ -36,6 +36,8 @@ export class FsRunner {
   private readonly onChangedFilesUpdated?: () => void
   private readonly requestApproval?: ApprovalCallback
   private changedFiles: ChangedFileEntry[] = []
+  private readonly pendingApprovals = new Set<string>()
+  private readonly cancelledPending = new Set<string>()
 
   constructor(
     policy: PolicyEngine,
@@ -56,6 +58,18 @@ export class FsRunner {
   clearChangedFiles(): void {
     this.changedFiles = []
     this.onChangedFilesUpdated?.()
+  }
+
+  cancel(requestId: string): void {
+    if (this.pendingApprovals.has(requestId)) {
+      this.cancelledPending.add(requestId)
+    }
+  }
+
+  killAll(): void {
+    for (const id of this.pendingApprovals) {
+      this.cancelledPending.add(id)
+    }
   }
 
   private recordChangedFile(canonicalPath: string): void {
@@ -94,7 +108,11 @@ export class FsRunner {
     }
   }
 
-  async handle(method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
+  async handle(
+    method: string,
+    params: Record<string, unknown>,
+    requestId?: string,
+  ): Promise<Record<string, unknown>> {
     const rawPath = String(params.path ?? '')
     switch (method) {
       case 'list_dir': {
@@ -212,21 +230,46 @@ export class FsRunner {
               'User approval is required for local file writes in current approval mode',
             )
           }
-          const approved = await this.requestApproval({
-            riskLevel: 'L1',
-            namespace: 'fs',
-            method: 'write_bytes',
-            target: decision.canonicalPath,
-            summary: `Write ${buf.length} bytes to ${decision.canonicalPath}`,
-          })
+          const approvedCanonicalPath = decision.canonicalPath
+          if (requestId) this.pendingApprovals.add(requestId)
+          let approved = false
+          let wasCancelled = false
+          try {
+            approved = await this.requestApproval({
+              riskLevel: 'L1',
+              namespace: 'fs',
+              method: 'write_bytes',
+              target: approvedCanonicalPath,
+              summary: `Write ${buf.length} bytes to ${approvedCanonicalPath}`,
+            })
+          } finally {
+            if (requestId) {
+              this.pendingApprovals.delete(requestId)
+              wasCancelled = this.cancelledPending.delete(requestId)
+            }
+          }
+          if (wasCancelled) {
+            throw new BridgeRpcError(
+              this.policy.isKillSwitchActive() ? 'USER_ABORTED' : 'RPC_CANCELLED',
+              this.policy.isKillSwitchActive()
+                ? 'Aborted by user kill switch'
+                : 'File write cancelled while awaiting approval',
+            )
+          }
           if (!approved) {
             throw new BridgeRpcError('PERMISSION_DENIED', 'User denied local file write')
           }
           if (this.policy.isKillSwitchActive()) {
             throw new BridgeRpcError('USER_ABORTED', 'Aborted by user kill switch')
           }
-          // Re-validate path after approval in case roots or parent symlinks changed.
+          // Re-validate path after approval and ensure target did not shift to another root.
           decision = this.assertPath(rawPath, 'L1')
+          if (decision.canonicalPath !== approvedCanonicalPath) {
+            throw new BridgeRpcError(
+              'PERMISSION_DENIED',
+              'Target path changed while awaiting approval',
+            )
+          }
         }
         const canonical = decision.canonicalPath
         try {

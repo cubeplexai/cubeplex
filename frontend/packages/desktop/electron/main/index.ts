@@ -144,7 +144,7 @@ async function bootstrap(): Promise<void> {
       message: `Allow CubePlex agent to run ${req.namespace}.${req.method}?`,
       detail: req.summary,
     })
-    if (allowTrustL1 && res.response === 2) {
+    if (allowTrustL1 && res.response === 2 && !policy.isKillSwitchActive()) {
       policy.setApprovalMode('trust_session')
       emitBridgeState()
       return true
@@ -203,11 +203,19 @@ async function bootstrap(): Promise<void> {
     onStatusChanged: () => emitBridgeState(),
   })
 
+  let activeBridgeKey: string | null = null
   const syncBridgeWithAuth = (state: AuthState) => {
     if (state.authenticated && state.deviceId) {
-      bridgeClient.stop()
-      bridgeClient.start()
+      const nextKey = `${state.profileId}:${state.deviceId}`
+      if (nextKey !== activeBridgeKey) {
+        activeBridgeKey = nextKey
+        bridgeClient.stop()
+        bridgeClient.start()
+      } else if (bridgeClient.getStatus() === 'disconnected') {
+        bridgeClient.start()
+      }
     } else {
+      activeBridgeKey = null
       bridgeClient.stop()
     }
   }
