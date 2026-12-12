@@ -29,6 +29,7 @@ export type ApprovalCallback = (req: {
   method: string
   target: string
   summary: string
+  isStale?: () => boolean
 }) => Promise<boolean>
 
 export class FsRunner {
@@ -38,6 +39,7 @@ export class FsRunner {
   private changedFiles: ChangedFileEntry[] = []
   private readonly pendingApprovals = new Set<string>()
   private readonly cancelledPending = new Set<string>()
+  private epoch = 0
 
   constructor(
     policy: PolicyEngine,
@@ -66,10 +68,44 @@ export class FsRunner {
     }
   }
 
+  bumpEpoch(): void {
+    this.epoch += 1
+  }
+
   killAll(): void {
+    this.epoch += 1
     for (const id of this.pendingApprovals) {
       this.cancelledPending.add(id)
     }
+  }
+
+  private async readBoundedRegularFile(fh: fs.FileHandle, maxBytes: number): Promise<Buffer> {
+    const st = await fh.stat()
+    if (!st.isFile()) {
+      throw new BridgeRpcError('INVALID_PARAMS', 'Target path is not a regular file')
+    }
+    if (st.size > maxBytes) {
+      throw new BridgeRpcError(
+        'FILE_TOO_LARGE',
+        `File exceeds max_bytes limit (${st.size} > ${maxBytes})`,
+      )
+    }
+    const chunks: Buffer[] = []
+    let total = 0
+    const chunkSize = 64 * 1024
+    while (true) {
+      const remainingPlusOne = maxBytes - total + 1
+      const toRead = Math.min(chunkSize, remainingPlusOne)
+      const buf = Buffer.allocUnsafe(toRead)
+      const { bytesRead } = await fh.read(buf, 0, toRead, null)
+      if (bytesRead === 0) break
+      total += bytesRead
+      if (total > maxBytes) {
+        throw new BridgeRpcError('FILE_TOO_LARGE', `File exceeds max_bytes limit (${maxBytes})`)
+      }
+      chunks.push(bytesRead === toRead ? buf : buf.subarray(0, bytesRead))
+    }
+    return Buffer.concat(chunks, total)
   }
 
   private recordChangedFile(canonicalPath: string): void {
@@ -126,12 +162,10 @@ export class FsRunner {
         const entries = []
         for (const d of dirents) {
           const full = path.join(canonical, d.name)
-          // Re-validate symlinks against PolicyEngine so list_dir never leaks
-          // metadata for targets outside authorized roots or in sensitive paths.
-          if (d.isSymbolicLink()) {
-            const linkDecision = this.policy.evaluatePath(full, 'L0')
-            if (!linkDecision.allowed) continue
-          }
+          // Evaluate every entry against PolicyEngine so list_dir never leaks
+          // metadata for sensitive paths (e.g. .ssh, .aws, NTUSER.DAT) or symlinks.
+          const entryDecision = this.policy.evaluatePath(full, 'L0')
+          if (!entryDecision.allowed) continue
           try {
             const st = await fs.stat(full)
             entries.push({
@@ -172,17 +206,12 @@ export class FsRunner {
             : DEFAULT_MAX_TEXT_BYTES
         try {
           await this.ensureNotSymlink(canonical)
-          const fh = await fs.open(canonical, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0))
+          const openFlags =
+            fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0)
+          const fh = await fs.open(canonical, openFlags)
           try {
-            const st = await fh.stat()
-            if (st.size > maxBytes) {
-              throw new BridgeRpcError(
-                'FILE_TOO_LARGE',
-                `File exceeds max_bytes limit (${st.size} > ${maxBytes})`,
-              )
-            }
-            const content = await fh.readFile({ encoding: 'utf-8' })
-            return { content }
+            const buf = await this.readBoundedRegularFile(fh, maxBytes)
+            return { content: buf.toString('utf-8') }
           } finally {
             await fh.close()
           }
@@ -196,16 +225,11 @@ export class FsRunner {
         const { canonicalPath: canonical } = this.assertPath(rawPath, 'L0')
         try {
           await this.ensureNotSymlink(canonical)
-          const fh = await fs.open(canonical, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0))
+          const openFlags =
+            fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0)
+          const fh = await fs.open(canonical, openFlags)
           try {
-            const st = await fh.stat()
-            if (st.size > DEFAULT_MAX_BINARY_BYTES) {
-              throw new BridgeRpcError(
-                'FILE_TOO_LARGE',
-                `File exceeds binary transfer limit (${st.size} > ${DEFAULT_MAX_BINARY_BYTES})`,
-              )
-            }
-            const buf = await fh.readFile()
+            const buf = await this.readBoundedRegularFile(fh, DEFAULT_MAX_BINARY_BYTES)
             return { content_b64: buf.toString('base64') }
           } finally {
             await fh.close()
@@ -217,6 +241,9 @@ export class FsRunner {
       }
 
       case 'write_bytes': {
+        if (requestId && this.pendingApprovals.has(requestId)) {
+          throw new BridgeRpcError('INVALID_PARAMS', 'Duplicate in-flight request_id')
+        }
         let decision = this.assertPath(rawPath, 'L1')
         const contentB64 = String(params.content_b64 ?? '')
         const buf = Buffer.from(contentB64, 'base64')
@@ -230,6 +257,7 @@ export class FsRunner {
               'User approval is required for local file writes in current approval mode',
             )
           }
+          const startEpoch = this.epoch
           const approvedCanonicalPath = decision.canonicalPath
           if (requestId) this.pendingApprovals.add(requestId)
           let approved = false
@@ -241,6 +269,10 @@ export class FsRunner {
               method: 'write_bytes',
               target: approvedCanonicalPath,
               summary: `Write ${buf.length} bytes to ${approvedCanonicalPath}`,
+              isStale: () =>
+                this.epoch !== startEpoch ||
+                this.policy.isKillSwitchActive() ||
+                (requestId ? this.cancelledPending.has(requestId) : false),
             })
           } finally {
             if (requestId) {
@@ -248,7 +280,7 @@ export class FsRunner {
               wasCancelled = this.cancelledPending.delete(requestId)
             }
           }
-          if (wasCancelled) {
+          if (wasCancelled || this.epoch !== startEpoch) {
             throw new BridgeRpcError(
               this.policy.isKillSwitchActive() ? 'USER_ABORTED' : 'RPC_CANCELLED',
               this.policy.isKillSwitchActive()

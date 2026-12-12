@@ -38,6 +38,7 @@ export class BridgeWsClient {
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null
   private backoffMs = INITIAL_BACKOFF_MS
   private activeRunIds = new Map<string, number>()
+  private inFlightRequestIds = new Set<string>()
 
   constructor(opts: BridgeWsClientOptions) {
     this.opts = opts
@@ -68,6 +69,7 @@ export class BridgeWsClient {
     this.opts.fsRunner.killAll()
     this.opts.shellRunner.killAll()
     this.activeRunIds.clear()
+    this.inFlightRequestIds.clear()
     if (this.ws) {
       const old = this.ws
       this.ws = null
@@ -236,6 +238,10 @@ export class BridgeWsClient {
       if (this.ws !== ws) return
       this.ws = null
       this.clearTimers()
+      this.opts.fsRunner.killAll()
+      this.opts.shellRunner.killAll()
+      this.activeRunIds.clear()
+      this.inFlightRequestIds.clear()
       this.setStatus('disconnected')
       if (this.stopped || myGen !== this.connectGen) return
       // Permanent revocation/mismatch or superseded connection stops auto-reconnect.
@@ -271,6 +277,20 @@ export class BridgeWsClient {
         : {}
 
     if (!requestId) return
+    if (this.inFlightRequestIds.has(requestId)) {
+      this.sendJson({
+        type: 'rpc.response',
+        request_id: requestId,
+        ok: false,
+        error: {
+          code: 'INVALID_PARAMS',
+          message: 'Duplicate in-flight request_id',
+          details: {},
+        },
+      })
+      return
+    }
+    this.inFlightRequestIds.add(requestId)
     if (runId) {
       this.activeRunIds.set(runId, (this.activeRunIds.get(runId) ?? 0) + 1)
     }
@@ -311,6 +331,7 @@ export class BridgeWsClient {
         error: { code, message, details },
       })
     } finally {
+      this.inFlightRequestIds.delete(requestId)
       if (runId) {
         const nextCount = (this.activeRunIds.get(runId) ?? 1) - 1
         if (nextCount <= 0) {
