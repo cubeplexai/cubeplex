@@ -109,6 +109,7 @@ export class DesktopAuthManager {
   private bumpAuthGeneration(profileId: string): number {
     const next = (this.authGenerationByProfile.get(profileId) ?? 0) + 1
     this.authGenerationByProfile.set(profileId, next)
+    this.inFlightRefreshByProfile.delete(profileId)
     return next
   }
 
@@ -392,7 +393,9 @@ export class DesktopAuthManager {
     if (existing) return existing
 
     const run = this.executeRefresh(profileId).finally(() => {
-      this.inFlightRefreshByProfile.delete(profileId)
+      if (this.inFlightRefreshByProfile.get(profileId) === run) {
+        this.inFlightRefreshByProfile.delete(profileId)
+      }
     })
     this.inFlightRefreshByProfile.set(profileId, run)
     return run
