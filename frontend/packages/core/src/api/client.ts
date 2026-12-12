@@ -106,8 +106,16 @@ export function readCookie(name: string): string {
   return match ? decodeURIComponent(match.slice(name.length + 1)) : ''
 }
 
+function stripTrailingSlashes(url: string): string {
+  let end = url.length
+  while (end > 0 && url.charCodeAt(end - 1) === 47 /* '/' */) {
+    end -= 1
+  }
+  return end === url.length ? url : url.slice(0, end)
+}
+
 export function createApiClient(baseUrl: string, config: ApiClientConfig = {}): ApiClient {
-  const normalizedBaseUrl = baseUrl.replace(/\/+$/, '')
+  const normalizedBaseUrl = stripTrailingSlashes(baseUrl)
   const authMode: AuthMode = config.authMode ?? 'cookie'
   let workspaceId: string | null = null
   let locale: string | null = readCookie('NEXT_LOCALE') || null
