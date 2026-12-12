@@ -1,0 +1,37 @@
+{
+  "name": "@cubeplex/desktop",
+  "version": "0.11.0",
+  "private": true,
+  "description": "CubePlex cross-platform desktop client (Electron + React + Vite)",
+  "main": "dist-electron/main/index.js",
+  "scripts": {
+    "dev": "vite",
+    "build:electron": "tsc -p tsconfig.electron.json",
+    "build:renderer": "vite build",
+    "build": "pnpm run build:electron && pnpm run build:renderer",
+    "type-check": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.electron.json --noEmit",
+    "lint": "eslint electron renderer __tests__ --max-warnings=0",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@cubeplex/core": "workspace:*",
+    "clsx": "^2.1.1",
+    "lucide-react": "^1.71.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "tailwind-merge": "^3.7.0",
+    "zustand": "^5.1.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/node": "^26.6.6",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "electron": "^45.7.0",
+    "jsdom": "^30.0.1",
+    "tailwindcss": "^4.3.5",
+    "vite": "^8.0.16",
+    "vitest": "^5.1.0"
+  }
+}
