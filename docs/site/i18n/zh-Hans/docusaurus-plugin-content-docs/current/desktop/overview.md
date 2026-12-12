@@ -28,3 +28,12 @@ Local Bridge 的所有安全边界均在桌面端本地强制执行：
   - `Trust session`：L0 只读与授权目录内 L1 文件修改自动放行；L2 Shell 命令仍需确认。
   - `Full auto`：授权目录内的本地操作免弹窗执行（目录白名单与敏感路径黑名单依然生效）。
 - **全局紧急停止（Kill Switch）**：随时按下 `Cmd+Shift+.`（macOS）或 `Ctrl+Shift+.`（Windows），立即终止所有运行中的本地 Shell 进程树、阻断排队中的本地调用，并通知服务端停止当前运行。
+
+## Windows 支持
+
+CubePlex 桌面客户端完整支持 Windows 10/11（`x64` 与 `arm64`）：
+
+- **凭证加密存储**：OAuth 令牌通过 Electron `safeStorage`（底层 Windows DPAPI）加密保存。
+- **Shell 执行与进程树清理**：命令以非交互模式运行在 `powershell.exe`（`-NoProfile -NonInteractive`、`windowsHide: true`）中，自动过滤 Windows 危险环境变量（`COMSPEC`、`PSMODULEPATH` 等），并在取消或紧急停止时通过 `taskkill /T /F` 彻底清理进程树。
+- **路径安全加固**：无条件拦截 Windows 保留设备名（`CON`、`NUL`、`COM1`..`COM9`、`LPT1`..`LPT9`）、备用数据流（ADS `file:stream`）、UNC 路径（`\\server\share`）、Windows DPAPI/Credentials 目录以及 Chrome/Edge 配置目录。
+- **浏览器与桌面控制**：支持 Google Chrome 与 Microsoft Edge（MV3 扩展中继），并通过 `agent-desktop.exe`（Windows UI Automation）提供后台桌面控制。

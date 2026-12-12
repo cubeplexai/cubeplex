@@ -1,6 +1,11 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { BridgeRpcError, type ApprovalCallback } from './fsRunner'
 import type { PolicyEngine } from './policyEngine'
+import {
+  buildWindowsShellArgs,
+  isBlockedWindowsEnvKey,
+  resolveWindowsSystemBinary,
+} from './windowsUtils'
 
 const MAX_OUTPUT_BYTES = 512 * 1024
 const DEFAULT_TIMEOUT_MS = 60_000
@@ -25,14 +30,19 @@ const BLOCKED_ENV_KEYS = new Set([
   'PERL5OPT',
 ])
 
-function sanitizeExtraEnvs(raw: unknown): Record<string, string> {
+export function sanitizeExtraEnvs(raw: unknown): Record<string, string> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
   const out: Record<string, string> = {}
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
     if (typeof v !== 'string' || v.includes('\0')) continue
     if (!ENV_KEY_RE.test(k)) continue
     const upper = k.toUpperCase()
-    if (upper.startsWith('LD_') || upper.startsWith('DYLD_') || BLOCKED_ENV_KEYS.has(upper)) {
+    if (
+      upper.startsWith('LD_') ||
+      upper.startsWith('DYLD_') ||
+      BLOCKED_ENV_KEYS.has(upper) ||
+      isBlockedWindowsEnvKey(upper)
+    ) {
       continue
     }
     out[k] = v
@@ -45,7 +55,18 @@ function killProcessTree(child: ChildProcess): void {
   if (!pid) return
   try {
     if (process.platform === 'win32') {
-      spawn('taskkill', ['/T', '/F', '/PID', String(pid)], { stdio: 'ignore' })
+      const taskkillBin = resolveWindowsSystemBinary('taskkill.exe', 'taskkill')
+      const killer = spawn(taskkillBin, ['/T', '/F', '/PID', String(pid)], {
+        stdio: 'ignore',
+        windowsHide: true,
+      })
+      killer.on('error', () => {
+        try {
+          child.kill('SIGKILL')
+        } catch {
+          // Already exited.
+        }
+      })
     } else {
       process.kill(-pid, 'SIGKILL')
     }
@@ -175,17 +196,19 @@ export class ShellRunner {
 
     const extraEnvs = sanitizeExtraEnvs(params.envs)
 
-    const shellBin = process.platform === 'win32' ? 'powershell.exe' : '/bin/sh'
-    const shellArgs =
+    const shellBin =
       process.platform === 'win32'
-        ? ['-NoProfile', '-NonInteractive', '-Command', command]
-        : ['-c', command]
+        ? resolveWindowsSystemBinary('WindowsPowerShell\\v1.0\\powershell.exe', 'powershell.exe')
+        : '/bin/sh'
+    const shellArgs =
+      process.platform === 'win32' ? buildWindowsShellArgs(command) : ['-c', command]
 
     return new Promise<Record<string, unknown>>((resolve, reject) => {
       const child = spawn(shellBin, shellArgs, {
         cwd: decision.canonicalPath,
         env: { ...process.env, ...extraEnvs },
         detached: process.platform !== 'win32',
+        windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       })
 

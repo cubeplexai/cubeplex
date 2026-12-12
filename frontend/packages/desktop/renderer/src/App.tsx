@@ -522,6 +522,7 @@ export function App() {
           void bridge.bridge.setApprovalMode(mode).catch(() => {})
         }}
         hasLocalDevice={Boolean(auth.deviceId)}
+        platform={bridge.platform}
         rightPanelOpen={rightPanelOpen}
         onToggleRightPanel={() => setRightPanelOpen((v) => !v)}
         onSend={handleSend}
