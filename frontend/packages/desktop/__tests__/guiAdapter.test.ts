@@ -67,7 +67,7 @@ describe('GuiAutomationAdapter', () => {
 
   it('runs background snapshot and click by default, passing --headed only when requested', async () => {
     const policy = makePolicy()
-    policy.setApprovalMode('trust_session')
+    policy.setApprovalMode('full_auto')
     const runCommand = vi.fn<GuiCommandRunner>(async (_bin, args) => {
       if (args[0] === 'snapshot') {
         return { stdout: '[Window] @e1 Button("Save")', stderr: '', exitCode: 0 }
@@ -300,5 +300,47 @@ describe('GuiAutomationAdapter', () => {
       code: 'STALE_REF',
       message: 'Element ref @e9 is stale (Run snapshot again)',
     })
+  })
+
+  it('requires L2 approval for click/type/press_key/focus_window even in trust_session mode and omits app from click summary', async () => {
+    const policy = makePolicy()
+    policy.setApprovalMode('trust_session')
+    const seen: Array<{ riskLevel: string; summary: string }> = []
+    const runCommand = vi.fn<GuiCommandRunner>(async () => ({
+      stdout: '',
+      stderr: '',
+      exitCode: 0,
+    }))
+    const adapter = new GuiAutomationAdapter(policy, {
+      binaryPath: '/usr/local/bin/agent-desktop',
+      enabled: true,
+      runCommand,
+      requestApproval: async (req) => {
+        seen.push({ riskLevel: req.riskLevel, summary: req.summary })
+        return false
+      },
+    })
+
+    await expect(
+      adapter.handle('req-click', 'click', { x: 10, y: 20, app: 'FakeApp' }),
+    ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+    expect(seen[0]?.riskLevel).toBe('L2')
+    expect(seen[0]?.summary).not.toContain('FakeApp')
+
+    await expect(
+      adapter.handle('req-type', 'type', { ref: '@e1', text: 'rm -rf' }),
+    ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+    expect(seen[1]?.riskLevel).toBe('L2')
+
+    await expect(adapter.handle('req-key', 'press_key', { key: 'Return' })).rejects.toMatchObject({
+      code: 'PERMISSION_DENIED',
+    })
+    expect(seen[2]?.riskLevel).toBe('L2')
+
+    await expect(
+      adapter.handle('req-focus', 'focus_window', { app: 'Terminal' }),
+    ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+    expect(seen[3]?.riskLevel).toBe('L2')
+    expect(runCommand).not.toHaveBeenCalled()
   })
 })

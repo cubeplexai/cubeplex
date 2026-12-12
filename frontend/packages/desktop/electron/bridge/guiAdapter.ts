@@ -294,11 +294,13 @@ export class GuiAutomationAdapter {
   private async ensureInteractiveApproval(
     requestId: string,
     startEpoch: number,
+    riskLevel: 'L1' | 'L2',
     method: string,
     target: string,
     summary: string,
   ): Promise<void> {
-    if (this.policy.getApprovalMode() !== 'ask') return
+    const mode = this.policy.getApprovalMode()
+    if (riskLevel === 'L1' ? mode !== 'ask' : mode === 'full_auto') return
     if (!this.opts.requestApproval) {
       throw new BridgeRpcError(
         'PERMISSION_DENIED',
@@ -306,7 +308,7 @@ export class GuiAutomationAdapter {
       )
     }
     const approved = await this.opts.requestApproval({
-      riskLevel: 'L1',
+      riskLevel,
       namespace: 'gui',
       method,
       target,
@@ -534,7 +536,6 @@ export class GuiAutomationAdapter {
 
         case 'click': {
           const ref = optionalSafeArgValue(params.ref, 'ref', 64)
-          const app = optionalSafeArgValue(params.app, 'app', 128)
           const headed = params.headed === true
           const hasCoords =
             typeof params.x === 'number' &&
@@ -550,9 +551,10 @@ export class GuiAutomationAdapter {
           await this.ensureInteractiveApproval(
             requestId,
             startEpoch,
+            'L2',
             'click',
             target,
-            `Click ${target}${app ? ` in ${app}` : ''}${headed || !ref ? ' (headed cursor)' : ' (background)'}`,
+            `Click ${target}${headed || !ref ? ' (headed cursor)' : ' (background)'}`,
           )
           const args = ref
             ? ['click', ref, ...(headed ? ['--headed'] : [])]
@@ -574,6 +576,7 @@ export class GuiAutomationAdapter {
           await this.ensureInteractiveApproval(
             requestId,
             startEpoch,
+            'L2',
             'type',
             ref,
             `Type ${params.text.length} chars into ${ref}:\n"${preview}"`,
@@ -593,6 +596,7 @@ export class GuiAutomationAdapter {
           await this.ensureInteractiveApproval(
             requestId,
             startEpoch,
+            'L2',
             'press_key',
             key,
             `Press key ${key}${app ? ` in ${app}` : ''}${headed ? ' (headed)' : ''}`,
@@ -624,6 +628,7 @@ export class GuiAutomationAdapter {
           await this.ensureInteractiveApproval(
             requestId,
             startEpoch,
+            params.headed === true ? 'L2' : 'L1',
             'scroll',
             ref,
             `Scroll ${ref} ${direction} (${amount})`,
@@ -639,6 +644,7 @@ export class GuiAutomationAdapter {
           await this.ensureInteractiveApproval(
             requestId,
             startEpoch,
+            'L2',
             'focus_window',
             app,
             `Focus window for ${app}`,

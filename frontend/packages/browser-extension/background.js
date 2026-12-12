@@ -277,7 +277,12 @@ async function handleRpc(frame) {
     let result = {}
     if (method === 'navigate') {
       tabRefMap.delete(tabId)
-      await chrome.debugger.sendCommand({ tabId }, 'Page.navigate', { url: String(params.url) })
+      const nav = await chrome.debugger.sendCommand({ tabId }, 'Page.navigate', {
+        url: String(params.url),
+      })
+      if (nav?.errorText) {
+        throw new RpcError('NAVIGATION_FAILED', String(nav.errorText))
+      }
       result = { ok: true, tabId: String(tabId) }
     } else if (method === 'screenshot') {
       const shot = await chrome.debugger.sendCommand({ tabId }, 'Page.captureScreenshot', {
@@ -496,6 +501,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true
   }
   if (message.type === 'authorize_active_tab') {
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      sendResponse({ ok: false, error: 'Not connected to Desktop. Click Connect first.' })
+      return false
+    }
     void chrome.tabs
       .query({ active: true, currentWindow: true })
       .then((tabs) => {

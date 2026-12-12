@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process'
+import { StringDecoder } from 'node:string_decoder'
 import { BridgeRpcError, type ApprovalCallback } from './fsRunner'
 import type { PolicyEngine } from './policyEngine'
 
@@ -21,11 +22,29 @@ const BLOCKED_ENV_KEYS = new Set([
   'ELECTRON_RUN_AS_NODE',
   'PYTHONSTARTUP',
   'PYTHONPATH',
+  'PYTHONHOME',
+  'PYTHONUSERBASE',
   'RUBYOPT',
+  'RUBYLIB',
   'PERL5OPT',
+  'PERL5LIB',
+  'PERLLIB',
+  'JAVA_TOOL_OPTIONS',
+  '_JAVA_OPTIONS',
+  'JDK_JAVA_OPTIONS',
+  'GIT_SSH_COMMAND',
+  'GIT_EXEC_PATH',
+  'GIT_EXTERNAL_DIFF',
+  'GIT_CONFIG_PARAMETERS',
+  'GIT_CONFIG_COUNT',
+  'OPENSSL_CONF',
+  'GCONV_PATH',
+  'GLIBC_TUNABLES',
+  'SSH_ASKPASS',
+  'SUDO_ASKPASS',
 ])
 
-function sanitizeExtraEnvs(raw: unknown): Record<string, string> {
+export function sanitizeExtraEnvs(raw: unknown): Record<string, string> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
   const out: Record<string, string> = {}
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
@@ -101,6 +120,9 @@ export class ShellRunner {
     params: Record<string, unknown>,
     onChunk?: (stream: 'stdout' | 'stderr', data: string) => void,
   ): Promise<Record<string, unknown>> {
+    if (this.pendingApprovals.has(requestId) || this.active.has(requestId)) {
+      throw new BridgeRpcError('INVALID_PARAMS', 'Duplicate in-flight request_id')
+    }
     const command = String(params.command ?? '').trim()
     if (!command) {
       throw new BridgeRpcError('INVALID_PARAMS', 'Command must not be empty')
@@ -116,6 +138,8 @@ export class ShellRunner {
       )
     }
 
+    const extraEnvs = sanitizeExtraEnvs(params.envs)
+
     if (decision.requiresApproval) {
       if (!this.requestApproval) {
         throw new BridgeRpcError(
@@ -124,6 +148,11 @@ export class ShellRunner {
         )
       }
       const approvedCanonicalPath = decision.canonicalPath
+      const envEntries = Object.entries(extraEnvs)
+      const envSection =
+        envEntries.length > 0
+          ? `\nEnv overrides:\n${envEntries.map(([k, v]) => `${k}=${v}`).join('\n')}`
+          : ''
       this.pendingApprovals.add(requestId)
       let approved = false
       let wasCancelled = false
@@ -133,7 +162,8 @@ export class ShellRunner {
           namespace: 'shell',
           method: 'execute',
           target: approvedCanonicalPath,
-          summary: `Run command in ${approvedCanonicalPath}:\n${command}`,
+          summary: `Run command in ${approvedCanonicalPath}:\n${command}${envSection}`,
+          isStale: () => this.policy.isKillSwitchActive() || this.cancelledPending.has(requestId),
         })
       } finally {
         this.pendingApprovals.delete(requestId)
@@ -173,8 +203,6 @@ export class ShellRunner {
         ? Math.min(params.timeout_ms, 595_000)
         : DEFAULT_TIMEOUT_MS
 
-    const extraEnvs = sanitizeExtraEnvs(params.envs)
-
     const shellBin = process.platform === 'win32' ? 'powershell.exe' : '/bin/sh'
     const shellArgs =
       process.platform === 'win32'
@@ -190,8 +218,13 @@ export class ShellRunner {
       })
 
       let output = ''
+      let outputBytes = 0
       let truncated = false
       let settled = false
+      const decoders: Record<'stdout' | 'stderr', StringDecoder> = {
+        stdout: new StringDecoder('utf8'),
+        stderr: new StringDecoder('utf8'),
+      }
 
       const settleError = (code: string, message: string) => {
         if (settled) return
@@ -208,24 +241,37 @@ export class ShellRunner {
 
       this.active.set(requestId, { child, abort: settleError })
 
-      const appendChunk = (stream: 'stdout' | 'stderr', chunk: Buffer) => {
-        if (settled) return
-        const text = chunk.toString('utf-8')
-        if (output.length + text.length <= MAX_OUTPUT_BYTES) {
+      const appendText = (stream: 'stdout' | 'stderr', text: string) => {
+        if (settled || !text) return
+        const textBytes = Buffer.byteLength(text, 'utf8')
+        if (outputBytes + textBytes <= MAX_OUTPUT_BYTES) {
           output += text
+          outputBytes += textBytes
           onChunk?.(stream, text)
         } else if (!truncated) {
-          const remaining = Math.max(0, MAX_OUTPUT_BYTES - output.length)
-          const slice = text.slice(0, remaining)
+          const remainingBytes = Math.max(0, MAX_OUTPUT_BYTES - outputBytes)
+          let slice = ''
+          let used = 0
+          for (const cp of text) {
+            const cpBytes = Buffer.byteLength(cp, 'utf8')
+            if (used + cpBytes > remainingBytes) break
+            slice += cp
+            used += cpBytes
+          }
           output += slice + '\n[output truncated]'
+          outputBytes = MAX_OUTPUT_BYTES
           truncated = true
           if (slice) onChunk?.(stream, slice)
           onChunk?.(stream, '\n[output truncated]')
         }
       }
 
-      child.stdout?.on('data', (chunk: Buffer) => appendChunk('stdout', chunk))
-      child.stderr?.on('data', (chunk: Buffer) => appendChunk('stderr', chunk))
+      child.stdout?.on('data', (chunk: Buffer) =>
+        appendText('stdout', decoders.stdout.write(chunk)),
+      )
+      child.stderr?.on('data', (chunk: Buffer) =>
+        appendText('stderr', decoders.stderr.write(chunk)),
+      )
 
       child.on('error', (err) => {
         settleError('INTERNAL_ERROR', err.message)
@@ -233,6 +279,8 @@ export class ShellRunner {
 
       child.on('close', (code) => {
         if (settled) return
+        appendText('stdout', decoders.stdout.end())
+        appendText('stderr', decoders.stderr.end())
         settled = true
         clearTimeout(timer)
         this.active.delete(requestId)
