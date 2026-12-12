@@ -134,9 +134,10 @@ async def test_desktop_gui_tools_order_sequential_and_dispatch() -> None:
     )
     assert router.calls[-1]["method"] == "press_key"
     await by_name["desktop_gui_scroll"].execute(
-        "tc-s", by_name["desktop_gui_scroll"].parameters(direction="down", amount=5)
+        "tc-s", by_name["desktop_gui_scroll"].parameters(direction="down", amount=5, ref="@e4")
     )
     assert router.calls[-1]["method"] == "scroll"
+    assert router.calls[-1]["params"] == {"direction": "down", "amount": 5, "ref": "@e4"}
     await by_name["desktop_gui_focus_window"].execute(
         "tc-f", by_name["desktop_gui_focus_window"].parameters(app="Notes")
     )
@@ -169,13 +170,25 @@ async def test_desktop_gui_validation_errors_and_capability_gate() -> None:
     with pytest.raises(ValidationError):
         by_name["desktop_gui_click"].parameters(x=1_000_000, y=10)
 
-    # Whitespace-only identifiers rejected.
+    # Whitespace-only, null-byte, leading-dash, and missing-ref identifiers rejected.
     with pytest.raises(ValidationError):
         by_name["desktop_gui_press_key"].parameters(key="   ")
     with pytest.raises(ValidationError):
+        by_name["desktop_gui_press_key"].parameters(key="--flag")
+    with pytest.raises(ValidationError):
         by_name["desktop_gui_focus_window"].parameters(app="   ")
     with pytest.raises(ValidationError):
-        by_name["desktop_gui_snapshot"].parameters(app="   ")
+        by_name["desktop_gui_snapshot"].parameters(app="-evil")
+    with pytest.raises(ValidationError):
+        by_name["desktop_gui_type"].parameters(text="hello")
+    with pytest.raises(ValidationError):
+        by_name["desktop_gui_type"].parameters(text="hi\x00there", ref="@e1")
+    with pytest.raises(ValidationError):
+        by_name["desktop_gui_type"].parameters(text="hello", ref="-e1")
+    with pytest.raises(ValidationError):
+        by_name["desktop_gui_scroll"].parameters(direction="down", amount=3)
+    with pytest.raises(ValidationError):
+        by_name["desktop_gui_scroll"].parameters(direction="down", ref="@e1\x00")
 
     # Non-vision model rejected without calling RPC.
     no_img = await by_name["desktop_gui_screenshot"].execute(
@@ -223,3 +236,32 @@ async def test_desktop_gui_validation_errors_and_capability_gate() -> None:
     assert unexp_err.is_error is True
     assert isinstance(unexp_err.content[0], TextContent)
     assert "[INTERNAL_ERROR]" in unexp_err.content[0].text
+
+
+@pytest.mark.asyncio
+async def test_desktop_gui_screenshot_catches_decompression_bomb(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    router = _StubRouter()
+    tools = {
+        t.name: t
+        for t in make_desktop_gui_tools(
+            router=router,  # type: ignore[arg-type]
+            device_id="ddev-1",
+            run_id="run-1",
+            conversation_id="conv-1",
+            capabilities=_StubCapabilities(True),  # type: ignore[arg-type]
+        )
+    }
+
+    def _boom(*_args: Any, **_kwargs: Any) -> bytes:
+        raise Image.DecompressionBombError("image exceeds limit")
+
+    monkeypatch.setattr("cubeplex.tools.builtin.desktop_gui.resize_to_long_edge", _boom)
+    router.next_result = {"image_b64": _make_png_b64(), "mime_type": "image/png"}
+    res = await tools["desktop_gui_screenshot"].execute(
+        "tc-bomb", tools["desktop_gui_screenshot"].parameters()
+    )
+    assert res.is_error is True
+    assert isinstance(res.content[0], TextContent)
+    assert "[INVALID_RESULT]" in res.content[0].text

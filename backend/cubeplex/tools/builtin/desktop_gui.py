@@ -17,7 +17,7 @@ from typing import Any, Literal
 from cubeloop.agent.types import AgentTool, AgentToolResult
 from cubeloop.providers.base import ImageContent, TextContent
 from loguru import logger
-from PIL import UnidentifiedImageError
+from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from cubeplex.desktop.registry import DesktopBridgeError, DesktopDeviceRouter
@@ -35,16 +35,15 @@ def _validate_non_blank(raw: str) -> str:
     cleaned = raw.strip()
     if not cleaned:
         raise ValueError("Value must not be empty or whitespace")
+    if "\0" in cleaned or cleaned.startswith("-"):
+        raise ValueError("Value must not contain null bytes or start with '-'")
     return cleaned
 
 
 def _validate_optional_non_blank(raw: str | None) -> str | None:
     if raw is None:
         return None
-    cleaned = raw.strip()
-    if not cleaned:
-        raise ValueError("Value must not be empty or whitespace")
-    return cleaned
+    return _validate_non_blank(raw)
 
 
 class _EmptyArgs(BaseModel):
@@ -118,16 +117,20 @@ class _GuiClickArgs(BaseModel):
 
 class _GuiTypeArgs(BaseModel):
     text: str = Field(max_length=16_384, description="Text to type.")
-    ref: str | None = Field(
-        default=None, min_length=1, max_length=64, description="Optional accessibility ref."
-    )
-    app: str | None = Field(default=None, min_length=1, max_length=128, description="Target app.")
+    ref: str = Field(min_length=1, max_length=64, description="Accessibility ref (e.g. @e3).")
     headed: bool = Field(default=False, description="Use physical keyboard fallback if needed.")
 
-    @field_validator("ref", "app")
+    @field_validator("text")
     @classmethod
-    def _check_opt_str(cls, v: str | None) -> str | None:
-        return _validate_optional_non_blank(v)
+    def _check_text(cls, v: str) -> str:
+        if "\0" in v:
+            raise ValueError("text must not contain null bytes")
+        return v
+
+    @field_validator("ref")
+    @classmethod
+    def _check_ref(cls, v: str) -> str:
+        return _validate_non_blank(v)
 
 
 class _GuiPressKeyArgs(BaseModel):
@@ -148,15 +151,12 @@ class _GuiPressKeyArgs(BaseModel):
 class _GuiScrollArgs(BaseModel):
     direction: Literal["up", "down", "left", "right"] = Field(description="Scroll direction.")
     amount: int = Field(default=3, ge=1, le=50, description="Scroll notches.")
-    ref: str | None = Field(
-        default=None, min_length=1, max_length=64, description="Optional accessibility ref."
-    )
-    app: str | None = Field(default=None, min_length=1, max_length=128, description="Target app.")
+    ref: str = Field(min_length=1, max_length=64, description="Accessibility ref (e.g. @e3).")
 
-    @field_validator("ref", "app")
+    @field_validator("ref")
     @classmethod
-    def _check_opt_str(cls, v: str | None) -> str | None:
-        return _validate_optional_non_blank(v)
+    def _check_ref(cls, v: str) -> str:
+        return _validate_non_blank(v)
 
 
 class _FocusWindowArgs(BaseModel):
@@ -204,7 +204,13 @@ def _format_screenshot_result(result: dict[str, Any]) -> AgentToolResult:
             target=_SCREENSHOT_TARGET_LONG_EDGE,
             jpeg_quality=_SCREENSHOT_JPEG_QUALITY,
         )
-    except (binascii.Error, ValueError, UnidentifiedImageError, OSError) as exc:
+    except (
+        binascii.Error,
+        ValueError,
+        UnidentifiedImageError,
+        Image.DecompressionBombError,
+        OSError,
+    ) as exc:
         return AgentToolResult(
             content=[TextContent(text=f"[INVALID_RESULT] Failed to decode screenshot: {exc}")],
             is_error=True,
@@ -317,7 +323,7 @@ def make_desktop_gui_tools(
     async def _type(_id: str, args: _GuiTypeArgs, **_kw: Any) -> AgentToolResult:
         return await _call(
             "type",
-            {"text": args.text, "ref": args.ref, "app": args.app, "headed": args.headed},
+            {"text": args.text, "ref": args.ref, "headed": args.headed},
         )
 
     async def _press_key(_id: str, args: _GuiPressKeyArgs, **_kw: Any) -> AgentToolResult:
@@ -330,7 +336,6 @@ def make_desktop_gui_tools(
                 "direction": args.direction,
                 "amount": args.amount,
                 "ref": args.ref,
-                "app": args.app,
             },
         )
 
@@ -377,10 +382,7 @@ def make_desktop_gui_tools(
         ),
         AgentTool(
             name="desktop_gui_type",
-            description=(
-                "Type text into a desktop UI element by accessibility ref, or into the "
-                "focused element when ref is omitted."
-            ),
+            description="Type text into a desktop UI element by accessibility @eN ref.",
             parameters=_GuiTypeArgs,
             execute=_type,
             execution_mode="sequential",
@@ -394,7 +396,7 @@ def make_desktop_gui_tools(
         ),
         AgentTool(
             name="desktop_gui_scroll",
-            description="Scroll a desktop application window or accessibility element.",
+            description="Scroll a desktop UI element by accessibility @eN ref.",
             parameters=_GuiScrollArgs,
             execute=_scroll,
             execution_mode="sequential",
