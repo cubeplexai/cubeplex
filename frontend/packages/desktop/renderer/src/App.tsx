@@ -73,10 +73,12 @@ export function App() {
   const abortRef = useRef<AbortController | null>(null)
   const activeRunIdRef = useRef<string | null>(null)
   const streamTokenRef = useRef(0)
+  const sendingRef = useRef(false)
   const skipBootstrapForConvRef = useRef<string | null>(null)
 
   const abortActiveStream = useCallback(() => {
     streamTokenRef.current += 1
+    sendingRef.current = false
     abortRef.current?.abort()
     abortRef.current = null
     activeRunIdRef.current = null
@@ -169,11 +171,19 @@ export function App() {
 
   useEffect(() => {
     if (!apiClient) return
-    return apiClient.onUnauthorized(() => {
+    let active = true
+    const unsubscribe = apiClient.onUnauthorized(() => {
+      if (!active) return
       resetWorkbenchState()
       void bridge.auth
         .getState()
         .then((latest) => {
+          if (!active || latest.profileId !== activeProfileKey) return
+          if (!latest.authenticated && latest.error == null) {
+            // Preserve clean explicit sign-out without injecting a spurious error.
+            setAuth(latest)
+            return
+          }
           setAuth({
             ...latest,
             authenticated: false,
@@ -181,14 +191,19 @@ export function App() {
           })
         })
         .catch(() => {
+          if (!active) return
           setAuth((prev) =>
-            prev
+            prev && prev.profileId === activeProfileKey
               ? { ...prev, authenticated: false, error: 'Session expired. Please sign in again.' }
               : prev,
           )
         })
     })
-  }, [apiClient, bridge, resetWorkbenchState])
+    return () => {
+      active = false
+      unsubscribe()
+    }
+  }, [apiClient, activeProfileKey, bridge, resetWorkbenchState])
 
   useEffect(() => {
     if (!apiClient || !auth?.authenticated || auth.profileId !== activeProfileKey) return
@@ -251,7 +266,15 @@ export function App() {
     void getConversationBootstrap(apiClient, activeConversationId)
       .then(({ bootstrap }) => {
         if (!active || !bootstrap) return
-        setMessages(bootstrap.messages)
+        const normalized = bootstrap.messages.map((msg, idx) => ({
+          ...msg,
+          id:
+            msg.id ||
+            (msg.seq != null
+              ? `history-${activeConversationId}-${msg.seq}`
+              : `history-${activeConversationId}-${idx}`),
+        }))
+        setMessages(normalized)
       })
       .catch((err: unknown) => {
         if (!active) return
@@ -265,36 +288,47 @@ export function App() {
   const handleNewChat = async () => {
     if (!apiClient || !activeWorkspaceId) return
     abortActiveStream()
+    const myToken = ++streamTokenRef.current
     setStreamError(null)
     try {
       const created = await createConversation(apiClient, 'New conversation')
+      if (streamTokenRef.current !== myToken) return
       skipBootstrapForConvRef.current = created.id
       setConversations((prev) => [created, ...prev])
       setActiveConversationId(created.id)
       setMessages([])
     } catch (err) {
-      setStreamError(err instanceof Error ? err.message : 'Failed to create conversation')
+      if (streamTokenRef.current === myToken) {
+        setStreamError(err instanceof Error ? err.message : 'Failed to create conversation')
+      }
     }
   }
 
   const handleSend = async (content: string): Promise<boolean> => {
-    if (!apiClient || !activeWorkspaceId) return false
+    if (!apiClient || !activeWorkspaceId || sendingRef.current) return false
+    sendingRef.current = true
+    const myStreamToken = ++streamTokenRef.current
     setStreamError(null)
     let convId = activeConversationId
     try {
       if (!convId) {
         const created = await createConversation(apiClient, content.slice(0, 60))
+        if (streamTokenRef.current !== myStreamToken) {
+          return false
+        }
         skipBootstrapForConvRef.current = created.id
         setConversations((prev) => [created, ...prev])
         setActiveConversationId(created.id)
         convId = created.id
       }
     } catch (err) {
-      setStreamError(err instanceof Error ? err.message : 'Failed to create conversation')
+      if (streamTokenRef.current === myStreamToken) {
+        sendingRef.current = false
+        setStreamError(err instanceof Error ? err.message : 'Failed to create conversation')
+      }
       return false
     }
 
-    const myStreamToken = ++streamTokenRef.current
     const userMsg: Message = {
       id: `local-user-${Date.now()}`,
       role: 'user',
@@ -364,6 +398,7 @@ export function App() {
       }
     } finally {
       if (streamTokenRef.current === myStreamToken) {
+        sendingRef.current = false
         abortRef.current = null
         activeRunIdRef.current = null
         setIsStreaming(false)

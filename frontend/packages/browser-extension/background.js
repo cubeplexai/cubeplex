@@ -185,8 +185,12 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 })
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  if (authorizedTabIds.has(tabId) && (changeInfo.url || changeInfo.status === 'loading')) {
+  if (!authorizedTabIds.has(tabId)) return
+  if (changeInfo.url || changeInfo.status === 'loading') {
     tabRefMap.delete(tabId)
+  }
+  if (changeInfo.url || changeInfo.title) {
+    void broadcastTabs()
   }
 })
 

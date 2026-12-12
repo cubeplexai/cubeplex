@@ -486,6 +486,7 @@ export class GuiAutomationAdapter {
           const trimmed = stdout.trim()
           let imageB64 = trimmed
           let mimeType = 'image/png'
+          const meta: Record<string, unknown> = {}
           if (trimmed.startsWith('{')) {
             try {
               const parsed = JSON.parse(trimmed) as Record<string, unknown>
@@ -508,6 +509,18 @@ export class GuiAutomationAdapter {
               if (typeof dataObj.mime_type === 'string' && dataObj.mime_type.trim()) {
                 mimeType = dataObj.mime_type.trim()
               }
+              for (const numKey of ['logical_width', 'logical_height', 'scale_factor'] as const) {
+                const val = dataObj[numKey]
+                if (typeof val === 'number' && Number.isFinite(val)) {
+                  meta[numKey] = val
+                }
+              }
+              for (const strKey of ['app', 'window_id'] as const) {
+                const val = dataObj[strKey]
+                if (typeof val === 'string' && val.trim()) {
+                  meta[strKey] = val.trim()
+                }
+              }
             } catch (err) {
               if (err instanceof BridgeRpcError) throw err
               throw new BridgeRpcError(
@@ -516,7 +529,7 @@ export class GuiAutomationAdapter {
               )
             }
           }
-          return { image_b64: imageB64, mime_type: mimeType }
+          return { image_b64: imageB64, mime_type: mimeType, ...meta }
         }
 
         case 'click': {

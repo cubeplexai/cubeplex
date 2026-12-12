@@ -243,8 +243,8 @@ export class BridgeWsClient {
       this.clearTimers()
       this.setStatus('disconnected')
       if (this.stopped || myGen !== this.connectGen) return
-      // Permanent revocation/mismatch stops auto-reconnect.
-      if (code === 4001 || code === 4403) {
+      // Permanent revocation/mismatch or superseded connection stops auto-reconnect.
+      if (code === 4001 || code === 4002 || code === 4403) {
         return
       }
       if (code === 4401) {
@@ -285,7 +285,8 @@ export class BridgeWsClient {
       if (namespace === 'fs') {
         result = await this.opts.fsRunner.handle(method, params, requestId)
       } else if (namespace === 'browser' && this.opts.browserAdapter) {
-        result = await this.opts.browserAdapter.handle(method, params, requestId)
+        const timeoutMs = typeof frame.timeout_ms === 'number' ? frame.timeout_ms : undefined
+        result = await this.opts.browserAdapter.handle(method, params, requestId, timeoutMs)
       } else if (namespace === 'gui' && this.opts.guiAdapter) {
         result = await this.opts.guiAdapter.handle(requestId, method, params)
       } else if (namespace === 'shell' && method === 'execute') {

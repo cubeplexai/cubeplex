@@ -78,7 +78,14 @@ describe('GuiAutomationAdapter', () => {
             version: '1',
             ok: true,
             command: 'screenshot',
-            data: { data: 'iVBORw0KGgo=' },
+            data: {
+              data: 'iVBORw0KGgo=',
+              logical_width: 1440,
+              logical_height: 900,
+              scale_factor: 2,
+              app: 'Finder',
+              window_id: 'w1',
+            },
           }),
           stderr: '',
           exitCode: 0,
@@ -106,7 +113,15 @@ describe('GuiAutomationAdapter', () => {
     )
 
     const shot = await adapter.handle('req-2', 'screenshot', { app: 'Finder', window_id: 'w1' })
-    expect(shot).toEqual({ image_b64: 'iVBORw0KGgo=', mime_type: 'image/png' })
+    expect(shot).toEqual({
+      image_b64: 'iVBORw0KGgo=',
+      mime_type: 'image/png',
+      logical_width: 1440,
+      logical_height: 900,
+      scale_factor: 2,
+      app: 'Finder',
+      window_id: 'w1',
+    })
     expect(runCommand).toHaveBeenLastCalledWith(
       '/usr/local/bin/agent-desktop',
       ['screenshot', '--app', 'Finder', '--window-id', 'w1'],
