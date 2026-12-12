@@ -85,8 +85,10 @@ const WS_NEUTRAL_PREFIXES = [
 const SCOPED_ROOT = '/api/v1/'
 
 function isWorkspaceNeutral(path: string): boolean {
-  return WS_NEUTRAL_PREFIXES.some(
-    (p) => path === p || path.startsWith(p + '/') || path.startsWith(p + '?') || path.startsWith(p),
+  return WS_NEUTRAL_PREFIXES.some((p) =>
+    p.endsWith('/')
+      ? path.startsWith(p)
+      : path === p || path.startsWith(`${p}/`) || path.startsWith(`${p}?`),
   )
 }
 
@@ -107,7 +109,29 @@ export function createApiClient(baseUrl: string, config: ApiClientConfig = {}): 
   const authMode: AuthMode = config.authMode ?? 'cookie'
   let workspaceId: string | null = null
   let locale: string | null = readCookie('NEXT_LOCALE') || null
+  let inFlightRefresh: Promise<boolean> | null = null
+  let refreshGeneration = 0
   const unauthorizedHandlers = new Set<() => void>()
+
+  const refreshAccessTokenCoalesced = async (attemptGen: number): Promise<boolean> => {
+    if (!config.refreshAccessToken) return false
+    if (refreshGeneration !== attemptGen) {
+      // Another request already completed a refresh after this request started.
+      return true
+    }
+    if (!inFlightRefresh) {
+      inFlightRefresh = Promise.resolve(config.refreshAccessToken())
+        .then((ok) => {
+          if (ok) refreshGeneration += 1
+          return ok
+        })
+        .catch(() => false)
+        .finally(() => {
+          inFlightRefresh = null
+        })
+    }
+    return inFlightRefresh
+  }
 
   const resolvePath = (path: string): string =>
     workspaceId ? injectWorkspace(path, workspaceId) : path
@@ -172,9 +196,10 @@ export function createApiClient(baseUrl: string, config: ApiClientConfig = {}): 
           credentials,
         })
       }
+      const attemptGen = refreshGeneration
       res = await executeBearer()
       if (res.status === 401 && config.refreshAccessToken) {
-        const refreshed = await config.refreshAccessToken()
+        const refreshed = await refreshAccessTokenCoalesced(attemptGen)
         if (refreshed) {
           res = await executeBearer()
         }

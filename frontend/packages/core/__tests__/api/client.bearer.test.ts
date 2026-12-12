@@ -161,4 +161,66 @@ describe('ApiClient Bearer & multi-server mode', () => {
     expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/auth/desktop/authorize')
     expect(fetchMock.mock.calls[0][1]?.credentials).toBe('include')
   })
+
+  it('keeps /api/v1/memory workspace-scoped while leaving /api/v1/me neutral', async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockImplementation(async () => new Response(JSON.stringify({}), { status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const client = createApiClient('https://cloud.cubeplex.ai', {
+      authMode: 'bearer',
+      getAccessToken: async () => 'tok',
+    })
+    client.setWorkspaceId('ws-99')
+
+    await client.get('/api/v1/memory')
+    await client.get('/api/v1/memory?scope=personal')
+    await client.get('/api/v1/me/desktop/devices')
+
+    expect(fetchMock.mock.calls[0][0]).toBe('https://cloud.cubeplex.ai/api/v1/ws/ws-99/memory')
+    expect(fetchMock.mock.calls[1][0]).toBe(
+      'https://cloud.cubeplex.ai/api/v1/ws/ws-99/memory?scope=personal',
+    )
+    expect(fetchMock.mock.calls[2][0]).toBe('https://cloud.cubeplex.ai/api/v1/me/desktop/devices')
+  })
+
+  it('coalesces concurrent 401 refreshes into a single refreshAccessToken call', async () => {
+    let token = 'stale-jwt'
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+      const auth = (init?.headers as Record<string, string>)?.Authorization
+      if (auth === 'Bearer stale-jwt') {
+        return new Response('Unauthorized', { status: 401 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    let resolveRefresh!: (v: boolean) => void
+    const refreshAccessToken = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveRefresh = (ok: boolean) => {
+            if (ok) token = 'fresh-jwt'
+            resolve(ok)
+          }
+        }),
+    )
+
+    const client = createApiClient('https://cloud.cubeplex.ai', {
+      authMode: 'bearer',
+      getAccessToken: async () => token,
+      refreshAccessToken,
+    })
+
+    const p1 = client.get('/api/v1/workspaces')
+    const p2 = client.get('/api/v1/auth/me')
+    await vi.waitFor(() => expect(refreshAccessToken).toHaveBeenCalledTimes(1))
+    resolveRefresh(true)
+
+    const [r1, r2] = await Promise.all([p1, p2])
+    expect(r1.status).toBe(200)
+    expect(r2.status).toBe(200)
+    expect(refreshAccessToken).toHaveBeenCalledTimes(1)
+  })
 })

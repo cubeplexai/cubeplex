@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { useTranslations } from 'next-intl'
 import Link from 'next/link'
@@ -58,15 +58,26 @@ export function DesktopAuthorizePage() {
   const [orgChoices, setOrgChoices] = useState<string[]>([])
   const [selectedOrgId, setSelectedOrgId] = useState<string>(initialOrgId)
   const [redirectUrl, setRedirectUrl] = useState<string>('')
+  const submittingRef = useRef(false)
+  const paramsKey = searchParams.toString()
 
   const buildLoginRedirect = () => {
-    const qs = searchParams.toString()
-    const nextPath = `/auth/desktop/authorize${qs ? `?${qs}` : ''}`
+    const nextPath = `/auth/desktop/authorize${paramsKey ? `?${paramsKey}` : ''}`
     return `/login?next=${encodeURIComponent(nextPath)}`
   }
 
   useEffect(() => {
-    if (!paramsValid) return
+    submittingRef.current = false
+    setRedirectUrl('')
+    setOrgChoices([])
+    setSelectedOrgId(initialOrgId)
+    if (!paramsValid) {
+      setStatus('error')
+      setErrorMsg(t('invalidParams'))
+      return
+    }
+    setStatus('loading')
+    setErrorMsg('')
     let active = true
     getMe(client)
       .then((profile) => {
@@ -95,11 +106,12 @@ export function DesktopAuthorizePage() {
     return () => {
       active = false
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- router/t are stable
-  }, [client, paramsValid])
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- router, t, and buildLoginRedirect derive from paramsKey
+  }, [client, initialOrgId, paramsKey, paramsValid])
 
   const handleAuthorize = async () => {
-    if (!paramsValid || status === 'submitting') return
+    if (!paramsValid || status !== 'ready' || submittingRef.current) return
+    submittingRef.current = true
     setStatus('submitting')
     setErrorMsg('')
     try {
@@ -143,6 +155,8 @@ export function DesktopAuthorizePage() {
       }
       setErrorMsg(err instanceof Error ? err.message : t('genericError'))
       setStatus('error')
+    } finally {
+      submittingRef.current = false
     }
   }
 
