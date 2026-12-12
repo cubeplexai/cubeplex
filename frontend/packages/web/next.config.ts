@@ -63,6 +63,13 @@ export const nextConfig: NextConfig = {
         source: '/admin/:path*',
         headers: [{ key: 'Content-Security-Policy', value: ADMIN_CSP }],
       },
+      {
+        source: '/auth/desktop/:path*',
+        headers: [
+          { key: 'X-Frame-Options', value: 'DENY' },
+          { key: 'Content-Security-Policy', value: "frame-ancestors 'none'" },
+        ],
+      },
     ]
   },
   async rewrites() {
