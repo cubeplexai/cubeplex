@@ -79,7 +79,7 @@ class DesktopBridgeSandbox(Sandbox):
     @property
     def capabilities(self) -> SandboxCapabilities:
         return SandboxCapabilities(
-            background=True,
+            background=False,
             reconnect=False,
             persistent_volume=True,
             pause=False,
@@ -131,22 +131,36 @@ class DesktopBridgeSandbox(Sandbox):
     ) -> ExecuteResult:
         del as_root
         merged_envs = {**self._run_env, **(envs or {})}
-        timeout_ms = max(1_000, int((timeout or 60) * 1000))
+        raw_timeout_ms = int((60 if timeout is None else timeout) * 1000)
+        cmd_timeout_ms = max(1_000, min(raw_timeout_ms, 595_000))
+        rpc_timeout_ms = min(cmd_timeout_ms + 5_000, 600_000)
         res = await self._call(
             "shell",
             "execute",
             {
                 "command": command,
                 "cwd": self._workdir,
-                "timeout_ms": timeout_ms,
+                "timeout_ms": cmd_timeout_ms,
                 "envs": merged_envs,
             },
-            timeout_ms=min(timeout_ms + 5_000, 600_000),
+            timeout_ms=rpc_timeout_ms,
             on_chunk=on_chunk,
         )
         return ExecuteResult(
             output=str(res.get("output", "")),
             exit_code=int(res["exit_code"]) if res.get("exit_code") is not None else None,
+        )
+
+    async def observe(self, handle: ProcessHandle) -> ProcessSnapshot:
+        res = await self._call("shell", "observe", {"provider_ref": handle.provider_ref})
+        raw_status = str(res.get("status", "running"))
+        status_lit = raw_status if raw_status in {"running", "exited", "killed"} else "running"
+        return ProcessSnapshot(
+            status=status_lit,  # type: ignore[arg-type]
+            exit_code=int(res["exit_code"]) if res.get("exit_code") is not None else None,
+            new_output="",
+            log_cursor=handle.log_cursor,
+            error=str(res["error"]) if res.get("error") is not None else None,
         )
 
     async def start(
@@ -215,12 +229,13 @@ class DesktopBridgeSandbox(Sandbox):
                     "path": path,
                     "content_b64": base64.b64encode(content).decode("ascii"),
                 },
+                timeout_ms=120_000,
             )
 
     async def download(self, paths: list[str]) -> list[tuple[str, bytes]]:
         results: list[tuple[str, bytes]] = []
         for path in paths:
-            res = await self._call("fs", "read_bytes", {"path": path})
+            res = await self._call("fs", "read_bytes", {"path": path}, timeout_ms=120_000)
             raw_b64 = str(res.get("content_b64", ""))
             results.append((path, base64.b64decode(raw_b64)))
         return results
@@ -260,7 +275,7 @@ class DesktopBridgeSandbox(Sandbox):
     def stream_file(self, path: str) -> AbstractAsyncContextManager[AsyncIterator[bytes]]:
         @asynccontextmanager
         async def _stream() -> AsyncIterator[AsyncIterator[bytes]]:
-            res = await self._call("fs", "read_bytes", {"path": path})
+            res = await self._call("fs", "read_bytes", {"path": path}, timeout_ms=120_000)
             data = base64.b64decode(str(res.get("content_b64", "")))
 
             async def _gen() -> AsyncIterator[bytes]:

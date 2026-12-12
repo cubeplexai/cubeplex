@@ -12,7 +12,7 @@ from typing import Any
 from fastapi import WebSocket, WebSocketDisconnect
 from loguru import logger
 from pydantic import ValidationError
-from sqlalchemy import update
+from sqlalchemy import select, update
 
 from cubeplex.auth.desktop import decode_desktop_access_token
 from cubeplex.db.engine import async_session_maker
@@ -27,8 +27,12 @@ from cubeplex.desktop.protocol import (
     parse_client_frame,
 )
 from cubeplex.desktop.registry import DEFAULT_ONLINE_TTL_SECONDS, DesktopDeviceRouter
+from cubeplex.models import User
 from cubeplex.models.desktop import DesktopDevice
 from cubeplex.repositories.desktop import DesktopAuthRepository
+
+KEEPALIVE_INTERVAL_SECONDS = 20.0
+MAX_TRACKED_RUN_IDS = 128
 
 
 def _extract_bearer_token(websocket: WebSocket) -> str | None:
@@ -42,10 +46,38 @@ def _extract_bearer_token(websocket: WebSocket) -> str | None:
     return token or None
 
 
-async def _authenticate_ws(websocket: WebSocket) -> tuple[str, str, str] | None:
-    """Validate Bearer desktop JWT and active DB session/device.
+async def _validate_active_access(
+    *,
+    session_id: str,
+    user_id: str,
+    org_id: str,
+    device_id: str,
+) -> bool:
+    async with async_session_maker() as session:
+        is_active = (
+            await session.execute(
+                select(User.is_active).where(User.id == user_id)  # type: ignore[call-overload]
+            )
+        ).scalar_one_or_none()
+        if not is_active:
+            return False
+        repo = DesktopAuthRepository(session)
+        pair = await repo.get_active_session_and_device(
+            session_id=session_id,
+            user_id=user_id,
+            org_id=org_id,
+            device_id=device_id,
+        )
+        if pair is None:
+            return False
+        _, device = pair
+        return device.id == device_id and device.status != "revoked"
 
-    Returns ``(device_id, user_id, org_id)`` on success, or ``None`` if invalid.
+
+async def _authenticate_ws(websocket: WebSocket) -> tuple[str, str, str, str, datetime] | None:
+    """Validate Bearer desktop JWT, active User, and active DB session/device.
+
+    Returns ``(device_id, user_id, org_id, session_id, expires_at)`` on success.
     """
     token = _extract_bearer_token(websocket)
     if not token:
@@ -53,20 +85,15 @@ async def _authenticate_ws(websocket: WebSocket) -> tuple[str, str, str] | None:
     claims = decode_desktop_access_token(token)
     if claims is None:
         return None
-    async with async_session_maker() as session:
-        repo = DesktopAuthRepository(session)
-        pair = await repo.get_active_session_and_device(
-            session_id=claims.session_id,
-            user_id=claims.user_id,
-            org_id=claims.org_id,
-            device_id=claims.device_id,
-        )
-        if pair is None:
-            return None
-        _, device = pair
-        if device.id != claims.device_id or device.status == "revoked":
-            return None
-        return device.id, device.user_id, device.org_id
+    ok = await _validate_active_access(
+        session_id=claims.session_id,
+        user_id=claims.user_id,
+        org_id=claims.org_id,
+        device_id=claims.device_id,
+    )
+    if not ok:
+        return None
+    return claims.device_id, claims.user_id, claims.org_id, claims.session_id, claims.expires_at
 
 
 async def _update_device_record(
@@ -121,17 +148,38 @@ async def handle_desktop_bridge_ws(
         await websocket.close(code=4401, reason="Unauthorized desktop session")
         return
 
-    device_id, user_id, org_id = auth_info
+    device_id, user_id, org_id, session_id, expires_at = auth_info
     gateway_id = f"gw-{uuid.uuid4().hex[:12]}"
     await websocket.accept()
 
+    ws_send_lock = asyncio.Lock()
     in_flight_requests: dict[str, str] = {}  # request_id -> run_id
-    known_run_ids: set[str] = set()
+    known_run_ids: list[str] = []
     stop_event = asyncio.Event()
+    superseded = False
+    background_tasks: set[asyncio.Task[Any]] = set()
 
+    async def _send_text(text: str) -> None:
+        async with ws_send_lock:
+            await websocket.send_text(text)
+
+    async def _close_ws(code: int, reason: str) -> None:
+        async with ws_send_lock:
+            with suppress(Exception):
+                await websocket.close(code=code, reason=reason)
+
+    def _track_run(run_id: str) -> None:
+        if run_id in known_run_ids:
+            known_run_ids.remove(run_id)
+        known_run_ids.append(run_id)
+        if len(known_run_ids) > MAX_TRACKED_RUN_IDS:
+            del known_run_ids[:-MAX_TRACKED_RUN_IDS]
+
+    # Take ownership of the online key and evict any older gateway for this device.
     await router.mark_online(
         device_id, gateway_id=gateway_id, ttl_seconds=DEFAULT_ONLINE_TTL_SECONDS
     )
+    await router.disconnect_device(device_id, reason="superseded", except_gateway_id=gateway_id)
     await _update_device_record(device_id, status="online")
     logger.info(
         "[desktop-bridge] connected device={} user={} org={} gw={}",
@@ -141,7 +189,62 @@ async def handle_desktop_bridge_ws(
         gateway_id,
     )
 
+    async def _trigger_run_stop(target_runs: list[str]) -> None:
+        if run_manager is None:
+            return
+        notify_fn = getattr(run_manager, "notify_run_stop", None)
+        cancel_fn = getattr(run_manager, "cancel_run", None)
+        for rid in target_runs:
+            with suppress(Exception):
+                if callable(notify_fn):
+                    await notify_fn(rid)
+                elif callable(cancel_fn):
+                    await cancel_fn(rid)
+
+    async def _keepalive_loop() -> None:
+        nonlocal superseded
+        while not stop_event.is_set():
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=KEEPALIVE_INTERVAL_SECONDS)
+                return
+            except TimeoutError:
+                pass
+
+            if datetime.now(UTC) >= expires_at:
+                await _close_ws(4401, "Desktop access token expired")
+                stop_event.set()
+                return
+
+            still_valid = await _validate_active_access(
+                session_id=session_id,
+                user_id=user_id,
+                org_id=org_id,
+                device_id=device_id,
+            )
+            if not still_valid:
+                await _close_ws(4001, "Desktop session revoked")
+                stop_event.set()
+                return
+
+            still_owner = await router.renew_online(
+                device_id,
+                gateway_id=gateway_id,
+                ttl_seconds=DEFAULT_ONLINE_TTL_SECONDS,
+            )
+            if not still_owner:
+                superseded = True
+                await _close_ws(4002, "Superseded by newer connection")
+                stop_event.set()
+                return
+
+            try:
+                await _send_text(PingFrame(ts=int(datetime.now(UTC).timestamp())).model_dump_json())
+            except Exception:  # noqa: BLE001
+                stop_event.set()
+                return
+
     async def _redis_to_ws() -> None:
+        nonlocal superseded
         async with router.subscribe_device_requests(device_id) as pubsub:
             while not stop_event.is_set():
                 msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
@@ -158,9 +261,13 @@ async def handle_desktop_bridge_ws(
 
                 frame_type = payload.get("type")
                 if frame_type == "disconnect":
+                    except_gw = payload.get("except_gateway_id")
+                    if except_gw == gateway_id:
+                        continue
                     reason = str(payload.get("reason") or "revoked")
-                    with suppress(Exception):
-                        await websocket.close(code=4001, reason=reason)
+                    if reason == "superseded":
+                        superseded = True
+                    await _close_ws(4001, reason)
                     stop_event.set()
                     return
                 if frame_type == "rpc.request":
@@ -168,10 +275,11 @@ async def handle_desktop_bridge_ws(
                     run_id = payload.get("run_id")
                     if isinstance(req_id, str) and isinstance(run_id, str):
                         in_flight_requests[req_id] = run_id
-                        known_run_ids.add(run_id)
-                await websocket.send_text(payload_str)
+                        _track_run(run_id)
+                await _send_text(payload_str)
 
     async def _ws_to_redis() -> None:
+        nonlocal superseded
         try:
             while not stop_event.is_set():
                 raw_text = await websocket.receive_text()
@@ -184,15 +292,20 @@ async def handle_desktop_bridge_ws(
                     logger.warning("[desktop-bridge] ignoring malformed frame from {}", device_id)
                     continue
 
-                await router.mark_online(
+                still_owner = await router.renew_online(
                     device_id,
                     gateway_id=gateway_id,
                     ttl_seconds=DEFAULT_ONLINE_TTL_SECONDS,
                 )
+                if not still_owner:
+                    superseded = True
+                    await _close_ws(4002, "Superseded by newer connection")
+                    stop_event.set()
+                    return
 
                 if isinstance(frame, HelloFrame):
                     if frame.device_id != device_id:
-                        await websocket.close(code=4403, reason="Device ID mismatch")
+                        await _close_ws(4403, "Device ID mismatch")
                         stop_event.set()
                         return
                     await _update_device_record(
@@ -211,7 +324,9 @@ async def handle_desktop_bridge_ws(
                         authorized_roots_json=[r.model_dump() for r in frame.authorized_roots],
                     )
                 elif isinstance(frame, PingFrame):
-                    await websocket.send_text(PongFrame(ts=frame.ts).model_dump_json())
+                    await _send_text(PongFrame(ts=frame.ts).model_dump_json())
+                elif isinstance(frame, PongFrame):
+                    continue
                 elif isinstance(frame, RpcChunkFrame):
                     if frame.request_id in in_flight_requests:
                         await router.publish_rpc_event(frame.request_id, frame)
@@ -220,7 +335,7 @@ async def handle_desktop_bridge_ws(
                         in_flight_requests.pop(frame.request_id, None)
                         await router.publish_rpc_event(frame.request_id, frame)
                 elif isinstance(frame, EmergencyStopFrame):
-                    # Fail all currently in-flight RPCs on this device immediately.
+                    active_runs = set(in_flight_requests.values())
                     for req_id in list(in_flight_requests.keys()):
                         in_flight_requests.pop(req_id, None)
                         await router.fail_pending_request(
@@ -228,18 +343,16 @@ async def handle_desktop_bridge_ws(
                             code="USER_ABORTED",
                             message="Aborted by user kill switch",
                         )
-                    # Cancel only runs that were actually dispatched to this device.
+                    allowed_runs = set(known_run_ids)
                     target_runs = (
-                        [rid for rid in frame.run_ids if rid in known_run_ids]
+                        [rid for rid in frame.run_ids if rid in allowed_runs]
                         if frame.run_ids
-                        else list(known_run_ids)
+                        else list(active_runs or allowed_runs)
                     )
-                    if run_manager is not None:
-                        cancel_fn = getattr(run_manager, "cancel_run", None)
-                        if callable(cancel_fn):
-                            for rid in target_runs:
-                                with suppress(Exception):
-                                    await cancel_fn(rid)
+                    if target_runs:
+                        task = asyncio.create_task(_trigger_run_stop(target_runs))
+                        background_tasks.add(task)
+                        task.add_done_callback(background_tasks.discard)
         except WebSocketDisconnect:
             stop_event.set()
         except Exception:  # noqa: BLE001
@@ -248,9 +361,10 @@ async def handle_desktop_bridge_ws(
 
     reader_task = asyncio.create_task(_ws_to_redis())
     writer_task = asyncio.create_task(_redis_to_ws())
+    keepalive_task = asyncio.create_task(_keepalive_loop())
     try:
         _, pending = await asyncio.wait(
-            {reader_task, writer_task},
+            {reader_task, writer_task, keepalive_task},
             return_when=asyncio.FIRST_COMPLETED,
         )
         stop_event.set()
@@ -259,17 +373,27 @@ async def handle_desktop_bridge_ws(
             with suppress(asyncio.CancelledError, Exception):
                 await task
     finally:
-        for req_id in list(in_flight_requests.keys()):
-            in_flight_requests.pop(req_id, None)
+        for task in list(background_tasks):
             with suppress(Exception):
-                await router.fail_pending_request(
-                    req_id,
-                    code="DEVICE_OFFLINE",
-                    message="Desktop device disconnected",
-                )
+                await task
+        released = False
         with suppress(Exception):
-            await router.mark_offline(device_id, gateway_id=gateway_id)
-        with suppress(Exception):
-            if not await router.is_device_online(device_id):
+            released = await router.mark_offline(device_id, gateway_id=gateway_id)
+        if not superseded and released:
+            for req_id in list(in_flight_requests.keys()):
+                in_flight_requests.pop(req_id, None)
+                with suppress(Exception):
+                    await router.fail_pending_request(
+                        req_id,
+                        code="DEVICE_OFFLINE",
+                        message="Desktop device disconnected",
+                    )
+            with suppress(Exception):
                 await _update_device_record(device_id, status="offline")
-        logger.info("[desktop-bridge] disconnected device={} gw={}", device_id, gateway_id)
+        logger.info(
+            "[desktop-bridge] disconnected device={} gw={} superseded={} released={}",
+            device_id,
+            gateway_id,
+            superseded,
+            released,
+        )

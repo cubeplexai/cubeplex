@@ -5,20 +5,26 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response, WebSocket, status
+from fastapi import (
+    APIRouter,
+    Body,
+    Depends,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    WebSocket,
+    status,
+)
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from cubeplex.auth.dependencies import (
-    current_active_user,
-    get_desktop_org_id,
-    resolve_current_org_id,
-)
+from cubeplex.auth.dependencies import current_active_user, get_desktop_org_id
 from cubeplex.db import get_session
 from cubeplex.desktop.gateway import handle_desktop_bridge_ws
 from cubeplex.desktop.registry import DesktopDeviceRouter
-from cubeplex.models import User
+from cubeplex.models import OrganizationMembership, User
 from cubeplex.models.desktop import DesktopDevice, DesktopSession
 from cubeplex.utils.time import utc_isoformat
 
@@ -28,6 +34,7 @@ bridge_ws_router = APIRouter(prefix="/desktop/bridge", tags=["desktop-bridge"])
 
 class DesktopDeviceOut(BaseModel):
     id: str
+    org_id: str
     name: str
     platform: str
     arch: str
@@ -54,11 +61,46 @@ def _get_router_from_request(request: Request) -> DesktopDeviceRouter | None:
     return getattr(request.app.state, "desktop_device_router", None)
 
 
-async def _resolve_org_for_device_route(user: User, session: AsyncSession) -> str:
+async def _allowed_org_ids_for_user(
+    user: User,
+    session: AsyncSession,
+    *,
+    requested_org_id: str | None = None,
+) -> list[str]:
+    """Resolve allowed org IDs for `/me/desktop/devices`.
+
+    Desktop Bearer sessions are strictly pinned to ``desktop_org_id``.
+    Browser sessions may specify ``org_id`` (validated against membership) or
+    omit it to manage devices across all organizations the user belongs to.
+    """
     desktop_org_id = get_desktop_org_id()
     if desktop_org_id is not None:
-        return desktop_org_id
-    return await resolve_current_org_id(user, session)
+        if requested_org_id is not None and requested_org_id != desktop_org_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Desktop session is scoped to a different organization",
+            )
+        return [desktop_org_id]
+
+    member_orgs = list(
+        (
+            await session.execute(
+                select(OrganizationMembership.org_id).where(  # type: ignore[call-overload]
+                    OrganizationMembership.user_id == user.id
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if requested_org_id is not None:
+        if requested_org_id not in member_orgs:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You are not a member of the requested organization",
+            )
+        return [requested_org_id]
+    return member_orgs
 
 
 async def _serialize_device(
@@ -70,6 +112,7 @@ async def _serialize_device(
         effective_status = "online" if await router.is_device_online(device.id) else "offline"
     return DesktopDeviceOut(
         id=device.id,
+        org_id=device.org_id,
         name=device.name,
         platform=device.platform,
         arch=device.arch,
@@ -86,13 +129,16 @@ async def list_my_desktop_devices(
     request: Request,
     user: Annotated[User, Depends(current_active_user)],
     session: Annotated[AsyncSession, Depends(get_session)],
+    org_id: Annotated[str | None, Query()] = None,
 ) -> list[DesktopDeviceOut]:
-    org_id = await _resolve_org_for_device_route(user, session)
+    allowed_orgs = await _allowed_org_ids_for_user(user, session, requested_org_id=org_id)
+    if not allowed_orgs:
+        return []
     stmt = (
         select(DesktopDevice)
         .where(
             DesktopDevice.user_id == user.id,  # type: ignore[arg-type]
-            DesktopDevice.org_id == org_id,  # type: ignore[arg-type]
+            DesktopDevice.org_id.in_(allowed_orgs),  # type: ignore[attr-defined]
             DesktopDevice.status != "revoked",  # type: ignore[arg-type]
         )
         .order_by(DesktopDevice.created_at.desc())  # type: ignore[attr-defined]
@@ -110,14 +156,18 @@ async def rename_my_desktop_device(
     user: Annotated[User, Depends(current_active_user)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> DesktopDeviceOut:
-    org_id = await _resolve_org_for_device_route(user, session)
+    allowed_orgs = await _allowed_org_ids_for_user(user, session)
+    if not allowed_orgs:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Desktop device not found"
+        )
     device = (
         (
             await session.execute(
                 select(DesktopDevice).where(
                     DesktopDevice.id == device_id,  # type: ignore[arg-type]
                     DesktopDevice.user_id == user.id,  # type: ignore[arg-type]
-                    DesktopDevice.org_id == org_id,  # type: ignore[arg-type]
+                    DesktopDevice.org_id.in_(allowed_orgs),  # type: ignore[attr-defined]
                     DesktopDevice.status != "revoked",  # type: ignore[arg-type]
                 )
             )
@@ -143,14 +193,18 @@ async def revoke_my_desktop_device(
     user: Annotated[User, Depends(current_active_user)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> Response:
-    org_id = await _resolve_org_for_device_route(user, session)
+    allowed_orgs = await _allowed_org_ids_for_user(user, session)
+    if not allowed_orgs:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Desktop device not found"
+        )
     device = (
         (
             await session.execute(
                 select(DesktopDevice).where(
                     DesktopDevice.id == device_id,  # type: ignore[arg-type]
                     DesktopDevice.user_id == user.id,  # type: ignore[arg-type]
-                    DesktopDevice.org_id == org_id,  # type: ignore[arg-type]
+                    DesktopDevice.org_id.in_(allowed_orgs),  # type: ignore[attr-defined]
                 )
             )
         )

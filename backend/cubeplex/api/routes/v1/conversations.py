@@ -1618,14 +1618,17 @@ async def send_message(
                 if row is None or row.status not in {"pending", "attached"}:
                     raise AttachmentReferenceInvalidError(fid)
 
-    if request_obj.execution_target_type == "cloud_sandbox" and request_obj.execution_device_id:
+    if (
+        request_obj.execution_target_type == "cloud_sandbox"
+        and request_obj.execution_device_id is not None
+    ):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="execution_device_id cannot be set when execution_target_type is cloud_sandbox",
         )
     if (
         request_obj.execution_target_type == "desktop_device"
-        and not request_obj.execution_device_id
+        and not (request_obj.execution_device_id or "").strip()
     ):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1637,8 +1640,14 @@ async def send_message(
             detail="execution_target_type is required when execution_device_id is provided",
         )
 
-    effective_target_type = request_obj.execution_target_type
-    effective_device_id = request_obj.execution_device_id
+    effective_target_type: Literal["cloud_sandbox", "desktop_device"] | None = (
+        request_obj.execution_target_type
+    )
+    effective_device_id: str | None = (
+        request_obj.execution_device_id.strip()
+        if request_obj.execution_device_id is not None
+        else None
+    )
     if effective_target_type == "desktop_device" and effective_device_id is not None:
         from sqlalchemy import select
 
@@ -1672,26 +1681,6 @@ async def send_message(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="Desktop device has been revoked",
                 )
-
-    if effective_target_type is not None:
-        from sqlalchemy import update
-
-        async with async_session_maker() as _pref_session:
-            await _pref_session.execute(
-                update(Conversation)
-                .where(
-                    Conversation.id == conversation_id,  # type: ignore[arg-type]
-                    Conversation.org_id == ctx.org_id,  # type: ignore[arg-type]
-                    Conversation.workspace_id == ctx.workspace_id,  # type: ignore[arg-type]
-                )
-                .values(
-                    last_execution_target_type=effective_target_type,
-                    last_execution_device_id=(
-                        effective_device_id if effective_target_type == "desktop_device" else None
-                    ),
-                )
-            )
-            await _pref_session.commit()
 
     # Load the model catalog before admission. Preset resolution itself happens
     # in the admission transaction so an invalid selection cannot attach files
@@ -1734,6 +1723,30 @@ async def send_message(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise InvalidInputError(message=str(exc)) from exc
+
+    # Persist sticky execution preference ONLY after conversation access &
+    # admission succeed. Turns that omit execution_target_type default to
+    # cloud_sandbox and reset the sticky pointer so HITL resume stays aligned.
+    from sqlalchemy import update as _sa_update
+
+    sticky_target: Literal["cloud_sandbox", "desktop_device"] = (
+        effective_target_type or "cloud_sandbox"
+    )
+    sticky_device_id = effective_device_id if sticky_target == "desktop_device" else None
+    async with async_session_maker() as _pref_session:
+        await _pref_session.execute(
+            _sa_update(Conversation)
+            .where(
+                Conversation.id == conversation_id,  # type: ignore[arg-type]
+                Conversation.org_id == ctx.org_id,  # type: ignore[arg-type]
+                Conversation.workspace_id == ctx.workspace_id,  # type: ignore[arg-type]
+            )
+            .values(
+                last_execution_target_type=sticky_target,
+                last_execution_device_id=sticky_device_id,
+            )
+        )
+        await _pref_session.commit()
 
     (
         _topic_id,
@@ -2769,6 +2782,15 @@ async def submit_sandbox_confirm(
             )
         run_id = persisted_run_id
 
+    resume_target_type: Literal["cloud_sandbox", "desktop_device"] | None = (
+        "desktop_device"
+        if conversation.last_execution_target_type == "desktop_device"
+        and conversation.last_execution_device_id
+        else None
+    )
+    resume_device_id = (
+        conversation.last_execution_device_id if resume_target_type == "desktop_device" else None
+    )
     run_manager = raw_request.app.state.run_manager
     answer = ApproveAnswer(decision=body.decision, reason=body.reason)
     run_ctx = RunContext(
@@ -2784,6 +2806,8 @@ async def submit_sandbox_confirm(
         topic_creator_user_id=_topic_creator_user_id,
         conversation_creator_user_id=conversation.creator_user_id,
         trigger=await _trigger_for_resume(rds, run_id=run_id),
+        execution_target_type=resume_target_type,
+        execution_device_id=resume_device_id,
     )
     try:
         new_run_id = await run_manager.resume_run_with_answer(
@@ -2886,6 +2910,15 @@ async def submit_ask_user_answer(
             )
         run_id = persisted_run_id
 
+    resume_target_type: Literal["cloud_sandbox", "desktop_device"] | None = (
+        "desktop_device"
+        if conversation.last_execution_target_type == "desktop_device"
+        and conversation.last_execution_device_id
+        else None
+    )
+    resume_device_id = (
+        conversation.last_execution_device_id if resume_target_type == "desktop_device" else None
+    )
     run_manager = raw_request.app.state.run_manager
     run_ctx = RunContext(
         user_id=ctx.user.id,
@@ -2900,6 +2933,8 @@ async def submit_ask_user_answer(
         topic_creator_user_id=_topic_creator_user_id,
         conversation_creator_user_id=conversation.creator_user_id,
         trigger=await _trigger_for_resume(rds, run_id=run_id),
+        execution_target_type=resume_target_type,
+        execution_device_id=resume_device_id,
     )
     try:
         new_run_id = await run_manager.resume_run_with_answer(

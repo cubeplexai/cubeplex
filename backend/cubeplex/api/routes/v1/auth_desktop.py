@@ -238,7 +238,6 @@ async def refresh_desktop_token(
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> DesktopTokenOut:
     """Rotate a desktop refresh token; replay of any rotated token revokes the entire session."""
-    del request
     repo = DesktopAuthRepository(session)
     result = await repo.rotate_refresh_token(body.refresh_token)
     if (
@@ -249,6 +248,11 @@ async def refresh_desktop_token(
     ):
         # Persist revocation on replay/revoked-device/inactive-user before returning 401.
         await session.commit()
+        if result.status == "reused" and result.device is not None:
+            bridge_router = getattr(request.app.state, "desktop_device_router", None)
+            if bridge_router is not None:
+                await bridge_router.mark_offline(result.device.id)
+                await bridge_router.disconnect_device(result.device.id, reason="refresh_reused")
         detail = (
             "Refresh token reuse detected; session revoked"
             if result.status == "reused"
@@ -288,4 +292,9 @@ async def logout_desktop(
     repo = DesktopAuthRepository(session)
     revoked = await repo.revoke_session(desktop_session_id, user_id=user.id)
     await session.commit()
+    desktop_device_id = getattr(request.state, "desktop_device_id", None)
+    bridge_router = getattr(request.app.state, "desktop_device_router", None)
+    if revoked and isinstance(desktop_device_id, str) and bridge_router is not None:
+        await bridge_router.mark_offline(desktop_device_id)
+        await bridge_router.disconnect_device(desktop_device_id, reason="logged_out")
     return DesktopLogoutOut(revoked=revoked)

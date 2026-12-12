@@ -182,7 +182,7 @@ def test_desktop_bridge_sandbox_capabilities() -> None:
     )
     assert sb.provider_name == "desktop_bridge"
     assert sb.id == "desktop:ddev-1"
-    assert sb.capabilities.background is True
+    assert sb.capabilities.background is False
     assert sb.capabilities.persistent_volume is True
     assert sb.capabilities.pause is False
     assert sb.capabilities.terminal is False
@@ -339,11 +339,13 @@ async def test_desktop_device_router_rpc_streaming_and_offline_fast_fail() -> No
     await gw_task2
     assert exc2.value.code == "DEVICE_OFFLINE"
 
-    # Gateway-scoped mark_offline does not clobber a newer gateway's online key.
+    # Gateway-scoped mark_offline and renew_online respect ownership.
     await router.mark_online("ddev-1", gateway_id="gw-2")
-    await router.mark_offline("ddev-1", gateway_id="gw-1")
+    assert await router.renew_online("ddev-1", gateway_id="gw-1") is False
+    assert await router.renew_online("ddev-1", gateway_id="gw-2") is True
+    assert await router.mark_offline("ddev-1", gateway_id="gw-1") is False
     assert await router.is_device_online("ddev-1") is True
-    await router.mark_offline("ddev-1", gateway_id="gw-2")
+    assert await router.mark_offline("ddev-1", gateway_id="gw-2") is True
     assert await router.is_device_online("ddev-1") is False
 
     # Error payload propagation.

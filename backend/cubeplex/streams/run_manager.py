@@ -826,6 +826,11 @@ async def _stage_run_attachments(
 
     from cubeplex.sandbox.lazy import LazySandbox as _LazySandbox
 
+    if getattr(sandbox, "provider_name", None) == "desktop_bridge":
+        # Desktop Local Bridge targets user-authorized local folders; do not
+        # eagerly stage cloud /workspace/uploads paths outside authorizedRoots.
+        return
+
     if isinstance(sandbox, _LazySandbox) and not sandbox.initialized:
 
         async def _lazy_hydrate_images(raw_sandbox: Any) -> None:
@@ -5126,17 +5131,20 @@ class RunManager:
                 )
                 from cubeplex.tools.builtin.sandbox_config import make_session_loader
 
-                try:
-                    _sb_provider = get_provider_registry().get(
-                        getattr(sandbox, "provider_name", None)
+                _sandbox_provider_name = getattr(sandbox, "provider_name", None)
+                if _sandbox_provider_name == "desktop_bridge":
+                    _sb_default_image = ""
+                    _sb_egress_ok = False
+                else:
+                    try:
+                        _sb_provider = get_provider_registry().get(_sandbox_provider_name)
+                    except UnknownSandboxProviderError:
+                        _sb_provider = get_provider_registry().default()
+                    _sb_default_image = resolve_default_image(_sb_provider)
+                    _sb_egress_ok = (
+                        bool(str(_sb_cfg.get("sandbox.egress_exchange_host", "") or "").strip())
+                        and _sb_provider.capabilities.egress_proxy
                     )
-                except UnknownSandboxProviderError:
-                    _sb_provider = get_provider_registry().default()
-                _sb_default_image = resolve_default_image(_sb_provider)
-                _sb_egress_ok = (
-                    bool(str(_sb_cfg.get("sandbox.egress_exchange_host", "") or "").strip())
-                    and _sb_provider.capabilities.egress_proxy
-                )
                 _sb_env_user_id = (
                     sandbox.owner_user_id if isinstance(sandbox, _LazySandbox) else ctx.user_id
                 )

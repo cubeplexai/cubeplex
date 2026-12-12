@@ -122,6 +122,7 @@ class DisconnectFrame(BaseModel):
 
     type: Literal["disconnect"] = "disconnect"
     reason: str = Field(default="revoked", max_length=128)
+    except_gateway_id: str | None = None
 
 
 ClientFrame = Annotated[
@@ -130,7 +131,8 @@ ClientFrame = Annotated[
     | RpcChunkFrame
     | RpcResponseFrame
     | EmergencyStopFrame
-    | PingFrame,
+    | PingFrame
+    | PongFrame,
     Field(discriminator="type"),
 ]
 

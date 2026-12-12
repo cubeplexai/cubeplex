@@ -23,6 +23,20 @@ from cubeplex.desktop.protocol import (
 
 DEFAULT_ONLINE_TTL_SECONDS = 60
 
+_LUA_RENEW_IF_OWNER = """
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+    return redis.call("EXPIRE", KEYS[1], tonumber(ARGV[2]))
+end
+return 0
+"""
+
+_LUA_DELETE_IF_OWNER = """
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+    return redis.call("DEL", KEYS[1])
+end
+return 0
+"""
+
 
 class DesktopBridgeError(Exception):
     """Structured error surfaced by the Local Bridge router or desktop client."""
@@ -65,19 +79,47 @@ class DesktopDeviceRouter:
     ) -> None:
         await self._redis.set(self._online_key(device_id), gateway_id, ex=ttl_seconds)
 
-    async def mark_offline(self, device_id: str, *, gateway_id: str | None = None) -> None:
+    async def renew_online(
+        self,
+        device_id: str,
+        *,
+        gateway_id: str,
+        ttl_seconds: int = DEFAULT_ONLINE_TTL_SECONDS,
+    ) -> bool:
+        """Conditionally extend TTL only if ``gateway_id`` still owns the online key."""
         key = self._online_key(device_id)
-        if gateway_id is None:
-            await self._redis.delete(key)
-            return
-        # Only clear the key if it still belongs to this gateway connection so a
-        # quick reconnect on another replica is not clobbered by the old close handler.
+        eval_fn = getattr(self._redis, "eval", None)
+        if callable(eval_fn):
+            res = await eval_fn(_LUA_RENEW_IF_OWNER, 1, key, gateway_id, str(ttl_seconds))
+            return bool(res)
         current = await self._redis.get(key)
         if current is None:
-            return
+            return False
+        current_str = current.decode() if isinstance(current, bytes) else str(current)
+        if current_str != gateway_id:
+            return False
+        await self._redis.set(key, gateway_id, ex=ttl_seconds)
+        return True
+
+    async def mark_offline(self, device_id: str, *, gateway_id: str | None = None) -> bool:
+        """Delete online key; when ``gateway_id`` is given, use atomic CAS delete.
+
+        Returns True if the key was actually deleted by this call.
+        """
+        key = self._online_key(device_id)
+        if gateway_id is None:
+            return bool(await self._redis.delete(key))
+        eval_fn = getattr(self._redis, "eval", None)
+        if callable(eval_fn):
+            res = await eval_fn(_LUA_DELETE_IF_OWNER, 1, key, gateway_id)
+            return bool(res)
+        current = await self._redis.get(key)
+        if current is None:
+            return False
         current_str = current.decode() if isinstance(current, bytes) else str(current)
         if current_str == gateway_id:
-            await self._redis.delete(key)
+            return bool(await self._redis.delete(key))
+        return False
 
     async def is_device_online(self, device_id: str) -> bool:
         val = await self._redis.exists(self._online_key(device_id))
@@ -107,8 +149,14 @@ class DesktopDeviceRouter:
         )
         await self.publish_rpc_event(request_id, frame)
 
-    async def disconnect_device(self, device_id: str, *, reason: str = "revoked") -> None:
-        frame = DisconnectFrame(reason=reason)
+    async def disconnect_device(
+        self,
+        device_id: str,
+        *,
+        reason: str = "revoked",
+        except_gateway_id: str | None = None,
+    ) -> None:
+        frame = DisconnectFrame(reason=reason, except_gateway_id=except_gateway_id)
         await self._redis.publish(self._device_req_channel(device_id), frame.model_dump_json())
 
     @asynccontextmanager
