@@ -23,6 +23,7 @@ describe('Windows Desktop Support invariants', () => {
     expect(isUnsafeWindowsPath('C:secret.txt')).toBe(true)
     expect(isUnsafeWindowsPath('C:\\Projects\\demo\\CON')).toBe(true)
     expect(isUnsafeWindowsPath('C:\\Projects\\demo\\CON .')).toBe(true)
+    expect(isUnsafeWindowsPath('C:\\Projects\\demo\\CON .txt')).toBe(true)
     expect(isUnsafeWindowsPath('C:\\Projects\\demo\\CONIN$')).toBe(true)
     expect(isUnsafeWindowsPath('C:\\Projects\\demo\\CONOUT$')).toBe(true)
     expect(isUnsafeWindowsPath('C:\\Projects\\demo\\nul.txt')).toBe(true)
