@@ -1,8 +1,20 @@
 const authorizedTabIds = new Set()
+const tabRefMap = new Map()
 let socket = null
 let keepaliveTimer = null
 let detachEpoch = 0
 let broadcastSeq = 0
+
+const SUPPORTED_TAB_METHODS = new Set([
+  'navigate',
+  'screenshot',
+  'snapshot',
+  'click',
+  'type',
+  'scroll',
+  'press_key',
+  'select',
+])
 
 function isSafeBrowserUrl(raw, allowAboutBlank) {
   if (typeof raw !== 'string' || raw.trim().length === 0) return false
@@ -39,6 +51,7 @@ async function broadcastTabs() {
       })
     } catch {
       authorizedTabIds.delete(tabId)
+      tabRefMap.delete(tabId)
     }
   }
   if (seq !== broadcastSeq) return
@@ -49,8 +62,10 @@ async function broadcastTabs() {
 
 async function detachAllTabs() {
   detachEpoch += 1
+  broadcastSeq += 1
   const toDetach = Array.from(authorizedTabIds)
   authorizedTabIds.clear()
+  tabRefMap.clear()
   for (const tabId of toDetach) {
     try {
       await chrome.debugger.detach({ tabId })
@@ -71,9 +86,22 @@ async function ensureAttached(tabId) {
   }
 }
 
+function resolveRefBackendNodeId(tabId, ref) {
+  if (typeof ref !== 'string' || !ref.trim()) {
+    throw new Error('Element ref is required')
+  }
+  const refs = tabRefMap.get(tabId)
+  const backendNodeId = refs?.get(ref.trim())
+  if (backendNodeId == null) {
+    throw new Error(`Unknown element ref "${ref}". Run snapshot first.`)
+  }
+  return backendNodeId
+}
+
 chrome.debugger.onDetach.addListener((source) => {
   if (source.tabId != null && authorizedTabIds.has(source.tabId)) {
     authorizedTabIds.delete(source.tabId)
+    tabRefMap.delete(source.tabId)
     void broadcastTabs()
   }
 })
@@ -81,6 +109,7 @@ chrome.debugger.onDetach.addListener((source) => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   if (authorizedTabIds.has(tabId)) {
     authorizedTabIds.delete(tabId)
+    tabRefMap.delete(tabId)
     void broadcastTabs()
   }
 })
@@ -120,7 +149,7 @@ async function handleRpc(frame) {
             ok: true,
             result: {
               tabId: String(created.id ?? ''),
-              url: created.url ?? String(url),
+              url: created.url || created.pendingUrl || String(url),
               authorized: false,
             },
           }),
@@ -145,7 +174,7 @@ async function handleRpc(frame) {
       return
     }
 
-    if (method !== 'navigate' && method !== 'screenshot' && method !== 'snapshot') {
+    if (!SUPPORTED_TAB_METHODS.has(method)) {
       sendRpcError(requestId, 'INVALID_PARAMS', `Unsupported browser method: ${String(method)}`)
       return
     }
@@ -167,10 +196,7 @@ async function handleRpc(frame) {
 
     let result = {}
     if (method === 'navigate') {
-      if (!isSafeBrowserUrl(params.url, false)) {
-        sendRpcError(requestId, 'PERMISSION_DENIED', 'Disallowed URL scheme for navigate')
-        return
-      }
+      tabRefMap.delete(tabId)
       await chrome.debugger.sendCommand({ tabId }, 'Page.navigate', { url: String(params.url) })
       result = { ok: true, tabId: String(tabId) }
     } else if (method === 'screenshot') {
@@ -183,13 +209,102 @@ async function handleRpc(frame) {
       const tree = await chrome.debugger.sendCommand({ tabId }, 'Accessibility.getFullAXTree')
       const tab = await chrome.tabs.get(tabId)
       const nodes = (tree.nodes || []).slice(0, 200)
-      const lines = nodes.map(
-        (n, idx) => `- ${n.role?.value || 'node'} "${n.name?.value || ''}" [ref=e${idx}]`,
-      )
+      const refs = new Map()
+      const lines = nodes.map((n, idx) => {
+        const ref = `e${idx}`
+        if (typeof n.backendDOMNodeId === 'number') {
+          refs.set(ref, n.backendDOMNodeId)
+        }
+        return `- ${n.role?.value || 'node'} "${n.name?.value || ''}" [ref=${ref}]`
+      })
+      tabRefMap.set(tabId, refs)
       result = { url: tab.url || '', title: tab.title || '', yamlSnapshot: lines.join('\n') }
-    } else {
-      sendRpcError(requestId, 'INVALID_PARAMS', `Unsupported browser method: ${String(method)}`)
-      return
+    } else if (method === 'click') {
+      const backendNodeId = resolveRefBackendNodeId(tabId, params.ref)
+      await chrome.debugger.sendCommand({ tabId }, 'DOM.scrollIntoViewIfNeeded', { backendNodeId })
+      const box = await chrome.debugger.sendCommand({ tabId }, 'DOM.getBoxModel', { backendNodeId })
+      const quad = box?.model?.content
+      if (!Array.isArray(quad) || quad.length < 8) {
+        throw new Error('Could not determine element coordinates')
+      }
+      const x = (quad[0] + quad[2] + quad[4] + quad[6]) / 4
+      const y = (quad[1] + quad[3] + quad[5] + quad[7]) / 4
+      await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', {
+        type: 'mousePressed',
+        x,
+        y,
+        button: 'left',
+        clickCount: 1,
+      })
+      await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', {
+        type: 'mouseReleased',
+        x,
+        y,
+        button: 'left',
+        clickCount: 1,
+      })
+      result = { ok: true, tabId: String(tabId), ref: String(params.ref) }
+    } else if (method === 'type') {
+      const backendNodeId = resolveRefBackendNodeId(tabId, params.ref)
+      await chrome.debugger.sendCommand({ tabId }, 'DOM.focus', { backendNodeId })
+      await chrome.debugger.sendCommand({ tabId }, 'Input.insertText', {
+        text: String(params.text ?? ''),
+      })
+      if (params.submit === true) {
+        await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchKeyEvent', {
+          type: 'keyDown',
+          key: 'Enter',
+          code: 'Enter',
+          windowsVirtualKeyCode: 13,
+        })
+        await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchKeyEvent', {
+          type: 'keyUp',
+          key: 'Enter',
+          code: 'Enter',
+          windowsVirtualKeyCode: 13,
+        })
+      }
+      result = { ok: true, tabId: String(tabId), ref: String(params.ref) }
+    } else if (method === 'scroll') {
+      const amount = typeof params.amount === 'number' && params.amount > 0 ? params.amount : 500
+      const dir = String(params.direction || 'down')
+      const deltaY = dir === 'down' ? amount : dir === 'up' ? -amount : 0
+      const deltaX = dir === 'right' ? amount : dir === 'left' ? -amount : 0
+      await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', {
+        type: 'mouseWheel',
+        x: 100,
+        y: 100,
+        deltaX,
+        deltaY,
+      })
+      result = { ok: true, tabId: String(tabId), direction: dir, amount }
+    } else if (method === 'press_key') {
+      const key = String(params.key || '').trim()
+      if (!key) throw new Error('key is required')
+      await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchKeyEvent', {
+        type: 'keyDown',
+        key,
+      })
+      await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchKeyEvent', {
+        type: 'keyUp',
+        key,
+      })
+      result = { ok: true, tabId: String(tabId), key }
+    } else if (method === 'select') {
+      const backendNodeId = resolveRefBackendNodeId(tabId, params.ref)
+      const values = Array.isArray(params.values) ? params.values.map(String) : []
+      const resolved = await chrome.debugger.sendCommand({ tabId }, 'DOM.resolveNode', {
+        backendNodeId,
+      })
+      const objectId = resolved?.object?.objectId
+      if (!objectId) throw new Error('Could not resolve select element')
+      await chrome.debugger.sendCommand({ tabId }, 'Runtime.callFunctionOn', {
+        objectId,
+        arguments: [{ value: values }],
+        functionDeclaration:
+          'function(vals) { const s = new Set(vals); for (const o of this.options || []) { o.selected = s.has(o.value) || s.has(o.text); } this.dispatchEvent(new Event("input", { bubbles: true })); this.dispatchEvent(new Event("change", { bubbles: true })); }',
+      })
+      result = { ok: true, tabId: String(tabId), ref: String(params.ref), values }
     }
 
     if (socket && socket.readyState === WebSocket.OPEN) {
@@ -238,7 +353,6 @@ function connectRelay(port, token) {
           ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }))
         }
       }, 20_000)
-      // Allow immediate 4401 rejection to surface before confirming open.
       setTimeout(() => {
         if (socket === ws && ws.readyState === WebSocket.OPEN) {
           finish(true)
@@ -278,6 +392,7 @@ function connectRelay(port, token) {
       } else if (msg.type === 'tab.disconnect' && msg.tab_id) {
         const id = Number(msg.tab_id)
         authorizedTabIds.delete(id)
+        tabRefMap.delete(id)
         void chrome.debugger.detach({ tabId: id }).catch(() => {})
         void broadcastTabs()
       } else if (msg.type === 'rpc.request') {

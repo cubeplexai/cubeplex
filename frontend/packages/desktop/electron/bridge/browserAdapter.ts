@@ -333,6 +333,9 @@ export class BrowserAdapter {
         )
       } else {
         resolvedTabId = this.authorizedTabs.keys().next().value
+        if (resolvedTabId) {
+          sanitizedParams.tab_id = resolvedTabId
+        }
       }
 
       if (method === 'navigate') {

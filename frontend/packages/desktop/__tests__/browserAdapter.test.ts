@@ -129,4 +129,62 @@ describe('BrowserAdapter', () => {
 
     extWs.close()
   })
+
+  it('disconnectTab aborts tab-bound RPCs without cancelling an in-flight open_tab', async () => {
+    const policy = new PolicyEngine()
+    const adapter = new BrowserAdapter(policy)
+    activeAdapters.push(adapter)
+
+    const port = await adapter.startRelay()
+    const { pairingToken } = adapter.getSnapshot()
+    const extWs = new WebSocket(`ws://127.0.0.1:${port}/relay?token=${pairingToken}`, {
+      headers: { Origin: 'chrome-extension://abcdefghijklmnop' },
+    })
+    await new Promise<void>((resolve) => extWs.on('open', () => resolve()))
+
+    let disconnectedTabId: string | null = null
+    let openTabRequestId: string | null = null
+    extWs.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString('utf-8')) as Record<string, unknown>
+      if (msg.type === 'tab.disconnect') {
+        disconnectedTabId = String(msg.tab_id)
+      } else if (msg.type === 'rpc.request' && msg.method === 'open_tab') {
+        openTabRequestId = String(msg.request_id)
+      }
+    })
+
+    extWs.send(
+      JSON.stringify({
+        type: 'tabs.update',
+        tabs: [{ tabId: 'tab-1', url: 'https://cubeplex.ai', title: 'CubePlex', active: true }],
+      }),
+    )
+    await new Promise((r) => setTimeout(r, 30))
+
+    const tabSnap = adapter.handle('snapshot', { tab_id: 'tab-1' })
+    const openTab = adapter.handle('open_tab', { url: 'https://example.com' })
+    await new Promise((r) => setTimeout(r, 30))
+
+    await adapter.disconnectTab('tab-1')
+    await expect(tabSnap).rejects.toMatchObject({ code: 'USER_ABORTED' })
+    await new Promise((r) => setTimeout(r, 30))
+    expect(disconnectedTabId).toBe('tab-1')
+
+    expect(openTabRequestId).not.toBeNull()
+    extWs.send(
+      JSON.stringify({
+        type: 'rpc.response',
+        request_id: openTabRequestId,
+        ok: true,
+        result: { tabId: 'tab-2', url: 'https://example.com', authorized: false },
+      }),
+    )
+    await expect(openTab).resolves.toEqual({
+      tabId: 'tab-2',
+      url: 'https://example.com',
+      authorized: false,
+    })
+
+    extWs.close()
+  })
 })
