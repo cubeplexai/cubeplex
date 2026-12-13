@@ -25,6 +25,9 @@ const sidebars: SidebarsConfig = {
         'getting-started/quick-start',
         'getting-started/core-concepts',
         'getting-started/workspace-setup',
+        'desktop/overview',
+        'desktop/browser-control',
+        'desktop/computer-control',
       ],
     },
     {
