@@ -1079,6 +1079,8 @@ class SendMessageRequest(BaseModel):
     attachments: list[str] = []
     model_key: str | None = None
     reasoning: ReasoningControl | None = None
+    execution_target_type: Literal["cloud_sandbox", "desktop_device"] | None = None
+    execution_device_id: str | None = Field(default=None, max_length=20)
 
 
 class SendMessageResponse(BaseModel):
@@ -1616,6 +1618,43 @@ async def send_message(
                 if row is None or row.status not in {"pending", "attached"}:
                     raise AttachmentReferenceInvalidError(fid)
 
+    if (
+        request_obj.execution_target_type == "cloud_sandbox"
+        and request_obj.execution_device_id is not None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="execution_device_id cannot be set when execution_target_type is cloud_sandbox",
+        )
+    if (
+        request_obj.execution_target_type == "desktop_device"
+        and not (request_obj.execution_device_id or "").strip()
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="execution_device_id is required when execution_target_type is desktop_device",
+        )
+    if request_obj.execution_target_type is None and request_obj.execution_device_id is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="execution_target_type is required when execution_device_id is provided",
+        )
+
+    effective_target_type: Literal["cloud_sandbox", "desktop_device"] | None = (
+        request_obj.execution_target_type
+    )
+    effective_device_id: str | None = (
+        request_obj.execution_device_id.strip()
+        if request_obj.execution_device_id is not None
+        else None
+    )
+    if effective_target_type == "desktop_device" and effective_device_id is not None:
+        await _validate_desktop_device_access(
+            device_id=effective_device_id,
+            org_id=ctx.org_id,
+            user_id=ctx.user.id,
+        )
+
     # Load the model catalog before admission. Preset resolution itself happens
     # in the admission transaction so an invalid selection cannot attach files
     # or mutate the conversation.
@@ -1680,6 +1719,8 @@ async def send_message(
         sandbox_mode=_sandbox_mode,
         topic_creator_user_id=_topic_creator_user_id,
         conversation_creator_user_id=conversation.creator_user_id,
+        execution_target_type=effective_target_type,
+        execution_device_id=effective_device_id,
     )
 
     try:
@@ -1700,6 +1741,30 @@ async def send_message(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),
         ) from exc
+
+    # Persist sticky execution preference ONLY after start_run succeeds so
+    # 409 active-run / paused-HITL rejections never clobber an in-flight turn's
+    # HITL resume target.
+    from sqlalchemy import update as _sa_update
+
+    sticky_target: Literal["cloud_sandbox", "desktop_device"] = (
+        effective_target_type or "cloud_sandbox"
+    )
+    sticky_device_id = effective_device_id if sticky_target == "desktop_device" else None
+    async with async_session_maker() as _pref_session:
+        await _pref_session.execute(
+            _sa_update(Conversation)
+            .where(
+                Conversation.id == conversation_id,  # type: ignore[arg-type]
+                Conversation.org_id == ctx.org_id,  # type: ignore[arg-type]
+                Conversation.workspace_id == ctx.workspace_id,  # type: ignore[arg-type]
+            )
+            .values(
+                last_execution_target_type=sticky_target,
+                last_execution_device_id=sticky_device_id,
+            )
+        )
+        await _pref_session.commit()
 
     accept = raw_request.headers.get("accept", "")
     if "text/event-stream" in accept:
@@ -2614,6 +2679,47 @@ async def cancel_steer(
     return {"status": dispatch_status, "run_id": active_run.run_id}
 
 
+async def _validate_desktop_device_access(
+    *,
+    device_id: str,
+    org_id: str,
+    user_id: str,
+) -> None:
+    """Ensure a desktop device exists in ``org_id``, belongs to ``user_id``, and is not revoked."""
+    from sqlalchemy import select
+
+    from cubeplex.models.desktop import DesktopDevice
+
+    async with async_session_maker() as _dev_session:
+        dev = (
+            (
+                await _dev_session.execute(
+                    select(DesktopDevice).where(
+                        DesktopDevice.id == device_id,  # type: ignore[arg-type]
+                        DesktopDevice.org_id == org_id,  # type: ignore[arg-type]
+                    )
+                )
+            )
+            .scalars()
+            .first()
+        )
+        if dev is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Desktop device not found",
+            )
+        if dev.user_id != user_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You do not own this desktop device",
+            )
+        if dev.status == "revoked":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Desktop device has been revoked",
+            )
+
+
 @router.post(
     "/{conversation_id}/sandbox-confirm/{question_id}",
     status_code=status.HTTP_202_ACCEPTED,
@@ -2690,6 +2796,21 @@ async def submit_sandbox_confirm(
             )
         run_id = persisted_run_id
 
+    resume_target_type: Literal["cloud_sandbox", "desktop_device"] | None = (
+        "desktop_device"
+        if conversation.last_execution_target_type == "desktop_device"
+        and conversation.last_execution_device_id
+        else None
+    )
+    resume_device_id = (
+        conversation.last_execution_device_id if resume_target_type == "desktop_device" else None
+    )
+    if resume_target_type == "desktop_device" and resume_device_id is not None:
+        await _validate_desktop_device_access(
+            device_id=resume_device_id,
+            org_id=ctx.org_id,
+            user_id=ctx.user.id,
+        )
     run_manager = raw_request.app.state.run_manager
     answer = ApproveAnswer(decision=body.decision, reason=body.reason)
     run_ctx = RunContext(
@@ -2705,6 +2826,8 @@ async def submit_sandbox_confirm(
         topic_creator_user_id=_topic_creator_user_id,
         conversation_creator_user_id=conversation.creator_user_id,
         trigger=await _trigger_for_resume(rds, run_id=run_id),
+        execution_target_type=resume_target_type,
+        execution_device_id=resume_device_id,
     )
     try:
         new_run_id = await run_manager.resume_run_with_answer(
@@ -2807,6 +2930,21 @@ async def submit_ask_user_answer(
             )
         run_id = persisted_run_id
 
+    resume_target_type: Literal["cloud_sandbox", "desktop_device"] | None = (
+        "desktop_device"
+        if conversation.last_execution_target_type == "desktop_device"
+        and conversation.last_execution_device_id
+        else None
+    )
+    resume_device_id = (
+        conversation.last_execution_device_id if resume_target_type == "desktop_device" else None
+    )
+    if resume_target_type == "desktop_device" and resume_device_id is not None:
+        await _validate_desktop_device_access(
+            device_id=resume_device_id,
+            org_id=ctx.org_id,
+            user_id=ctx.user.id,
+        )
     run_manager = raw_request.app.state.run_manager
     run_ctx = RunContext(
         user_id=ctx.user.id,
@@ -2821,6 +2959,8 @@ async def submit_ask_user_answer(
         topic_creator_user_id=_topic_creator_user_id,
         conversation_creator_user_id=conversation.creator_user_id,
         trigger=await _trigger_for_resume(rds, run_id=run_id),
+        execution_target_type=resume_target_type,
+        execution_device_id=resume_device_id,
     )
     try:
         new_run_id = await run_manager.resume_run_with_answer(
