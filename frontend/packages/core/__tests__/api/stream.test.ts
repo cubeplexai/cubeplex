@@ -4,6 +4,7 @@ function fakeClient(capture: { path?: string; body?: unknown } = {}) {
   return {
     baseUrl: '',
     resolvePath: (path: string) => path,
+    fetchRaw: (path: string, init?: RequestInit) => fetch(path, init),
     post: vi.fn(async (path: string, body: unknown) => {
       capture.path = path
       capture.body = body

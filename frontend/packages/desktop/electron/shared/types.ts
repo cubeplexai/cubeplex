@@ -1,0 +1,118 @@
+export type DesktopPlatform = 'macos' | 'windows'
+export type DesktopTheme = 'light' | 'dark' | 'system'
+export type DesktopLocale = 'en' | 'zh'
+
+export interface ServerProfile {
+  id: string
+  label: string
+  baseUrl: string
+  isDefaultCloud?: boolean
+  desktopBridgeEnabled?: boolean
+  minDesktopVersion?: string | null
+  lastProbedAt?: string | null
+}
+
+export interface AuthState {
+  authenticated: boolean
+  profileId: string
+  deviceId: string | null
+  sessionId: string | null
+  error?: string | null
+}
+
+export interface DesktopSettings {
+  hideToTrayOnClose: boolean
+  theme: DesktopTheme
+  locale: DesktopLocale
+}
+
+export type BridgeStatus = 'disconnected' | 'connecting' | 'connected'
+export type DesktopApprovalMode = 'ask' | 'trust_session' | 'full_auto'
+
+export interface AuthorizedRoot {
+  id: string
+  label: string
+  path: string
+}
+
+export interface ChangedFileItem {
+  path: string
+  updatedAt: string
+}
+
+export interface BrowserTabItem {
+  tabId: string
+  url: string
+  title: string
+  active: boolean
+}
+
+export interface BrowserBridgeState {
+  connected: boolean
+  relayPort: number | null
+  pairingToken: string
+  authorizedTabs: BrowserTabItem[]
+}
+
+export type GuiPermissionStatus = 'granted' | 'denied' | 'unknown'
+
+export interface GuiBridgeState {
+  enabled: boolean
+  available: boolean
+  binaryPath: string | null
+  permissions: {
+    accessibility: GuiPermissionStatus
+    screenRecording: GuiPermissionStatus
+  }
+}
+
+export interface BridgeStateSnapshot {
+  status: BridgeStatus
+  killSwitchActive: boolean
+  approvalMode: DesktopApprovalMode
+  roots: AuthorizedRoot[]
+  changedFiles: ChangedFileItem[]
+  browser: BrowserBridgeState
+  gui: GuiBridgeState
+}
+
+export interface CubeplexDesktopBridge {
+  profiles: {
+    list(): Promise<{ profiles: ServerProfile[]; activeProfileId: string }>
+    add(url: string, label?: string): Promise<ServerProfile>
+    switchActive(profileId: string): Promise<void>
+    remove(profileId: string): Promise<void>
+  }
+  auth: {
+    getState(): Promise<AuthState>
+    startLogin(profileId: string): Promise<void>
+    getAccessToken(profileId?: string): Promise<string | null>
+    refreshAccessToken(profileId?: string): Promise<boolean>
+    logout(profileId?: string): Promise<void>
+    onAuthChanged(cb: (state: AuthState) => void): () => void
+  }
+  bridge: {
+    getState(): Promise<BridgeStateSnapshot>
+    addRootDialog(): Promise<AuthorizedRoot | null>
+    removeRoot(rootId: string): Promise<void>
+    setApprovalMode(mode: DesktopApprovalMode): Promise<void>
+    triggerKillSwitch(): Promise<void>
+    resumeKillSwitch(): Promise<void>
+    disconnectBrowserTab(tabId: string): Promise<void>
+    disconnectAllBrowserTabs(): Promise<void>
+    setGuiEnabled(enabled: boolean): Promise<void>
+    refreshGuiStatus(): Promise<GuiBridgeState>
+    openPrivacySettings(pane: 'accessibility' | 'screen'): Promise<void>
+    onStateChanged(cb: (snapshot: BridgeStateSnapshot) => void): () => void
+  }
+  settings: {
+    get(): Promise<DesktopSettings>
+    update(patch: Partial<DesktopSettings>): Promise<DesktopSettings>
+  }
+  shell: {
+    openExternal(url: string): Promise<void>
+    revealInFileManager(targetPath: string): Promise<void>
+  }
+  platform: DesktopPlatform
+  appVersion: string
+}
