@@ -1,0 +1,71 @@
+import { contextBridge, ipcRenderer } from 'electron'
+import type {
+  AuthState,
+  BridgeStateSnapshot,
+  CubeplexDesktopBridge,
+  DesktopApprovalMode,
+  DesktopSettings,
+} from '../shared/types'
+
+const bridge: CubeplexDesktopBridge = {
+  profiles: {
+    list: () => ipcRenderer.invoke('cubeplex:profiles:list'),
+    add: (url: string, label?: string) => ipcRenderer.invoke('cubeplex:profiles:add', url, label),
+    switchActive: (profileId: string) => ipcRenderer.invoke('cubeplex:profiles:switch', profileId),
+    remove: (profileId: string) => ipcRenderer.invoke('cubeplex:profiles:remove', profileId),
+  },
+  auth: {
+    getState: () => ipcRenderer.invoke('cubeplex:auth:get-state'),
+    startLogin: (profileId: string) => ipcRenderer.invoke('cubeplex:auth:start-login', profileId),
+    getAccessToken: (profileId?: string) =>
+      ipcRenderer.invoke('cubeplex:auth:get-access-token', profileId),
+    refreshAccessToken: (profileId?: string) =>
+      ipcRenderer.invoke('cubeplex:auth:refresh', profileId),
+    logout: (profileId?: string) => ipcRenderer.invoke('cubeplex:auth:logout', profileId),
+    onAuthChanged: (cb: (state: AuthState) => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, state: AuthState) => cb(state)
+      ipcRenderer.on('cubeplex:auth-changed', listener)
+      return () => {
+        ipcRenderer.removeListener('cubeplex:auth-changed', listener)
+      }
+    },
+  },
+  bridge: {
+    getState: () => ipcRenderer.invoke('cubeplex:bridge:get-state'),
+    addRootDialog: () => ipcRenderer.invoke('cubeplex:bridge:add-root-dialog'),
+    removeRoot: (rootId: string) => ipcRenderer.invoke('cubeplex:bridge:remove-root', rootId),
+    setApprovalMode: (mode: DesktopApprovalMode) =>
+      ipcRenderer.invoke('cubeplex:bridge:set-approval-mode', mode),
+    triggerKillSwitch: () => ipcRenderer.invoke('cubeplex:bridge:kill-switch'),
+    resumeKillSwitch: () => ipcRenderer.invoke('cubeplex:bridge:resume-kill-switch'),
+    disconnectBrowserTab: (tabId: string) =>
+      ipcRenderer.invoke('cubeplex:bridge:browser-disconnect-tab', tabId),
+    disconnectAllBrowserTabs: () => ipcRenderer.invoke('cubeplex:bridge:browser-disconnect-all'),
+    setGuiEnabled: (enabled: boolean) =>
+      ipcRenderer.invoke('cubeplex:bridge:set-gui-enabled', enabled),
+    refreshGuiStatus: () => ipcRenderer.invoke('cubeplex:bridge:refresh-gui-status'),
+    openPrivacySettings: (pane: 'accessibility' | 'screen') =>
+      ipcRenderer.invoke('cubeplex:bridge:open-privacy-settings', pane),
+    onStateChanged: (cb: (snapshot: BridgeStateSnapshot) => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, snap: BridgeStateSnapshot) => cb(snap)
+      ipcRenderer.on('cubeplex:bridge-changed', listener)
+      return () => {
+        ipcRenderer.removeListener('cubeplex:bridge-changed', listener)
+      }
+    },
+  },
+  settings: {
+    get: () => ipcRenderer.invoke('cubeplex:settings:get'),
+    update: (patch: Partial<DesktopSettings>) =>
+      ipcRenderer.invoke('cubeplex:settings:update', patch),
+  },
+  shell: {
+    openExternal: (url: string) => ipcRenderer.invoke('cubeplex:shell:open-external', url),
+    revealInFileManager: (targetPath: string) =>
+      ipcRenderer.invoke('cubeplex:shell:reveal-in-file-manager', targetPath),
+  },
+  platform: process.platform === 'win32' ? 'windows' : 'macos',
+  appVersion: '0.11.0',
+}
+
+contextBridge.exposeInMainWorld('cubeplexDesktop', bridge)

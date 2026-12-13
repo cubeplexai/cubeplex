@@ -5,8 +5,7 @@ import type {
   RunControlStatus,
   StopAllStatus,
 } from '../types/background-task'
-import { toApiError, type ApiClient } from './client'
-import { CSRF_COOKIE_NAME } from './cookieNames'
+import { fetchWithClient, toApiError, type ApiClient } from './client'
 
 export interface ActiveRunBootstrap {
   run_id: string
@@ -103,12 +102,6 @@ async function* readLines(reader: ReadableStreamDefaultReader<Uint8Array>): Asyn
   if (buffer) yield buffer
 }
 
-function readCookie(name: string): string {
-  if (typeof document === 'undefined') return ''
-  const match = document.cookie.split('; ').find((c) => c.startsWith(`${name}=`))
-  return match ? decodeURIComponent(match.slice(name.length + 1)) : ''
-}
-
 export async function getConversationBootstrap(
   client: ApiClient,
   conversationId: string,
@@ -167,19 +160,19 @@ export async function* streamRun(
     'Cache-Control': 'no-cache',
   }
   if (lastEventId) headers['Last-Event-ID'] = lastEventId
-  const csrf = readCookie(CSRF_COOKIE_NAME)
-  if (csrf) headers['X-CSRF-Token'] = csrf
 
-  const path = client.resolvePath(`/api/v1/conversations/${conversationId}/runs/${runId}/stream`)
   let res: Response
   try {
-    res = await fetch(`${client.baseUrl}${path}`, {
-      method: 'GET',
-      credentials: 'include',
-      headers,
-      cache: 'no-store',
-      signal,
-    })
+    res = await fetchWithClient(
+      client,
+      `/api/v1/conversations/${conversationId}/runs/${runId}/stream`,
+      {
+        method: 'GET',
+        headers,
+        cache: 'no-store',
+        signal,
+      },
+    )
   } catch (err) {
     if ((err as Error).name === 'AbortError') return
     throw err
