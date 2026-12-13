@@ -4509,15 +4509,25 @@ class RunManager:
         except Exception as _exc:
             logger.warning("show_widget unavailable for cubeloop run: {}", _exc)
 
-        # desktop_browser_* — statically attached when this turn targets a
-        # paired Desktop device so the tool prefix stays prompt-cache stable.
+        # desktop_browser_* & desktop_gui_* — statically attached when this turn
+        # targets a paired Desktop device so the tool prefix stays prompt-cache stable.
         if ctx.execution_target_type == "desktop_device" and ctx.execution_device_id:
             _bridge_router = getattr(self._app.state, "desktop_device_router", None)
             if _bridge_router is not None:
                 from cubeplex.tools.builtin.desktop_browser import make_desktop_browser_tools
+                from cubeplex.tools.builtin.desktop_gui import make_desktop_gui_tools
 
                 _builtin_tools.extend(
                     make_desktop_browser_tools(
+                        router=_bridge_router,
+                        device_id=ctx.execution_device_id,
+                        run_id=run_id,
+                        conversation_id=conversation_id,
+                        capabilities=_llm_capabilities,
+                    )
+                )
+                _builtin_tools.extend(
+                    make_desktop_gui_tools(
                         router=_bridge_router,
                         device_id=ctx.execution_device_id,
                         run_id=run_id,
