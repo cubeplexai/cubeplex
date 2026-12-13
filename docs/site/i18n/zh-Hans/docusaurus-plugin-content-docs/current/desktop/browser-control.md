@@ -11,7 +11,7 @@ CubePlex 桌面端允许 Agent 在你**显式授权的标签页**内读取页面
 ## 配对 CubePlex Browser Relay 扩展
 
 1. 在 `chrome://extensions`（或 `edge://extensions`）开启**开发者模式**，加载 `frontend/packages/browser-extension/` 目录下的未打包扩展。
-2. 在 CubePlex 桌面端右侧打开 **This Mac -> Browser** 标签页，复制 **Relay Port** 与 **Pairing Token**。
+2. 在 CubePlex 桌面端右侧打开 **This Mac / This PC -> Browser** 标签页，复制 **Relay Port** 与 **Pairing Token**。
 3. 点击浏览器工具栏的 **CubePlex Browser Relay** 图标，填入端口与配对令牌后点击 **Connect to Desktop**。
 
 ## 标签页授权与安全边界

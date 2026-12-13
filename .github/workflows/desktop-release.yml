@@ -66,9 +66,61 @@ jobs:
             frontend/packages/desktop/release/*.dmg
             frontend/packages/desktop/release/*.zip
 
+  build-windows:
+    name: Build Windows (${{ matrix.arch }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Install dependencies
+        working-directory: frontend
+        run: pnpm install --frozen-lockfile
+
+      - name: Build @cubeplex/core and @cubeplex/desktop
+        working-directory: frontend
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          pnpm --filter @cubeplex/core build
+          pnpm --filter @cubeplex/desktop type-check
+          pnpm --filter @cubeplex/desktop test
+          pnpm --filter @cubeplex/desktop build
+
+      - name: Package Windows NSIS installer
+        working-directory: frontend/packages/desktop
+        shell: pwsh
+        env:
+          CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          pnpm dlx electron-builder@25.1.8 --win --${{ matrix.arch }} --publish never
+
+      - name: Upload Windows build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cubeplex-desktop-windows-${{ matrix.arch }}
+          if-no-files-found: error
+          path: |
+            frontend/packages/desktop/release/*.exe
+
   publish-release:
     name: Publish Desktop GitHub Release
-    needs: [build-macos]
+    needs: [build-macos, build-windows]
     if: >-
       startsWith(github.ref, 'refs/tags/desktop-v') &&
       (github.event_name == 'push' || inputs.publish == 'true')
@@ -83,7 +135,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p release-files
-          find dist-artifacts -type f \( -name '*.dmg' -o -name '*.zip' \) -exec cp {} release-files/ \;
+          find dist-artifacts -type f \( -name '*.dmg' -o -name '*.zip' -o -name '*.exe' \) -exec cp {} release-files/ \;
           if gh release view "${{ github.ref_name }}" >/dev/null 2>&1; then
             gh release upload "${{ github.ref_name }}" release-files/* --clobber
           else

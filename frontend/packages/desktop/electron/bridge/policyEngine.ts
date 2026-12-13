@@ -2,6 +2,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { isUnsafeWindowsPath } from './windowsUtils'
 
 export type ApprovalMode = 'ask' | 'trust_session' | 'full_auto'
 export type RiskLevel = 'L0' | 'L1' | 'L2'
@@ -42,7 +43,11 @@ const SENSITIVE_RELATIVE_SEGMENTS: string[][] = [
   ['library', 'application support', 'firefox'],
   ['appdata', 'local', 'google', 'chrome', 'user data'],
   ['appdata', 'local', 'microsoft', 'edge', 'user data'],
+  ['appdata', 'local', 'microsoft', 'credentials'],
+  ['appdata', 'roaming', 'microsoft', 'protect'],
+  ['appdata', 'roaming', 'microsoft', 'credentials'],
   ['appdata', 'roaming', 'mozilla', 'firefox'],
+  ['ntuser.dat'],
 ]
 
 const SENSITIVE_SYSTEM_PREFIXES = [
@@ -197,8 +202,8 @@ export class PolicyEngine {
     if (
       !rawPath ||
       rawPath.includes('\0') ||
-      rawPath.startsWith('\\\\') ||
-      rawPath.startsWith('//')
+      /^[\\/]{2}/.test(rawPath) ||
+      (this.platform === 'win32' && isUnsafeWindowsPath(rawPath))
     ) {
       throw new Error('Invalid root directory path')
     }
@@ -255,7 +260,10 @@ export class PolicyEngine {
       const segments = rel
         .split(path.sep)
         .filter(Boolean)
-        .map((s) => s.toLowerCase())
+        .map((s) => {
+          const lowerSeg = s.toLowerCase()
+          return this.platform === 'win32' ? lowerSeg.replace(/[. ]+$/, '') : lowerSeg
+        })
       for (const denied of SENSITIVE_RELATIVE_SEGMENTS) {
         if (segments.length >= denied.length && denied.every((seg, idx) => segments[idx] === seg)) {
           return true
@@ -285,8 +293,8 @@ export class PolicyEngine {
       typeof rawPath !== 'string' ||
       rawPath.trim().length === 0 ||
       rawPath.includes('\0') ||
-      rawPath.startsWith('\\\\') ||
-      rawPath.startsWith('//')
+      /^[\\/]{2}/.test(rawPath) ||
+      (this.platform === 'win32' && isUnsafeWindowsPath(rawPath))
     ) {
       return {
         allowed: false,
@@ -313,6 +321,16 @@ export class PolicyEngine {
         riskLevel,
         denyCode: 'INVALID_PATH',
         reason: 'Unable to resolve canonical path',
+      }
+    }
+
+    if (this.platform === 'win32' && isUnsafeWindowsPath(canonical)) {
+      return {
+        allowed: false,
+        requiresApproval: false,
+        riskLevel,
+        denyCode: 'INVALID_PATH',
+        reason: 'Resolved Windows path is unsafe',
       }
     }
 
