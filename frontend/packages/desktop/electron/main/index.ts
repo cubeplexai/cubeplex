@@ -12,12 +12,14 @@ import {
   safeStorage,
   session,
   shell,
+  systemPreferences,
   Tray,
 } from 'electron'
 import { DesktopAuthManager, type TokenCipher } from './auth'
 import { ProfileStore } from './profiles'
 import { BrowserAdapter } from '../bridge/browserAdapter'
 import { FsRunner } from '../bridge/fsRunner'
+import { GuiAutomationAdapter } from '../bridge/guiAdapter'
 import { PolicyEngine } from '../bridge/policyEngine'
 import { ShellRunner } from '../bridge/shellRunner'
 import { BridgeWsClient } from '../bridge/wsClient'
@@ -187,7 +189,7 @@ async function bootstrap(): Promise<void> {
 
   const requestLocalApproval = async (req: {
     riskLevel: 'L1' | 'L2'
-    namespace: 'fs' | 'shell'
+    namespace: 'fs' | 'shell' | 'gui'
     method: string
     target: string
     summary: string
@@ -235,6 +237,35 @@ async function bootstrap(): Promise<void> {
     console.error('[cubeplex-desktop] Browser relay failed to start:', err)
   })
 
+  const checkMacPermissions = () => {
+    if (process.platform !== 'darwin') {
+      return {
+        accessibility: 'granted' as const,
+        screenRecording: 'granted' as const,
+      }
+    }
+    const accessibility = systemPreferences.isTrustedAccessibilityClient(false)
+      ? ('granted' as const)
+      : ('denied' as const)
+    const screenStatus = systemPreferences.getMediaAccessStatus('screen')
+    const screenRecording =
+      screenStatus === 'granted'
+        ? ('granted' as const)
+        : screenStatus === 'denied' || screenStatus === 'restricted'
+          ? ('denied' as const)
+          : ('unknown' as const)
+    return { accessibility, screenRecording }
+  }
+
+  const guiAdapter = new GuiAutomationAdapter(policy, {
+    checkPermissions: checkMacPermissions,
+    requestApproval: requestLocalApproval,
+    onStateChanged: () => {
+      bridgeClient?.sendCapabilitiesUpdate()
+      emitBridgeState()
+    },
+  })
+
   const auth = new DesktopAuthManager({
     dataDir,
     appVersion: app.getVersion(),
@@ -255,6 +286,7 @@ async function bootstrap(): Promise<void> {
     roots: policy.listRoots(),
     changedFiles: fsRunner.getChangedFiles(),
     browser: browserAdapter.getSnapshot(),
+    gui: guiAdapter.getSnapshot(),
   })
 
   emitBridgeState = () => {
@@ -268,6 +300,7 @@ async function bootstrap(): Promise<void> {
     fsRunner,
     shellRunner,
     browserAdapter,
+    guiAdapter,
     getConnectionInfo: async () => {
       const activeProfile = profiles.getActive()
       const state = auth.getState(activeProfile.id)
@@ -337,6 +370,7 @@ async function bootstrap(): Promise<void> {
   })
   ipcMain.handle('cubeplex:bridge:resume-kill-switch', () => {
     policy.resetKillSwitch()
+    bridgeClient?.sendCapabilitiesUpdate()
     emitBridgeState()
   })
   ipcMain.handle('cubeplex:bridge:browser-disconnect-tab', async (_ev, tabId: string) => {
@@ -345,6 +379,24 @@ async function bootstrap(): Promise<void> {
   ipcMain.handle('cubeplex:bridge:browser-disconnect-all', async () => {
     await browserAdapter.disconnectAll()
   })
+  ipcMain.handle('cubeplex:bridge:set-gui-enabled', (_ev, enabled: boolean) => {
+    guiAdapter.setEnabled(Boolean(enabled))
+  })
+  ipcMain.handle('cubeplex:bridge:refresh-gui-status', () => guiAdapter.refreshAvailability())
+  ipcMain.handle(
+    'cubeplex:bridge:open-privacy-settings',
+    async (_ev, pane: 'accessibility' | 'screen') => {
+      if (process.platform !== 'darwin') return
+      if (pane !== 'accessibility' && pane !== 'screen') {
+        throw new Error(`Unsupported privacy settings pane: ${String(pane)}`)
+      }
+      const target =
+        pane === 'accessibility'
+          ? 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility'
+          : 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture'
+      await shell.openExternal(target)
+    },
+  )
 
   ipcMain.handle('cubeplex:profiles:list', () => profiles.list())
   ipcMain.handle('cubeplex:profiles:add', async (_ev, url: string, label?: string) => {
@@ -538,6 +590,7 @@ async function bootstrap(): Promise<void> {
     globalShortcut.unregisterAll()
     bridgeClient.stop()
     shellRunner.killAll()
+    guiAdapter.killAll()
     void browserAdapter.close()
     auth.dispose()
   })

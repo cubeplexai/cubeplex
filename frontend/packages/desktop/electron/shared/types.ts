@@ -54,6 +54,18 @@ export interface BrowserBridgeState {
   authorizedTabs: BrowserTabItem[]
 }
 
+export type GuiPermissionStatus = 'granted' | 'denied' | 'unknown'
+
+export interface GuiBridgeState {
+  enabled: boolean
+  available: boolean
+  binaryPath: string | null
+  permissions: {
+    accessibility: GuiPermissionStatus
+    screenRecording: GuiPermissionStatus
+  }
+}
+
 export interface BridgeStateSnapshot {
   status: BridgeStatus
   killSwitchActive: boolean
@@ -61,6 +73,7 @@ export interface BridgeStateSnapshot {
   roots: AuthorizedRoot[]
   changedFiles: ChangedFileItem[]
   browser: BrowserBridgeState
+  gui: GuiBridgeState
 }
 
 export interface CubeplexDesktopBridge {
@@ -87,6 +100,9 @@ export interface CubeplexDesktopBridge {
     resumeKillSwitch(): Promise<void>
     disconnectBrowserTab(tabId: string): Promise<void>
     disconnectAllBrowserTabs(): Promise<void>
+    setGuiEnabled(enabled: boolean): Promise<void>
+    refreshGuiStatus(): Promise<GuiBridgeState>
+    openPrivacySettings(pane: 'accessibility' | 'screen'): Promise<void>
     onStateChanged(cb: (snapshot: BridgeStateSnapshot) => void): () => void
   }
   settings: {
