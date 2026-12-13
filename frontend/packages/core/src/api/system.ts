@@ -14,6 +14,9 @@ export interface SystemInfoResponse {
    * from the API — which is the local-dev default (:3000 vs :8000).
    */
   public_base_url?: string
+  /** Desktop client capability probe from the backend. */
+  desktop_bridge_enabled?: boolean
+  min_desktop_version?: string | null
 }
 
 export async function fetchSystemInfo(client: ApiClient): Promise<SystemInfoResponse> {
