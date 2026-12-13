@@ -1,5 +1,11 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { AuthState, CubeplexDesktopBridge, DesktopSettings } from '../shared/types'
+import type {
+  AuthState,
+  BridgeStateSnapshot,
+  CubeplexDesktopBridge,
+  DesktopApprovalMode,
+  DesktopSettings,
+} from '../shared/types'
 
 const bridge: CubeplexDesktopBridge = {
   profiles: {
@@ -21,6 +27,22 @@ const bridge: CubeplexDesktopBridge = {
       ipcRenderer.on('cubeplex:auth-changed', listener)
       return () => {
         ipcRenderer.removeListener('cubeplex:auth-changed', listener)
+      }
+    },
+  },
+  bridge: {
+    getState: () => ipcRenderer.invoke('cubeplex:bridge:get-state'),
+    addRootDialog: () => ipcRenderer.invoke('cubeplex:bridge:add-root-dialog'),
+    removeRoot: (rootId: string) => ipcRenderer.invoke('cubeplex:bridge:remove-root', rootId),
+    setApprovalMode: (mode: DesktopApprovalMode) =>
+      ipcRenderer.invoke('cubeplex:bridge:set-approval-mode', mode),
+    triggerKillSwitch: () => ipcRenderer.invoke('cubeplex:bridge:kill-switch'),
+    resumeKillSwitch: () => ipcRenderer.invoke('cubeplex:bridge:resume-kill-switch'),
+    onStateChanged: (cb: (snapshot: BridgeStateSnapshot) => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, snap: BridgeStateSnapshot) => cb(snap)
+      ipcRenderer.on('cubeplex:bridge-changed', listener)
+      return () => {
+        ipcRenderer.removeListener('cubeplex:bridge-changed', listener)
       }
     },
   },
