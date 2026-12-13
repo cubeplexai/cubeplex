@@ -751,6 +751,7 @@ def create_app(
         admin_traces,
         artifacts_router,
         attachments_router,
+        auth_desktop_router,
         background_tasks_router,
         conversation_search_router,
         conversations_router,
@@ -818,6 +819,7 @@ def create_app(
     app.include_router(presented_files_router, prefix="/api/v1")
     app.include_router(memory_router, prefix="/api/v1")
     app.include_router(me_api_keys_router, prefix="/api/v1")
+    app.include_router(auth_desktop_router, prefix="/api/v1")
     app.include_router(user_events_router, prefix="/api/v1")
     app.include_router(org_invites_routes.router, prefix="/api/v1")
     app.include_router(admin_router, prefix="/api/v1")

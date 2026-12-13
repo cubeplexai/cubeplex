@@ -17,7 +17,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from cubeplex.auth.dependencies import current_active_user
+from cubeplex.auth.dependencies import current_active_user, get_desktop_org_id
 from cubeplex.credentials.dependencies import (
     build_credential_service,
     get_encryption_backend,
@@ -115,6 +115,11 @@ async def confirm_im_link(
     session: Annotated[AsyncSession, Depends(get_session)],
     backend: Annotated[EncryptionBackend, Depends(get_encryption_backend)],
 ) -> _ConfirmResult:
+    if get_desktop_org_id() is not None:
+        raise HTTPException(
+            status_code=403,
+            detail="Browser session required to confirm IM account link",
+        )
     secret = _get_jwt_secret()
     try:
         claims = verify_link_token(body.token, secret=secret)
@@ -171,6 +176,11 @@ async def create_access_request(
     user: Annotated[User, Depends(current_active_user)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> _AccessRequestResult:
+    if get_desktop_org_id() is not None:
+        raise HTTPException(
+            status_code=403,
+            detail="Browser session required to request IM workspace access",
+        )
     try:
         claims = verify_link_token(body.token, secret=_get_jwt_secret())
     except ValueError:

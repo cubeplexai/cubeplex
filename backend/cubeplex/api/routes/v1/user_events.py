@@ -10,12 +10,13 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from cubeplex.auth.dependencies import current_active_user
+from cubeplex.auth.dependencies import current_active_user, get_desktop_org_id
 from cubeplex.db import get_session
 from cubeplex.db.engine import async_session_maker
-from cubeplex.models import User
+from cubeplex.models import User, Workspace
 from cubeplex.repositories.user_event import UserEventRepository
 from cubeplex.services.user_event_bus import UserEventBus
 from cubeplex.utils.time import utc_isoformat
@@ -46,6 +47,21 @@ async def stream_user_events(
     # concurrent clients. The replay block opens a short-lived session only
     # when needed and releases it before entering the live-stream loop.
     user_id = user.id
+    desktop_org_id = get_desktop_org_id()
+
+    async def _workspace_in_desktop_org(ws_id: str, cache: dict[str, bool]) -> bool:
+        if desktop_org_id is None:
+            return True
+        cached = cache.get(ws_id)
+        if cached is not None:
+            return cached
+        async with async_session_maker() as session:
+            ws_org_id = (
+                await session.execute(select(Workspace.org_id).where(Workspace.id == ws_id))  # type: ignore[call-overload]
+            ).scalar_one_or_none()
+        allowed = ws_org_id == desktop_org_id
+        cache[ws_id] = allowed
+        return allowed
 
     async def gen() -> AsyncIterator[bytes]:
         # Subscribe BEFORE the replay query so any event committed in the gap
@@ -53,6 +69,7 @@ async def stream_user_events(
         # and deduped against the replay set by id. Without this, an event
         # committed in that micro-window is silently lost across reconnects.
         q, unsubscribe = bus.subscribe(user_id)
+        ws_org_cache: dict[str, bool] = {}
         try:
             replay_ids: set[str] = set()
             # Drain the entire replay backlog page by page — a single 200-row
@@ -69,13 +86,13 @@ async def stream_user_events(
                     if since is not None:
                         # Resume mode: events newer than client's last-seen id.
                         page = await repo.list_for_user(
-                            user_id, since_id=cursor_id, limit=page_size
+                            user_id, since_id=cursor_id, limit=page_size, org_id=desktop_org_id
                         )
                     else:
                         # Fresh-connection mode: paginated unread events.
                         # Cursor advances by id within the unread set.
                         page = await repo.list_unread_for_user(
-                            user_id, after_id=cursor_id, limit=page_size
+                            user_id, after_id=cursor_id, limit=page_size, org_id=desktop_org_id
                         )
                 if not page:
                     break
@@ -105,6 +122,10 @@ async def stream_user_events(
                     continue
                 if ev.id in replay_ids:
                     continue  # already delivered via replay
+                if ev.workspace_id is not None and not await _workspace_in_desktop_org(
+                    ev.workspace_id, ws_org_cache
+                ):
+                    continue
                 yield _sse_format(
                     ev.type.value,
                     {
@@ -135,7 +156,10 @@ async def mark_event_read(
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> Response:
     repo = UserEventRepository(session)
-    row = await repo.mark_read(event_id, user.id)
+    try:
+        row = await repo.mark_read(event_id, user.id, org_id=get_desktop_org_id())
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
     if row is None:
         raise HTTPException(404, "event not found")
     await session.commit()

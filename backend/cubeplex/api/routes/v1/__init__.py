@@ -34,6 +34,7 @@ from cubeplex.api.routes.v1.admin import router as admin_router
 from cubeplex.api.routes.v1.artifacts import router as artifacts_router
 from cubeplex.api.routes.v1.attachments import router as attachments_router
 from cubeplex.api.routes.v1.auth import router as auth_router
+from cubeplex.api.routes.v1.auth_desktop import router as auth_desktop_router
 from cubeplex.api.routes.v1.background_tasks import router as background_tasks_router
 from cubeplex.api.routes.v1.conversation_search import router as conversation_search_router
 from cubeplex.api.routes.v1.conversations import router as conversations_router
@@ -61,6 +62,7 @@ __all__ = [
     "background_tasks_router",
     "presented_files_router",
     "auth_router",
+    "auth_desktop_router",
     "conversation_search_router",
     "conversations_router",
     "me_api_keys_router",

@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from cubeplex.auth.dependencies import (
     current_active_user,
+    get_desktop_org_id,
     require_org_admin,
     resolve_current_org_id,
 )
@@ -146,6 +147,11 @@ async def accept_org_invite(
     user: Annotated[User, Depends(current_active_user)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> AcceptOrgInviteResponse:
+    if get_desktop_org_id() is not None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Browser session required to accept an organization invite",
+        )
     try:
         tok = await OrgInviteTokenRepository(session).consume(body.token, acceptor_email=user.email)
     except OrgInviteEmailMismatch:
