@@ -697,8 +697,8 @@ export function ChatWorkbench({
       </div>
 
       {/* Composer with per-turn execution target switcher */}
-      <div className="shrink-0 border-t border-border bg-background px-6 py-3">
-        <TaskProgressStrip todos={todos} />
+      <div className="shrink-0 bg-background px-6 pb-3 pt-1">
+        <TaskProgressStrip todos={todos} isRunning={isStreaming} />
         <div
           onDragOver={(e) => {
             if (e.dataTransfer?.types?.includes('Files')) {
