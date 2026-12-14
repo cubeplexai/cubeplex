@@ -692,6 +692,7 @@ export function App() {
         }}
         user={user}
         activeProfile={activeProfile}
+        apiClient={apiClient}
         theme={settings.theme}
         onChangeTheme={(theme) => {
           void bridge.settings

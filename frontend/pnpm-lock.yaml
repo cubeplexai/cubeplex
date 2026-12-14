@@ -88,6 +88,12 @@ importers:
       '@cubeplex/core':
         specifier: workspace:*
         version: link:../core
+      '@dicebear/core':
+        specifier: ^10.7.0
+        version: 10.7.0
+      '@dicebear/styles':
+        specifier: ^10.6.0
+        version: 10.6.0
       clsx:
         specifier: ^2.1.1
         version: 2.1.1

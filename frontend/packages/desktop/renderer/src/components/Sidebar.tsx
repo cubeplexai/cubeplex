@@ -19,10 +19,11 @@ import {
   User,
   Users,
 } from 'lucide-react'
-import type { Conversation, MeResult, Topic, Workspace } from '@cubeplex/core'
+import type { ApiClient, Conversation, MeResult, Topic, Workspace } from '@cubeplex/core'
 import type { DesktopTheme, ServerProfile } from '@shared/types'
 import { buildSidebarEntries } from '../lib/sidebarList'
 import { CubePlexMark } from './CubePlexMark'
+import { UserAvatar } from './UserAvatar'
 
 interface SidebarProps {
   collapsed: boolean
@@ -43,6 +44,7 @@ interface SidebarProps {
   onOpenArtifacts: () => void
   user: MeResult | null
   activeProfile: ServerProfile
+  apiClient?: ApiClient | null
   theme: DesktopTheme
   onChangeTheme: (theme: DesktopTheme) => void
   onOpenSettings: () => void
@@ -69,6 +71,7 @@ export function Sidebar({
   onOpenArtifacts,
   user,
   activeProfile,
+  apiClient,
   theme,
   onChangeTheme,
   onOpenSettings,
@@ -78,7 +81,6 @@ export function Sidebar({
   const [popoverOpen, setPopoverOpen] = useState(false)
   const [expandedTopics, setExpandedTopics] = useState<Record<string, boolean>>({})
   const activeWs = workspaces.find((w) => w.id === activeWorkspaceId) ?? workspaces[0]
-  const initials = (user?.display_name || user?.email || 'U').slice(0, 2).toUpperCase()
 
   const entries = useMemo(
     () => buildSidebarEntries(topics, conversations, topicConversations),
@@ -134,9 +136,18 @@ export function Sidebar({
           type="button"
           onClick={onOpenSettings}
           aria-label="Settings"
-          className="grid size-8 place-items-center rounded-full border border-border bg-muted text-xs font-medium text-foreground"
+          className="grid size-8 place-items-center rounded-full"
         >
-          {initials}
+          <UserAvatar
+            src={user?.avatar_url}
+            seed={user?.avatar_seed}
+            userId={user?.id}
+            name={user?.display_name || user?.email}
+            style={user?.avatar_style}
+            size="default"
+            baseUrl={activeProfile.baseUrl}
+            apiClient={apiClient}
+          />
         </button>
       </aside>
     )
@@ -429,9 +440,16 @@ export function Sidebar({
           onClick={() => setPopoverOpen((v) => !v)}
           className="flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-muted"
         >
-          <span className="grid size-7 shrink-0 place-items-center rounded-full border border-border bg-muted text-xs font-medium text-foreground">
-            {initials}
-          </span>
+          <UserAvatar
+            src={user?.avatar_url}
+            seed={user?.avatar_seed}
+            userId={user?.id}
+            name={user?.display_name || user?.email}
+            style={user?.avatar_style}
+            size="md"
+            baseUrl={activeProfile.baseUrl}
+            apiClient={apiClient}
+          />
           <div className="min-w-0 flex-1">
             <div className="truncate text-xs font-medium text-foreground">
               {user?.display_name || user?.email || 'Account'}

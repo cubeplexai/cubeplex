@@ -17,6 +17,7 @@ import {
   Tray,
 } from 'electron'
 import { DesktopAuthManager, type TokenCipher } from './auth'
+import { buildContentSecurityPolicy } from './csp'
 import { ProfileStore } from './profiles'
 import { BrowserAdapter } from '../bridge/browserAdapter'
 import { FsRunner } from '../bridge/fsRunner'
@@ -90,33 +91,6 @@ function sanitizeSettingsPatch(current: DesktopSettings, patch: unknown): Deskto
         ? raw.onboardingCompleted
         : current.onboardingCompleted,
   }
-}
-
-function buildContentSecurityPolicy(devServerOrigin: string | null): string {
-  if (devServerOrigin) {
-    return [
-      `default-src 'self' ${devServerOrigin}`,
-      `script-src 'self' 'unsafe-inline' 'unsafe-eval' ${devServerOrigin}`,
-      `style-src 'self' 'unsafe-inline' ${devServerOrigin}`,
-      `img-src 'self' data: blob: ${devServerOrigin}`,
-      `font-src 'self' data: ${devServerOrigin}`,
-      `connect-src 'self' ${devServerOrigin} https: http://127.0.0.1:* http://localhost:* wss: ws://127.0.0.1:* ws://localhost:*`,
-      "object-src 'none'",
-      "base-uri 'self'",
-      "frame-ancestors 'none'",
-    ].join('; ')
-  }
-  return [
-    "default-src 'self'",
-    "script-src 'self'",
-    "style-src 'self' 'unsafe-inline'",
-    "img-src 'self' data: blob:",
-    "font-src 'self' data:",
-    "connect-src 'self' https: http://127.0.0.1:* http://localhost:* wss: ws://127.0.0.1:* ws://localhost:*",
-    "object-src 'none'",
-    "base-uri 'self'",
-    "frame-ancestors 'none'",
-  ].join('; ')
 }
 
 function validateSafeLocalPath(targetPath: string, allowedDirs: string[]): string {
