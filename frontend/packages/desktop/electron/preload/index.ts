@@ -5,6 +5,8 @@ import type {
   CubeplexDesktopBridge,
   DesktopApprovalMode,
   DesktopSettings,
+  LocalApprovalDecision,
+  LocalApprovalRequest,
 } from '../shared/types'
 
 const bridge: CubeplexDesktopBridge = {
@@ -53,6 +55,26 @@ const bridge: CubeplexDesktopBridge = {
         ipcRenderer.removeListener('cubeplex:bridge-changed', listener)
       }
     },
+    onLocalApprovalRequest: (cb: (req: LocalApprovalRequest) => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, req: LocalApprovalRequest) => cb(req)
+      ipcRenderer.on('cubeplex:bridge:approval-request', listener)
+      return () => {
+        ipcRenderer.removeListener('cubeplex:bridge:approval-request', listener)
+      }
+    },
+    onLocalApprovalResolved: (cb: (requestId: string) => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, requestId: string) => cb(requestId)
+      ipcRenderer.on('cubeplex:bridge:approval-resolved', listener)
+      return () => {
+        ipcRenderer.removeListener('cubeplex:bridge:approval-resolved', listener)
+      }
+    },
+    getPendingLocalApprovals: () => ipcRenderer.invoke('cubeplex:bridge:get-pending-approvals'),
+    respondLocalApproval: (requestId: string, decision: LocalApprovalDecision) =>
+      ipcRenderer.invoke('cubeplex:bridge:approval-respond', requestId, decision),
+  },
+  preview: {
+    registerHtml: (html: string) => ipcRenderer.invoke('cubeplex:preview:register-html', html),
   },
   settings: {
     get: () => ipcRenderer.invoke('cubeplex:settings:get'),

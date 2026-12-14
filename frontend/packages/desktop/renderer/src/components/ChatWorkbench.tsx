@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
+  AlertCircle,
   Brain,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   ChevronUp,
@@ -8,25 +10,56 @@ import {
   Laptop,
   Loader2,
   PanelRight,
+  Paperclip,
   Send,
   Shield,
+  Sparkles,
   Square,
   Wrench,
 } from 'lucide-react'
 import {
   getTextContent,
+  getToolResultPreviewContent,
+  humanizeToolName,
+  type ApiClient,
   type ContentBlock,
   type ExecutionTargetType,
   type Message,
+  type PendingHitl,
+  type ThinkingLevel,
+  type TodoItem,
+  type ToolResultMessage,
+  type UsageSummary,
 } from '@cubeplex/core'
-import type { DesktopPlatform } from '@shared/types'
+import type { DesktopLocale, DesktopPlatform } from '@shared/types'
+import { t } from '../lib/i18n'
+import {
+  filterSlashCommands,
+  type SlashCommandItem,
+  type WorkspacePresetSummary,
+} from '../lib/composerHelpers'
 import {
   buildTurnNavItems,
   indexTurnMessages,
   scrollDeltaForTurn,
   type TurnNavItem,
 } from '../lib/turnNav'
+import {
+  AttachmentChips,
+  ModelEffortPicker,
+  SlashCommandMenu,
+  type PendingAttachmentItem,
+} from './ComposerExtras'
+import { HitlCard } from './HitlCard'
 import { MarkdownContent } from './MarkdownContent'
+import {
+  CitationsBar,
+  CompactionMarker,
+  MessageActionBar,
+  MessageAttachments,
+} from './MessageExtras'
+import { TaskProgressStrip } from './TaskProgressStrip'
+import { TokenUsageBar } from './TokenUsageBar'
 import { TurnNavRail } from './TurnNavRail'
 
 export type ApprovalMode = 'ask' | 'trust_session' | 'full_auto'
@@ -40,6 +73,31 @@ interface ChatWorkbenchProps {
   loadingOlderMessages: boolean
   onLoadEarlier: () => void
   isStreaming: boolean
+  statusPhase?: string | null
+  pendingHitl?: PendingHitl | null
+  onSubmitAskUser?: (
+    questionId: string,
+    answers: Record<string, string | string[]>,
+  ) => Promise<void>
+  onSubmitSandboxConfirm?: (
+    questionId: string,
+    decision: 'approve' | 'deny',
+    reason?: string,
+  ) => Promise<void>
+  todos?: TodoItem[]
+  usageSummary?: UsageSummary | null
+  modelPresets?: WorkspacePresetSummary[]
+  selectedModelKey?: string | null
+  onSelectModelKey?: (key: string | null) => void
+  thinkingLevel?: ThinkingLevel
+  onChangeThinkingLevel?: (level: ThinkingLevel) => void
+  slashCommands?: SlashCommandItem[]
+  pendingAttachments?: PendingAttachmentItem[]
+  onAttachFiles?: (files: File[]) => void
+  onRemoveAttachment?: (localId: string) => void
+  baseUrl?: string
+  apiClient?: ApiClient | null
+  locale?: DesktopLocale
   error: string | null
   executionTarget: ExecutionTargetType
   onChangeExecutionTarget: (target: ExecutionTargetType) => void
@@ -54,7 +112,15 @@ interface ChatWorkbenchProps {
   onOpenExternalUrl: (url: string) => void
 }
 
-function ThinkingBlock({ thinking, durationMs }: { thinking: string; durationMs?: number }) {
+function ThinkingBlock({
+  thinking,
+  durationMs,
+  locale = 'en',
+}: {
+  thinking: string
+  durationMs?: number
+  locale?: DesktopLocale
+}) {
   const [open, setOpen] = useState(false)
   if (!thinking.trim()) return null
   const seconds = durationMs != null && durationMs > 0 ? `${(durationMs / 1000).toFixed(1)}s` : null
@@ -68,7 +134,7 @@ function ThinkingBlock({ thinking, durationMs }: { thinking: string; durationMs?
       >
         {open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
         <Brain className="size-3.5 text-primary/80" />
-        <span className="font-medium">Thought process</span>
+        <span className="font-medium">{t(locale, 'thoughtProcess')}</span>
         {seconds && <span className="font-mono text-[10px] opacity-75">{seconds}</span>}
       </button>
       {open && (
@@ -80,7 +146,17 @@ function ThinkingBlock({ thinking, durationMs }: { thinking: string; durationMs?
   )
 }
 
-function ToolCallPill({ name, args }: { name: string; args: Record<string, unknown> | string }) {
+function ToolCallPill({
+  name,
+  args,
+  result,
+  running,
+}: {
+  name: string
+  args: Record<string, unknown> | string
+  result?: ToolResultMessage
+  running?: boolean
+}) {
   const [open, setOpen] = useState(false)
   const formattedArgs =
     typeof args === 'string'
@@ -88,22 +164,59 @@ function ToolCallPill({ name, args }: { name: string; args: Record<string, unkno
       : Object.keys(args).length > 0
         ? JSON.stringify(args, null, 2)
         : ''
+  const resultText = result ? getToolResultPreviewContent(result) : ''
+  const isError = Boolean(result?.is_error)
 
   return (
-    <div className="my-1.5 rounded-md border border-border/80 bg-muted/30 text-xs">
+    <div
+      className={`my-1.5 rounded-md border text-xs ${
+        isError ? 'border-destructive/40 bg-destructive/5' : 'border-border/80 bg-muted/30'
+      }`}
+    >
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
         className="flex w-full items-center gap-1.5 px-2.5 py-1.5 text-left text-muted-foreground hover:text-foreground"
       >
         {open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
-        <Wrench className="size-3 text-muted-foreground" />
-        <span className="font-mono text-[11px] font-medium text-foreground/90">{name}</span>
+        {running ? (
+          <Loader2 className="size-3 animate-spin text-primary" />
+        ) : isError ? (
+          <AlertCircle className="size-3 text-destructive" />
+        ) : result ? (
+          <CheckCircle2 className="size-3 text-emerald-500" />
+        ) : (
+          <Wrench className="size-3 text-muted-foreground" />
+        )}
+        <span className="truncate font-mono text-[11px] font-medium text-foreground/90">
+          {humanizeToolName(name) || name}
+        </span>
       </button>
-      {open && formattedArgs && (
-        <pre className="max-h-48 overflow-auto border-t border-border/60 px-3 py-2 font-mono text-[11px] text-muted-foreground">
-          {formattedArgs}
-        </pre>
+      {open && (formattedArgs || resultText) && (
+        <div className="space-y-2 border-t border-border/60 px-3 py-2">
+          {formattedArgs && (
+            <div>
+              <div className="mb-1 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+                Input
+              </div>
+              <pre className="max-h-40 overflow-auto rounded bg-background/60 p-2 font-mono text-[11px] text-muted-foreground">
+                {formattedArgs}
+              </pre>
+            </div>
+          )}
+          {resultText && (
+            <div>
+              <div className="mb-1 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+                {isError ? 'Error' : 'Output'}
+              </div>
+              <pre className="max-h-56 overflow-auto rounded bg-background/60 p-2 font-mono text-[11px] text-foreground whitespace-pre-wrap break-words">
+                {resultText.length > 6000
+                  ? `${resultText.slice(0, 6000)}\n…(truncated)`
+                  : resultText}
+              </pre>
+            </div>
+          )}
+        </div>
       )}
     </div>
   )
@@ -111,12 +224,20 @@ function ToolCallPill({ name, args }: { name: string; args: Record<string, unkno
 
 function AssistantBlocks({
   blocks,
+  toolResultsById,
   isStreaming,
   onOpenExternalUrl,
+  baseUrl,
+  apiClient,
+  locale = 'en',
 }: {
   blocks: ContentBlock[]
+  toolResultsById: Map<string, ToolResultMessage>
   isStreaming: boolean
   onOpenExternalUrl: (url: string) => void
+  baseUrl?: string
+  apiClient?: ApiClient | null
+  locale?: DesktopLocale
 }) {
   const hasVisibleBlock = blocks.some(
     (b) =>
@@ -131,7 +252,7 @@ function AssistantBlocks({
     return (
       <div className="flex items-center gap-1.5 py-1 text-xs text-muted-foreground">
         <Loader2 className="size-3.5 animate-spin" />
-        <span>Thinking…</span>
+        <span>{t(locale, 'thinking')}</span>
       </div>
     )
   }
@@ -145,15 +266,19 @@ function AssistantBlocks({
               key={`think-${idx}`}
               thinking={block.thinking}
               durationMs={block.duration_ms}
+              locale={locale}
             />
           )
         }
         if (block.type === 'tool_call') {
+          const result = toolResultsById.get(block.id)
           return (
             <ToolCallPill
               key={`tool-${block.id || idx}`}
               name={block.name}
               args={block.arguments}
+              result={result}
+              running={isStreaming && !result}
             />
           )
         }
@@ -163,6 +288,7 @@ function AssistantBlocks({
               key={`tool-stream-${block.tool_call_id || idx}`}
               name={block.name}
               args={block.args_text}
+              running={isStreaming}
             />
           )
         }
@@ -172,6 +298,8 @@ function AssistantBlocks({
               key={`text-${idx}`}
               content={block.text}
               onOpenExternal={onOpenExternalUrl}
+              baseUrl={baseUrl}
+              apiClient={apiClient}
             />
           )
         }
@@ -181,7 +309,7 @@ function AssistantBlocks({
   )
 }
 
-function ConversationSkeleton() {
+function ConversationSkeleton({ locale = 'en' }: { locale?: DesktopLocale }) {
   return (
     <div
       data-testid="conversation-loading"
@@ -191,7 +319,7 @@ function ConversationSkeleton() {
     >
       <div className="flex items-center justify-center gap-2 pb-2 text-xs text-muted-foreground">
         <Loader2 className="size-3.5 animate-spin text-primary" />
-        <span>Loading conversation…</span>
+        <span>{t(locale, 'loadingConversation')}</span>
       </div>
       <div className="flex justify-end">
         <div className="h-10 w-52 animate-pulse rounded-lg bg-muted" />
@@ -225,6 +353,24 @@ export function ChatWorkbench({
   loadingOlderMessages,
   onLoadEarlier,
   isStreaming,
+  statusPhase,
+  pendingHitl,
+  onSubmitAskUser,
+  onSubmitSandboxConfirm,
+  todos = [],
+  usageSummary = null,
+  modelPresets = [],
+  selectedModelKey = null,
+  onSelectModelKey,
+  thinkingLevel = 'default',
+  onChangeThinkingLevel,
+  slashCommands = [],
+  pendingAttachments = [],
+  onAttachFiles,
+  onRemoveAttachment,
+  baseUrl,
+  apiClient,
+  locale = 'en',
   error,
   executionTarget,
   onChangeExecutionTarget,
@@ -239,6 +385,12 @@ export function ChatWorkbench({
   onOpenExternalUrl,
 }: ChatWorkbenchProps) {
   const [draft, setDraft] = useState('')
+  const [slashMenuOpen, setSlashMenuOpen] = useState(false)
+  const [slashOpenedByTyping, setSlashOpenedByTyping] = useState(false)
+  const [slashSelectedIdx, setSlashSelectedIdx] = useState(0)
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false)
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
   const scrollerRef = useRef<HTMLDivElement>(null)
   const pendingAnchorRef = useRef<{ prevScrollHeight: number; prevScrollTop: number } | null>(null)
   const lastScrolledConvRef = useRef<string | null>(null)
@@ -246,16 +398,31 @@ export function ChatWorkbench({
 
   const turns = useMemo(() => buildTurnNavItems(messages), [messages])
   const turnIdByMessage = useMemo(() => indexTurnMessages(turns), [turns])
+  const toolResultsById = useMemo(() => {
+    const map = new Map<string, ToolResultMessage>()
+    for (const msg of messages) {
+      if (msg.role === 'tool_result' && msg.tool_call_id) {
+        map.set(msg.tool_call_id, msg)
+      }
+    }
+    return map
+  }, [messages])
 
   const visibleMessages = useMemo(
     () =>
       messages.filter((msg) => {
         if (msg.role === 'tool_result') return false
+        const isCompaction =
+          msg.metadata?.synthetic_source === 'compaction' || msg.metadata?.kind === 'compaction'
+        if (isCompaction) return true
         if (msg.metadata && Boolean((msg.metadata as { synthetic?: unknown }).synthetic)) {
           return false
         }
         if (msg.role === 'user') {
-          return Boolean(getTextContent(msg).trim())
+          return (
+            Boolean(getTextContent(msg).trim()) ||
+            Boolean(msg.metadata?.attachments && msg.metadata.attachments.length > 0)
+          )
         }
         if (msg.role === 'assistant') {
           if (isStreaming) return true
@@ -357,12 +524,57 @@ export function ChatWorkbench({
     })
   }, [])
 
+  useEffect(() => {
+    setDraft('')
+    setSlashMenuOpen(false)
+    setSlashOpenedByTyping(false)
+    setSlashSelectedIdx(0)
+  }, [conversationId])
+
+  const filteredSlashItems = useMemo(() => {
+    if (!slashMenuOpen) return []
+    const query = draft.startsWith('/') ? draft.split(/\s/)[0] : ''
+    return filterSlashCommands(slashCommands, query)
+  }, [slashMenuOpen, draft, slashCommands])
+
+  const handleSelectSlashItem = useCallback((item: SlashCommandItem) => {
+    setDraft((prev) => {
+      if (prev.startsWith('/') && !/\s/.test(prev)) {
+        return item.insertText
+      }
+      if (!prev.trim()) return item.insertText
+      return `${prev}${prev.endsWith(' ') ? '' : ' '}${item.insertText}`
+    })
+    setSlashMenuOpen(false)
+    setSlashOpenedByTyping(false)
+    setSlashSelectedIdx(0)
+    textareaRef.current?.focus()
+  }, [])
+
+  const convIdRef = useRef<string | null>(conversationId)
+  useEffect(() => {
+    convIdRef.current = conversationId
+  }, [conversationId])
+
+  const hasUploadingAttachments = pendingAttachments.some((a) => a.status === 'uploading')
+  const hasReadyAttachments = pendingAttachments.some((a) => a.status === 'ready')
+  const hitlBlocked = Boolean(pendingHitl)
+
   const submit = async () => {
     const trimmed = draft.trim()
-    if (!trimmed || isStreaming) return
+    if (
+      (!trimmed && !hasReadyAttachments) ||
+      isStreaming ||
+      hasUploadingAttachments ||
+      hitlBlocked
+    ) {
+      return
+    }
+    const convAtSubmit = conversationId
+    setSlashMenuOpen(false)
     setDraft('')
     const accepted = await onSend(trimmed).catch(() => false)
-    if (!accepted) {
+    if (!accepted && convIdRef.current === convAtSubmit) {
       setDraft(trimmed)
     }
   }
@@ -372,7 +584,7 @@ export function ChatWorkbench({
       {/* Minimal header aligned with spec */}
       <header className="drag-region flex h-11 shrink-0 items-center justify-between border-b border-border px-4">
         <h2 className="truncate text-sm font-medium text-foreground">
-          {title || 'New conversation'}
+          {title || t(locale, 'newConversation')}
         </h2>
         <div className="no-drag flex items-center gap-1.5">
           <button
@@ -408,7 +620,7 @@ export function ChatWorkbench({
           className="flex-1 overflow-y-auto px-6 py-6 md:pl-12"
         >
           {loadingMessages ? (
-            <ConversationSkeleton />
+            <ConversationSkeleton locale={locale} />
           ) : (
             <div className="mx-auto max-w-3xl space-y-5">
               {/* Earlier messages indicator / button */}
@@ -417,7 +629,7 @@ export function ChatWorkbench({
                   {loadingOlderMessages ? (
                     <div className="inline-flex items-center gap-1.5 rounded-full border border-border bg-muted/50 px-3 py-1 text-xs text-muted-foreground">
                       <Loader2 className="size-3 animate-spin" />
-                      <span>Loading earlier messages…</span>
+                      <span>{t(locale, 'loadingEarlier')}</span>
                     </div>
                   ) : (
                     <button
@@ -426,7 +638,7 @@ export function ChatWorkbench({
                       className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
                     >
                       <ChevronUp className="size-3.5" />
-                      <span>Load earlier messages</span>
+                      <span>{t(locale, 'loadEarlier')}</span>
                     </button>
                   )}
                 </div>
@@ -434,7 +646,9 @@ export function ChatWorkbench({
 
               {visibleMessages.length === 0 ? (
                 <div className="py-20 text-center">
-                  <p className="text-base font-medium text-foreground">Ready when you are</p>
+                  <p className="text-base font-medium text-foreground">
+                    {t(locale, 'readyPrompt')}
+                  </p>
                   <p className="mt-1 text-xs text-muted-foreground">
                     Choose {platform === 'windows' ? 'This PC' : 'This Mac'} or Cloud Sandbox per
                     turn in the composer bar below.
@@ -442,31 +656,77 @@ export function ChatWorkbench({
                 </div>
               ) : (
                 visibleMessages.map((msg, idx) => {
+                  const isCompaction =
+                    msg.metadata?.synthetic_source === 'compaction' ||
+                    msg.metadata?.kind === 'compaction'
+                  if (isCompaction) {
+                    return <CompactionMarker key={msg.id || `compact-${idx}`} />
+                  }
                   const isUser = msg.role === 'user'
                   const turnId = turnIdByMessage.get(msg.id)
                   const isLast = idx === visibleMessages.length - 1
+                  const msgText = getTextContent(msg)
                   return (
                     <div
                       key={msg.id || `msg-${idx}`}
                       data-turn-id={turnId}
-                      className={`flex ${isUser ? 'justify-end' : 'justify-start'}`}
+                      className={`group/msg flex flex-col ${isUser ? 'items-end' : 'items-start'}`}
                     >
                       {isUser ? (
                         <div className="max-w-[82%] rounded-xl bg-muted px-3.5 py-2.5 text-sm leading-relaxed whitespace-pre-wrap break-words text-foreground">
-                          {getTextContent(msg)}
+                          <MessageAttachments
+                            attachments={msg.metadata?.attachments}
+                            baseUrl={baseUrl}
+                            apiClient={apiClient}
+                            onOpenExternalUrl={onOpenExternalUrl}
+                          />
+                          {msgText}
                         </div>
                       ) : (
                         <div className="min-w-0 max-w-[92%] rounded-xl border border-border bg-card px-4 py-3 text-foreground">
                           <AssistantBlocks
                             blocks={msg.content}
+                            toolResultsById={toolResultsById}
                             isStreaming={isStreaming && isLast}
+                            onOpenExternalUrl={onOpenExternalUrl}
+                            baseUrl={baseUrl}
+                            apiClient={apiClient}
+                            locale={locale}
+                          />
+                          <CitationsBar
+                            citations={msg.metadata?.citations}
                             onOpenExternalUrl={onOpenExternalUrl}
                           />
                         </div>
                       )}
+                      {!(isStreaming && isLast && !isUser) && (
+                        <MessageActionBar
+                          text={msgText}
+                          timestamp={msg.timestamp}
+                          modelId={msg.role === 'assistant' ? msg.model_id : undefined}
+                          align={isUser ? 'right' : 'left'}
+                        />
+                      )}
                     </div>
                   )
                 })
+              )}
+
+              {statusPhase === 'sandbox_creating' && (
+                <div className="flex items-center gap-2 rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+                  <Loader2 className="size-3.5 animate-spin text-primary" />
+                  <span>{t(locale, 'startingSandbox')}</span>
+                </div>
+              )}
+
+              {pendingHitl && onSubmitAskUser && onSubmitSandboxConfirm && (
+                <HitlCard
+                  key={pendingHitl.question_id}
+                  hitl={pendingHitl}
+                  locale={locale}
+                  onSubmitAskUser={onSubmitAskUser}
+                  onSubmitSandboxConfirm={onSubmitSandboxConfirm}
+                />
               )}
 
               {error && (
@@ -480,23 +740,161 @@ export function ChatWorkbench({
       </div>
 
       {/* Composer with per-turn execution target switcher */}
-      <div className="shrink-0 border-t border-border bg-background px-6 py-3">
-        <div className="mx-auto max-w-3xl rounded-lg border border-border bg-card p-2">
+      <div className="shrink-0 bg-background px-6 pb-3 pt-1">
+        <TaskProgressStrip todos={todos} isRunning={isStreaming} />
+        <div
+          onDragOver={(e) => {
+            if (e.dataTransfer?.types?.includes('Files')) {
+              e.preventDefault()
+              setIsDraggingFiles(true)
+            }
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setIsDraggingFiles(false)
+            }
+          }}
+          onDrop={(e) => {
+            e.preventDefault()
+            setIsDraggingFiles(false)
+            const files = Array.from(e.dataTransfer?.files ?? [])
+            if (files.length > 0 && onAttachFiles) {
+              onAttachFiles(files)
+            }
+          }}
+          className={`relative mx-auto max-w-3xl rounded-lg border bg-card p-2 transition-colors ${
+            isDraggingFiles ? 'border-primary ring-1 ring-primary/40' : 'border-border'
+          }`}
+        >
+          {slashMenuOpen && filteredSlashItems.length > 0 && (
+            <SlashCommandMenu
+              items={filteredSlashItems}
+              selectedIndex={Math.min(slashSelectedIdx, filteredSlashItems.length - 1)}
+              onSelect={handleSelectSlashItem}
+              onClose={() => setSlashMenuOpen(false)}
+            />
+          )}
+
+          {onRemoveAttachment && (
+            <AttachmentChips items={pendingAttachments} onRemove={onRemoveAttachment} />
+          )}
+
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              const files = Array.from(e.target.files ?? [])
+              if (files.length > 0 && onAttachFiles) {
+                onAttachFiles(files)
+              }
+              e.target.value = ''
+            }}
+          />
+
           <textarea
+            ref={textareaRef}
             rows={2}
             value={draft}
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(e) => {
+              const val = e.target.value
+              setDraft(val)
+              if (val.startsWith('/') && !/\s/.test(val)) {
+                setSlashMenuOpen(true)
+                setSlashOpenedByTyping(true)
+                setSlashSelectedIdx(0)
+              } else if (slashMenuOpen && (!val.startsWith('/') || /\s/.test(val))) {
+                setSlashMenuOpen(false)
+                setSlashOpenedByTyping(false)
+              }
+            }}
+            onPaste={(e) => {
+              const files = Array.from(e.clipboardData?.files ?? [])
+              if (files.length > 0 && onAttachFiles) {
+                e.preventDefault()
+                onAttachFiles(files)
+              }
+            }}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
+              if (slashMenuOpen && filteredSlashItems.length > 0) {
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault()
+                  setSlashSelectedIdx((i) => (i + 1) % filteredSlashItems.length)
+                  return
+                }
+                if (e.key === 'ArrowUp') {
+                  e.preventDefault()
+                  setSlashSelectedIdx(
+                    (i) => (i - 1 + filteredSlashItems.length) % filteredSlashItems.length,
+                  )
+                  return
+                }
+                if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && slashOpenedByTyping)) {
+                  e.preventDefault()
+                  const chosen =
+                    filteredSlashItems[Math.min(slashSelectedIdx, filteredSlashItems.length - 1)]
+                  if (chosen) handleSelectSlashItem(chosen)
+                  return
+                }
+                if (e.key === 'Escape') {
+                  e.preventDefault()
+                  setSlashMenuOpen(false)
+                  return
+                }
+              }
+              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault()
                 void submit()
               }
             }}
-            placeholder="Message CubePlex… (Enter to send, Shift+Enter for newline)"
+            placeholder={t(locale, 'composerPlaceholder')}
             className="w-full resize-none bg-transparent px-2 py-1 text-sm text-foreground outline-none placeholder:text-muted-foreground"
           />
-          <div className="mt-1.5 flex items-center justify-between gap-2 border-t border-border/60 pt-1.5">
-            <div className="flex items-center gap-1.5">
+          <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {onAttachFiles && (
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  title="Attach files or images"
+                  aria-label="Attach files"
+                  className="grid size-7 place-items-center rounded-md border border-border bg-background text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                >
+                  <Paperclip className="size-3.5" />
+                </button>
+              )}
+
+              {slashCommands.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSlashMenuOpen((v) => !v)
+                    setSlashOpenedByTyping(false)
+                    setSlashSelectedIdx(0)
+                  }}
+                  title="Skills & MCP tools (/)"
+                  aria-label="Skills and tools"
+                  className={`grid size-7 place-items-center rounded-md border transition-colors ${
+                    slashMenuOpen
+                      ? 'border-primary bg-primary/10 text-primary'
+                      : 'border-border bg-background text-muted-foreground hover:bg-muted hover:text-foreground'
+                  }`}
+                >
+                  <Sparkles className="size-3.5" />
+                </button>
+              )}
+
+              {onSelectModelKey && onChangeThinkingLevel && (
+                <ModelEffortPicker
+                  presets={modelPresets}
+                  selectedModelKey={selectedModelKey}
+                  onSelectModelKey={onSelectModelKey}
+                  thinkingLevel={thinkingLevel}
+                  onChangeThinkingLevel={onChangeThinkingLevel}
+                />
+              )}
+
               {/* Per-turn Execution Target Switcher */}
               <div className="inline-flex rounded-md border border-border bg-muted/50 p-0.5 text-xs">
                 <button
@@ -548,26 +946,33 @@ export function ChatWorkbench({
               )}
             </div>
 
-            {isStreaming ? (
-              <button
-                type="button"
-                onClick={onStop}
-                className="inline-flex items-center gap-1 rounded-md bg-destructive px-2.5 py-1 text-xs font-medium text-white hover:opacity-90"
-              >
-                <Square className="size-3 fill-current" />
-                <span>Stop</span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                disabled={!draft.trim()}
-                onClick={() => void submit()}
-                className="inline-flex items-center gap-1 rounded-md bg-primary px-2.5 py-1 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-40"
-              >
-                <Send className="size-3" />
-                <span>Send</span>
-              </button>
-            )}
+            <div className="flex items-center gap-1.5">
+              <TokenUsageBar usage={usageSummary} />
+              {isStreaming ? (
+                <button
+                  type="button"
+                  onClick={onStop}
+                  className="inline-flex items-center gap-1 rounded-md bg-destructive px-2.5 py-1 text-xs font-medium text-white hover:opacity-90"
+                >
+                  <Square className="size-3 fill-current" />
+                  <span>{t(locale, 'stop')}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={
+                    (!draft.trim() && !hasReadyAttachments) ||
+                    hasUploadingAttachments ||
+                    hitlBlocked
+                  }
+                  onClick={() => void submit()}
+                  className="inline-flex items-center gap-1 rounded-md bg-primary px-2.5 py-1 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-40"
+                >
+                  <Send className="size-3" />
+                  <span>{t(locale, 'send')}</span>
+                </button>
+              )}
+            </div>
           </div>
         </div>
       </div>

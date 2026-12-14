@@ -1,6 +1,5 @@
 import { useState } from 'react'
 import {
-  FileCode2,
   FolderOpen,
   FolderPlus,
   Globe,
@@ -14,8 +13,9 @@ import {
   Unplug,
   X,
 } from 'lucide-react'
-import type { ExecutionTargetType } from '@cubeplex/core'
-import type { BridgeStateSnapshot, DesktopPlatform } from '@shared/types'
+import type { ApiClient, ExecutionTargetType } from '@cubeplex/core'
+import type { BridgeStateSnapshot, DesktopLocale, DesktopPlatform } from '@shared/types'
+import { ArtifactsPanel } from './ArtifactsPanel'
 
 export type RightPanelTab = 'environment' | 'artifacts'
 
@@ -37,6 +37,12 @@ interface RightPanelProps {
   onRefreshGuiStatus: () => void
   onOpenPrivacySettings: (pane: 'accessibility' | 'screen') => void
   platform: DesktopPlatform
+  apiClient: ApiClient | null
+  baseUrl: string
+  conversationId: string | null
+  artifactsRefreshKey: number
+  locale?: DesktopLocale
+  onOpenExternalUrl: (url: string) => void
 }
 
 export function RightPanel({
@@ -57,6 +63,12 @@ export function RightPanel({
   onRefreshGuiStatus,
   onOpenPrivacySettings,
   platform,
+  apiClient,
+  baseUrl,
+  conversationId,
+  artifactsRefreshKey,
+  locale = 'en',
+  onOpenExternalUrl,
 }: RightPanelProps) {
   const [envSubTab, setEnvSubTab] = useState<'files' | 'browser' | 'computer'>('files')
   const statusColor =
@@ -67,7 +79,11 @@ export function RightPanel({
         : 'bg-muted-foreground'
 
   return (
-    <aside className="flex w-[320px] shrink-0 flex-col border-l border-border bg-sidebar">
+    <aside
+      className={`flex shrink-0 flex-col border-l border-border bg-sidebar transition-[width] ${
+        tab === 'artifacts' ? 'w-[380px]' : 'w-[320px]'
+      }`}
+    >
       <div className="flex h-11 shrink-0 items-center justify-between border-b border-border px-3">
         <div className="flex items-center gap-1">
           <button
@@ -417,11 +433,15 @@ export function RightPanel({
             )}
           </div>
         ) : (
-          <div className="flex flex-col items-center justify-center py-16 text-center text-muted-foreground">
-            <FileCode2 className="mb-2 size-5" />
-            <p className="font-medium text-foreground">No active artifact</p>
-            <p className="mt-1">Artifacts generated during a turn will preview here.</p>
-          </div>
+          <ArtifactsPanel
+            key={conversationId ?? 'none'}
+            apiClient={apiClient}
+            baseUrl={baseUrl}
+            conversationId={conversationId}
+            refreshKey={artifactsRefreshKey}
+            locale={locale}
+            onOpenExternalUrl={onOpenExternalUrl}
+          />
         )}
       </div>
     </aside>

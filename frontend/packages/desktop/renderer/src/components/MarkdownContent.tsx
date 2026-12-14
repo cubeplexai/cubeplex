@@ -1,18 +1,127 @@
-import { useState, type ComponentPropsWithoutRef } from 'react'
+import { useEffect, useId, useState, type ComponentPropsWithoutRef } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import remarkBreaks from 'remark-breaks'
+import remarkMath from 'remark-math'
+import rehypeHighlight from 'rehype-highlight'
+import rehypeKatex from 'rehype-katex'
+import mermaid from 'mermaid'
 import { Check, Copy } from 'lucide-react'
+import type { ApiClient } from '@cubeplex/core'
+import {
+  fetchAuthenticatedMedia,
+  needsAuthenticatedFetch,
+  resolveServerMediaUrl,
+} from '../lib/avatar'
 
 interface MarkdownContentProps {
   content: string
   onOpenExternal?: (url: string) => void
+  baseUrl?: string
+  apiClient?: ApiClient | null
+}
+
+function extractText(node: React.ReactNode): string {
+  if (typeof node === 'string') return node
+  if (typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(extractText).join('')
+  if (node && typeof node === 'object' && 'props' in node) {
+    const props = (node as { props?: { children?: React.ReactNode } }).props
+    return extractText(props?.children)
+  }
+  return ''
+}
+
+let mermaidQueue: Promise<void> = Promise.resolve()
+
+function enqueueMermaidRender<T>(task: () => Promise<T>): Promise<T> {
+  const result = mermaidQueue.then(task, task)
+  mermaidQueue = result.then(
+    () => undefined,
+    () => undefined,
+  )
+  return result
+}
+
+function useDocumentDarkMode(): boolean {
+  const [dark, setDark] = useState(
+    () => typeof document !== 'undefined' && document.documentElement.classList.contains('dark'),
+  )
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return
+    const el = document.documentElement
+    const obs = new MutationObserver(() => {
+      setDark(el.classList.contains('dark'))
+    })
+    obs.observe(el, { attributes: true, attributeFilter: ['class'] })
+    return () => obs.disconnect()
+  }, [])
+  return dark
+}
+
+function MermaidBlock({ code }: { code: string }) {
+  const reactId = useId().replace(/:/g, '')
+  const isDark = useDocumentDarkMode()
+  const [svg, setSvg] = useState<string | null>(null)
+  const [failed, setFailed] = useState(false)
+
+  useEffect(() => {
+    let cancelled = false
+    void enqueueMermaidRender(async () => {
+      if (cancelled) return
+      const container = document.createElement('div')
+      container.style.position = 'fixed'
+      container.style.left = '-99999px'
+      container.style.top = '-99999px'
+      document.body.appendChild(container)
+      try {
+        mermaid.initialize({
+          startOnLoad: false,
+          securityLevel: 'strict',
+          suppressErrorRendering: true,
+          theme: isDark ? 'dark' : 'default',
+        })
+        const res = await mermaid.render(`mmd-${reactId}-${isDark ? 'd' : 'l'}`, code, container)
+        if (!cancelled) {
+          setSvg(res.svg)
+          setFailed(false)
+        }
+      } catch {
+        if (!cancelled) setFailed(true)
+      } finally {
+        container.remove()
+      }
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [code, reactId, isDark])
+
+  if (failed || !svg) {
+    return (
+      <pre className="my-2.5 overflow-x-auto rounded-lg border border-border bg-muted/50 p-3 font-mono text-xs text-foreground">
+        {code}
+      </pre>
+    )
+  }
+
+  return (
+    <div
+      className="my-2.5 flex justify-center overflow-x-auto rounded-lg border border-border bg-card p-3"
+      // mermaid.render runs with securityLevel: 'strict'
+      dangerouslySetInnerHTML={{ __html: svg }}
+    />
+  )
 }
 
 function CodeBlock({ className, children }: { className?: string; children: React.ReactNode }) {
   const [copied, setCopied] = useState(false)
   const language = /language-([\w-]+)/.exec(className || '')?.[1] ?? ''
-  const rawCode = String(children).replace(/\n$/, '')
+  const rawCode = extractText(children).replace(/\n$/, '')
+
+  if (language.toLowerCase() === 'mermaid') {
+    return <MermaidBlock code={rawCode} />
+  }
 
   const handleCopy = () => {
     void navigator.clipboard
@@ -47,17 +156,78 @@ function CodeBlock({ className, children }: { className?: string; children: Reac
         </button>
       </div>
       <pre className="overflow-x-auto p-3 text-xs leading-relaxed">
-        <code className="font-mono text-foreground">{rawCode}</code>
+        <code className={`font-mono ${className ?? 'text-foreground'}`}>{children}</code>
       </pre>
     </div>
   )
 }
 
-export function MarkdownContent({ content, onOpenExternal }: MarkdownContentProps) {
+function MarkdownImage({
+  src,
+  alt,
+  baseUrl,
+  apiClient,
+}: {
+  src?: string
+  alt?: string
+  baseUrl?: string
+  apiClient?: ApiClient | null
+}) {
+  const resolved = resolveServerMediaUrl(src, baseUrl)
+  const shouldAuth = needsAuthenticatedFetch(resolved, baseUrl)
+  const [blobUrl, setBlobUrl] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!resolved || !shouldAuth) {
+      setBlobUrl(null)
+      return
+    }
+    let cancelled = false
+    let created: string | null = null
+    const ac = new AbortController()
+    void (async () => {
+      try {
+        const res = await fetchAuthenticatedMedia(apiClient, resolved, baseUrl, ac.signal)
+        if (!res.ok) return
+        const blob = await res.blob()
+        if (cancelled) return
+        created = URL.createObjectURL(blob)
+        setBlobUrl(created)
+      } catch {
+        // Ignore image load failures
+      }
+    })()
+    return () => {
+      cancelled = true
+      ac.abort()
+      if (created) URL.revokeObjectURL(created)
+    }
+  }, [resolved, shouldAuth, apiClient, baseUrl])
+
+  const finalSrc = shouldAuth ? blobUrl : resolved
+  if (!finalSrc) return null
+
+  return (
+    <img
+      src={finalSrc}
+      alt={alt ?? ''}
+      loading="lazy"
+      className="my-2 max-h-96 max-w-full rounded-lg border border-border object-contain"
+    />
+  )
+}
+
+export function MarkdownContent({
+  content,
+  onOpenExternal,
+  baseUrl,
+  apiClient,
+}: MarkdownContentProps) {
   return (
     <div className="desktop-markdown min-w-0 break-words text-sm leading-relaxed text-foreground">
       <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkBreaks]}
+        remarkPlugins={[[remarkGfm, { singleTilde: false }], remarkBreaks, remarkMath]}
+        rehypePlugins={[rehypeKatex, [rehypeHighlight, { detect: false, ignoreMissing: true }]]}
         components={{
           h1: ({ children }) => (
             <h1 className="mb-2 mt-4 text-lg font-semibold tracking-tight first:mt-0">
@@ -105,6 +275,14 @@ export function MarkdownContent({ content, onOpenExternal }: MarkdownContentProp
               {children}
             </a>
           ),
+          img: ({ src, alt }: ComponentPropsWithoutRef<'img'>) => (
+            <MarkdownImage
+              src={typeof src === 'string' ? src : undefined}
+              alt={alt}
+              baseUrl={baseUrl}
+              apiClient={apiClient}
+            />
+          ),
           table: ({ children }) => (
             <div className="my-2.5 overflow-x-auto rounded-md border border-border">
               <table className="w-full border-collapse text-left text-xs">{children}</table>
@@ -120,7 +298,7 @@ export function MarkdownContent({ content, onOpenExternal }: MarkdownContentProp
           td: ({ children }) => <td className="px-3 py-1.5 align-top">{children}</td>,
           pre: ({ children }) => <>{children}</>,
           code: ({ className, children, ...props }: ComponentPropsWithoutRef<'code'>) => {
-            const isBlock = Boolean(className) || String(children).includes('\n')
+            const isBlock = Boolean(className) || extractText(children).includes('\n')
             if (isBlock) {
               return <CodeBlock className={className}>{children}</CodeBlock>
             }

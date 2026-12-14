@@ -77,6 +77,18 @@ export interface BridgeStateSnapshot {
   gui: GuiBridgeState
 }
 
+export type LocalApprovalDecision = 'deny' | 'approve_once' | 'trust_session'
+
+export interface LocalApprovalRequest {
+  requestId: string
+  riskLevel: 'L1' | 'L2'
+  namespace: 'fs' | 'shell' | 'gui'
+  method: string
+  target: string
+  summary: string
+  allowTrustL1: boolean
+}
+
 export interface CubeplexDesktopBridge {
   profiles: {
     list(): Promise<{ profiles: ServerProfile[]; activeProfileId: string }>
@@ -105,6 +117,13 @@ export interface CubeplexDesktopBridge {
     refreshGuiStatus(): Promise<GuiBridgeState>
     openPrivacySettings(pane: 'accessibility' | 'screen'): Promise<void>
     onStateChanged(cb: (snapshot: BridgeStateSnapshot) => void): () => void
+    onLocalApprovalRequest(cb: (req: LocalApprovalRequest) => void): () => void
+    onLocalApprovalResolved(cb: (requestId: string) => void): () => void
+    getPendingLocalApprovals(): Promise<LocalApprovalRequest[]>
+    respondLocalApproval(requestId: string, decision: LocalApprovalDecision): Promise<void>
+  }
+  preview?: {
+    registerHtml(html: string): Promise<string>
   }
   settings: {
     get(): Promise<DesktopSettings>

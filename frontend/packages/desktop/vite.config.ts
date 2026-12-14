@@ -2,17 +2,9 @@ import path from 'node:path'
 import { defineConfig, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
+import { buildMetaContentSecurityPolicy } from './electron/main/csp'
 
-const PROD_META_CSP = [
-  "default-src 'self'",
-  "script-src 'self'",
-  "style-src 'self' 'unsafe-inline'",
-  "img-src 'self' data: blob:",
-  "font-src 'self' data:",
-  "connect-src 'self' https: http://127.0.0.1:* http://localhost:* wss: ws://127.0.0.1:* ws://localhost:*",
-  "object-src 'none'",
-  "base-uri 'self'",
-].join('; ')
+const PROD_META_CSP = buildMetaContentSecurityPolicy()
 
 function injectProductionCspPlugin(): Plugin {
   return {

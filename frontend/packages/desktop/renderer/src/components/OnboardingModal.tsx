@@ -67,6 +67,10 @@ export function OnboardingModal({
   const [step, setStep] = useState(0)
 
   useEffect(() => {
+    if (open) setStep(0)
+  }, [open])
+
+  useEffect(() => {
     if (!open || step !== 1) return
     onRefreshGuiStatus()
     const handleFocus = () => onRefreshGuiStatus()

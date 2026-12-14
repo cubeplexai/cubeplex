@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -10,6 +11,7 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  protocol,
   safeStorage,
   session,
   shell,
@@ -17,6 +19,8 @@ import {
   Tray,
 } from 'electron'
 import { DesktopAuthManager, type TokenCipher } from './auth'
+import { buildContentSecurityPolicy } from './csp'
+import { LocalApprovalManager } from './localApprovalManager'
 import { ProfileStore } from './profiles'
 import { BrowserAdapter } from '../bridge/browserAdapter'
 import { FsRunner } from '../bridge/fsRunner'
@@ -30,7 +34,19 @@ import type {
   DesktopApprovalMode,
   DesktopPlatform,
   DesktopSettings,
+  LocalApprovalDecision,
 } from '../shared/types'
+
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: 'cubeplex-preview',
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: false,
+    },
+  },
+])
 
 const DEFAULT_SETTINGS: DesktopSettings = {
   hideToTrayOnClose: false,
@@ -90,33 +106,6 @@ function sanitizeSettingsPatch(current: DesktopSettings, patch: unknown): Deskto
         ? raw.onboardingCompleted
         : current.onboardingCompleted,
   }
-}
-
-function buildContentSecurityPolicy(devServerOrigin: string | null): string {
-  if (devServerOrigin) {
-    return [
-      `default-src 'self' ${devServerOrigin}`,
-      `script-src 'self' 'unsafe-inline' 'unsafe-eval' ${devServerOrigin}`,
-      `style-src 'self' 'unsafe-inline' ${devServerOrigin}`,
-      `img-src 'self' data: blob: ${devServerOrigin}`,
-      `font-src 'self' data: ${devServerOrigin}`,
-      `connect-src 'self' ${devServerOrigin} https: http://127.0.0.1:* http://localhost:* wss: ws://127.0.0.1:* ws://localhost:*`,
-      "object-src 'none'",
-      "base-uri 'self'",
-      "frame-ancestors 'none'",
-    ].join('; ')
-  }
-  return [
-    "default-src 'self'",
-    "script-src 'self'",
-    "style-src 'self' 'unsafe-inline'",
-    "img-src 'self' data: blob:",
-    "font-src 'self' data:",
-    "connect-src 'self' https: http://127.0.0.1:* http://localhost:* wss: ws://127.0.0.1:* ws://localhost:*",
-    "object-src 'none'",
-    "base-uri 'self'",
-    "frame-ancestors 'none'",
-  ].join('; ')
 }
 
 function validateSafeLocalPath(targetPath: string, allowedDirs: string[]): string {
@@ -187,12 +176,56 @@ async function bootstrap(): Promise<void> {
   await app.whenReady()
   app.setAsDefaultProtocolClient('cubeplex')
 
+  const previewHtmlStore = new Map<string, string>()
+  protocol.handle('cubeplex-preview', (request) => {
+    const parsed = new URL(request.url)
+    const id = parsed.pathname.replace(/^\/+/, '')
+    const html = previewHtmlStore.get(id)
+    if (html === undefined) {
+      return new Response('Preview expired', { status: 404 })
+    }
+    return new Response(html, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Security-Policy':
+          "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:",
+      },
+    })
+  })
+  ipcMain.handle('cubeplex:preview:register-html', (_ev, html: string) => {
+    const id = crypto.randomUUID()
+    previewHtmlStore.set(id, typeof html === 'string' ? html : '')
+    if (previewHtmlStore.size > 30) {
+      const oldest = previewHtmlStore.keys().next().value
+      if (oldest) previewHtmlStore.delete(oldest)
+    }
+    return `cubeplex-preview://html/${id}`
+  })
+
   const dataDir = path.join(app.getPath('userData'), 'cubeplex-desktop')
   let settings = loadSettings(dataDir)
   const profiles = new ProfileStore(dataDir)
   const policy = new PolicyEngine({ dataDir })
 
   let emitBridgeState = () => {}
+  const approvalManager = new LocalApprovalManager({
+    onRequest: (payload) => sendToWindow('cubeplex:bridge:approval-request', payload),
+    onResolved: (requestId) => sendToWindow('cubeplex:bridge:approval-resolved', requestId),
+  })
+
+  const resolveAllPendingApprovalsAsDeny = () => {
+    approvalManager.cancelAll()
+  }
+
+  ipcMain.handle('cubeplex:bridge:get-pending-approvals', () => approvalManager.listPending())
+
+  ipcMain.handle(
+    'cubeplex:bridge:approval-respond',
+    (_ev, requestId: string, decision: LocalApprovalDecision) => {
+      approvalManager.respond(requestId, decision)
+    },
+  )
 
   const requestLocalApproval = async (req: {
     riskLevel: 'L1' | 'L2'
@@ -203,26 +236,57 @@ async function bootstrap(): Promise<void> {
     isStale?: () => boolean
   }): Promise<boolean> => {
     const allowTrustL1 = req.riskLevel === 'L1' && policy.getApprovalMode() === 'ask'
-    const res = await dialog.showMessageBox({
-      type: 'question',
-      buttons: allowTrustL1
-        ? ['Deny', 'Approve Once', 'Trust Session (L1)']
-        : ['Deny', 'Approve Once'],
-      defaultId: 0,
-      cancelId: 0,
-      title: `CubePlex Local Action (${req.riskLevel})`,
-      message: `Allow CubePlex agent to run ${req.namespace}.${req.method}?`,
-      detail: req.summary,
-    })
+    let decision: LocalApprovalDecision = 'deny'
+
+    if (
+      mainWindow &&
+      !mainWindow.isDestroyed() &&
+      (mainWindow.isVisible() || mainWindow.isMinimized())
+    ) {
+      const pendingPromise = approvalManager.request({
+        riskLevel: req.riskLevel,
+        namespace: req.namespace,
+        method: req.method,
+        target: req.target,
+        summary: req.summary,
+        allowTrustL1,
+        isStale: req.isStale,
+      })
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow.isMinimized()) mainWindow.restore()
+        mainWindow.show()
+        mainWindow.focus()
+      }
+      decision = await pendingPromise
+    } else {
+      const res = await dialog.showMessageBox({
+        type: 'question',
+        buttons: allowTrustL1
+          ? ['Deny', 'Approve Once', 'Trust Session (L1)']
+          : ['Deny', 'Approve Once'],
+        defaultId: 0,
+        cancelId: 0,
+        title: `CubePlex Local Action (${req.riskLevel})`,
+        message: `Allow CubePlex agent to run ${req.namespace}.${req.method}?`,
+        detail: req.summary,
+      })
+      decision =
+        allowTrustL1 && res.response === 2
+          ? 'trust_session'
+          : res.response === 1
+            ? 'approve_once'
+            : 'deny'
+    }
+
     if (req.isStale?.() || policy.isKillSwitchActive()) {
       return false
     }
-    if (allowTrustL1 && res.response === 2) {
+    if (allowTrustL1 && decision === 'trust_session') {
       policy.setApprovalMode('trust_session')
       emitBridgeState()
       return true
     }
-    return res.response === 1
+    return decision === 'approve_once'
   }
 
   const fsRunner = new FsRunner(policy, {
@@ -318,6 +382,10 @@ async function bootstrap(): Promise<void> {
     },
     refreshAccessToken: () => auth.refreshAccessToken(profiles.getActive().id),
     onStatusChanged: () => emitBridgeState(),
+    onCancel: (all) => {
+      if (all) approvalManager.cancelAll()
+      else approvalManager.cancelStale()
+    },
   })
 
   let activeBridgeKey: string | null = null
@@ -484,21 +552,30 @@ async function bootstrap(): Promise<void> {
   const allowedOrigin = devServerUrl ? new URL(devServerUrl).origin : null
   const allowedFileUrl = pathToFileURL(distIndexPath).href
 
-  if (allowedOrigin) {
-    const cspHeader = buildContentSecurityPolicy(allowedOrigin)
-    session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
-      if (details.url.startsWith(allowedOrigin)) {
-        callback({
-          responseHeaders: {
-            ...details.responseHeaders,
-            'Content-Security-Policy': [cspHeader],
-          },
-        })
-        return
+  const cspHeader = buildContentSecurityPolicy(allowedOrigin)
+  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    const cleanUrl = details.url.split('#')[0].split('?')[0]
+    let matchesApp = false
+    if (allowedOrigin) {
+      try {
+        matchesApp = new URL(details.url).origin === allowedOrigin
+      } catch {
+        matchesApp = false
       }
-      callback({ responseHeaders: details.responseHeaders })
-    })
-  }
+    } else {
+      matchesApp = cleanUrl === allowedFileUrl
+    }
+    if (matchesApp) {
+      callback({
+        responseHeaders: {
+          ...details.responseHeaders,
+          'Content-Security-Policy': [cspHeader],
+        },
+      })
+      return
+    }
+    callback({ responseHeaders: details.responseHeaders })
+  })
 
   const isAllowedAppNavigation = (targetUrl: string): boolean => {
     try {
@@ -546,9 +623,24 @@ async function bootstrap(): Promise<void> {
       }
     })
 
+    mainWindow.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
+      if (isMainFrame && !isInPlace) {
+        resolveAllPendingApprovalsAsDeny()
+      }
+    })
+
+    mainWindow.webContents.on('render-process-gone', () => {
+      resolveAllPendingApprovalsAsDeny()
+    })
+
+    mainWindow.on('hide', () => {
+      resolveAllPendingApprovalsAsDeny()
+    })
+
     mainWindow.on('close', (event) => {
       if (!isQuitting && settings.hideToTrayOnClose) {
         event.preventDefault()
+        resolveAllPendingApprovalsAsDeny()
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.hide()
         }
@@ -556,6 +648,7 @@ async function bootstrap(): Promise<void> {
     })
 
     mainWindow.on('closed', () => {
+      resolveAllPendingApprovalsAsDeny()
       mainWindow = null
     })
 
@@ -623,6 +716,7 @@ async function bootstrap(): Promise<void> {
 
   app.on('before-quit', () => {
     isQuitting = true
+    resolveAllPendingApprovalsAsDeny()
     globalShortcut.unregisterAll()
     bridgeClient.stop()
     shellRunner.killAll()

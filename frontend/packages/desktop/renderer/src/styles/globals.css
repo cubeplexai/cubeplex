@@ -1,4 +1,56 @@
 @import 'tailwindcss';
+@import 'katex/dist/katex.min.css';
+
+/* Syntax highlighting colors (light & dark compatible) */
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-built_in,
+.hljs-name {
+  color: #cf222e;
+}
+.hljs-string,
+.hljs-attr,
+.hljs-template-variable {
+  color: #0a3069;
+}
+.hljs-comment,
+.hljs-quote {
+  color: #6e7781;
+  font-style: italic;
+}
+.hljs-number,
+.hljs-literal,
+.hljs-type {
+  color: #0550ae;
+}
+.hljs-title,
+.hljs-function {
+  color: #8250df;
+}
+.dark .hljs-keyword,
+.dark .hljs-selector-tag,
+.dark .hljs-built_in,
+.dark .hljs-name {
+  color: #ff7b72;
+}
+.dark .hljs-string,
+.dark .hljs-attr,
+.dark .hljs-template-variable {
+  color: #a5d6ff;
+}
+.dark .hljs-comment,
+.dark .hljs-quote {
+  color: #8b949e;
+}
+.dark .hljs-number,
+.dark .hljs-literal,
+.dark .hljs-type {
+  color: #79c0ff;
+}
+.dark .hljs-title,
+.dark .hljs-function {
+  color: #d2a8ff;
+}
 
 :root {
   --background: #ffffff;

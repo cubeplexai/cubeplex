@@ -1,31 +1,78 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  ApiError,
   cancelActiveRun,
+  compactConversation,
   createConversation,
+  createTopic,
   createTopicConversation,
+  deleteAttachment,
+  deleteConversation,
+  deleteTopic,
+  generateConversationTitle,
   getConversationBootstrap,
   getHistoryWindow,
   getMe,
   getTopic,
   listConversations,
   listTopics,
+  listWorkspaceMCPConnectors,
   listWorkspaces,
+  listWorkspaceSkills,
+  renameConversation,
+  setPinConversation,
+  setTopicPin,
   streamMessages,
+  streamRun,
+  streamUserEvents,
+  submitAskUserAnswer,
+  submitSandboxConfirm,
+  updateTopic,
+  uploadAttachment,
+  type AgentEvent,
   type Conversation,
   type ExecutionTargetType,
+  type MCPEffectiveConnector,
   type MeResult,
   type Message,
+  type PendingHitl,
+  type SkillInstall,
+  type ThinkingLevel,
+  type TodoItem,
   type Topic,
+  type UsageSummary,
   type Workspace,
 } from '@cubeplex/core'
-import type { AuthState, BridgeStateSnapshot, DesktopSettings, ServerProfile } from '@shared/types'
+import type {
+  AuthState,
+  BridgeStateSnapshot,
+  DesktopSettings,
+  LocalApprovalDecision,
+  LocalApprovalRequest,
+  ServerProfile,
+} from '@shared/types'
 import { createDesktopApiClient, getDesktopBridge } from './lib/desktopBridge'
+import { t } from './lib/i18n'
+import {
+  buildSlashCommandItems,
+  fetchWorkspacePresets,
+  reasoningFromThinking,
+  type WorkspacePresetSummary,
+} from './lib/composerHelpers'
+import {
+  applyStreamEventToMessages,
+  extractStreamEffects,
+  isActiveRunReconnectable,
+} from './lib/streamReducer'
+import type { PendingAttachmentItem } from './components/ComposerExtras'
 import { ServerLoginScreen } from './components/ServerLoginScreen'
 import { Sidebar } from './components/Sidebar'
 import { ChatWorkbench, type ApprovalMode } from './components/ChatWorkbench'
 import { RightPanel, type RightPanelTab } from './components/RightPanel'
 import { SettingsModal } from './components/SettingsModal'
 import { OnboardingModal } from './components/OnboardingModal'
+import { ConversationSearchModal } from './components/ConversationSearchModal'
+import { LocalApprovalCard } from './components/LocalApprovalCard'
 
 function normalizeHistoryMessages(convId: string, list: Message[]): Message[] {
   return list.map((msg, idx) => ({
@@ -65,12 +112,26 @@ export function App() {
   const [loadingOlderMessages, setLoadingOlderMessages] = useState(false)
   const [isStreaming, setIsStreaming] = useState(false)
   const [streamError, setStreamError] = useState<string | null>(null)
+  const [statusPhase, setStatusPhase] = useState<string | null>(null)
+  const [pendingHitl, setPendingHitl] = useState<PendingHitl | null>(null)
+  const [todos, setTodos] = useState<TodoItem[]>([])
+  const [usageSummary, setUsageSummary] = useState<UsageSummary | null>(null)
+  const [liveArtifactsVersion, setLiveArtifactsVersion] = useState(0)
+  const [modelPresets, setModelPresets] = useState<WorkspacePresetSummary[]>([])
+  const [selectedModelKey, setSelectedModelKey] = useState<string | null>(null)
+  const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel>('default')
+  const [workspaceSkills, setWorkspaceSkills] = useState<SkillInstall[]>([])
+  const [workspaceMcpConnectors, setWorkspaceMcpConnectors] = useState<MCPEffectiveConnector[]>([])
+  const [pendingAttachments, setPendingAttachments] = useState<PendingAttachmentItem[]>([])
   const [executionTarget, setExecutionTarget] = useState<ExecutionTargetType>('cloud_sandbox')
   const [approvalMode, setApprovalMode] = useState<ApprovalMode>('ask')
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
   const [rightPanelOpen, setRightPanelOpen] = useState(false)
   const [rightPanelTab, setRightPanelTab] = useState<RightPanelTab>('environment')
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [searchOpen, setSearchOpen] = useState(false)
+  const [unreadConversationIds, setUnreadConversationIds] = useState<Record<string, true>>({})
+  const [localApprovalQueue, setLocalApprovalQueue] = useState<LocalApprovalRequest[]>([])
   const [bridgeState, setBridgeState] = useState<BridgeStateSnapshot>({
     status: 'disconnected',
     killSwitchActive: false,
@@ -96,12 +157,62 @@ export function App() {
 
   const abortRef = useRef<AbortController | null>(null)
   const activeRunIdRef = useRef<string | null>(null)
+  const pausedRunIdRef = useRef<string | null>(null)
+  const lastEventIdRef = useRef<string | null>(null)
+  const syncInFlightRef = useRef(false)
+  const modalOpenRef = useRef(false)
+  const resolvedApprovalIdsRef = useRef<Set<string>>(new Set())
+  const draftCreatePromiseRef = useRef<Promise<string | null> | null>(null)
   const streamTokenRef = useRef(0)
   const sendingRef = useRef(false)
   const skipBootstrapForConvRef = useRef<string | null>(null)
   const prevAuthRef = useRef<AuthState | null>(null)
   const fetchedTopicIdsRef = useRef<Set<string>>(new Set())
   const loadingOlderRef = useRef(false)
+  const uploadControllersRef = useRef<Map<string, AbortController>>(new Map())
+  const pendingAttachmentsRef = useRef<PendingAttachmentItem[]>([])
+  const conversationsRef = useRef<Conversation[]>([])
+  const activeConvIdRef = useRef<string | null>(null)
+  const activeWorkspaceIdRef = useRef<string | null>(null)
+
+  useEffect(() => {
+    pendingAttachmentsRef.current = pendingAttachments
+  }, [pendingAttachments])
+
+  useEffect(() => {
+    conversationsRef.current = conversations
+  }, [conversations])
+
+  useEffect(() => {
+    activeConvIdRef.current = activeConversationId
+  }, [activeConversationId])
+
+  useEffect(() => {
+    activeWorkspaceIdRef.current = activeWorkspaceId
+  }, [activeWorkspaceId])
+
+  const clearPendingAttachments = useCallback(() => {
+    for (const ac of uploadControllersRef.current.values()) {
+      ac.abort()
+    }
+    uploadControllersRef.current.clear()
+    for (const item of pendingAttachmentsRef.current) {
+      if (item.previewUrl) URL.revokeObjectURL(item.previewUrl)
+    }
+    pendingAttachmentsRef.current = []
+    setPendingAttachments([])
+  }, [])
+
+  const clearConversationTransientState = useCallback(() => {
+    clearPendingAttachments()
+    pausedRunIdRef.current = null
+    lastEventIdRef.current = null
+    setTodos([])
+    setUsageSummary(null)
+    setPendingHitl(null)
+    setStatusPhase(null)
+    setStreamError(null)
+  }, [clearPendingAttachments])
 
   const abortActiveStream = useCallback(() => {
     streamTokenRef.current += 1
@@ -114,6 +225,7 @@ export function App() {
 
   const resetWorkbenchState = useCallback(() => {
     abortActiveStream()
+    clearConversationTransientState()
     skipBootstrapForConvRef.current = null
     fetchedTopicIdsRef.current.clear()
     loadingOlderRef.current = false
@@ -132,8 +244,102 @@ export function App() {
     setOldestSeq(null)
     setHasOlderMessages(false)
     setLoadingOlderMessages(false)
-    setStreamError(null)
-  }, [abortActiveStream])
+    setModelPresets([])
+    setSelectedModelKey(null)
+    setThinkingLevel('default')
+    setWorkspaceSkills([])
+    setWorkspaceMcpConnectors([])
+    setUnreadConversationIds({})
+  }, [abortActiveStream, clearConversationTransientState])
+
+  const updateConversationTitleInState = useCallback((convId: string, newTitle: string) => {
+    setConversations((prev) => prev.map((c) => (c.id === convId ? { ...c, title: newTitle } : c)))
+    setTopicConversations((prev) => {
+      let changed = false
+      const next: Record<string, Conversation[]> = {}
+      for (const [tid, list] of Object.entries(prev)) {
+        if (list.some((c) => c.id === convId)) {
+          changed = true
+          next[tid] = list.map((c) => (c.id === convId ? { ...c, title: newTitle } : c))
+        } else {
+          next[tid] = list
+        }
+      }
+      return changed ? next : prev
+    })
+  }, [])
+
+  const consumeEventStream = useCallback(
+    async (
+      convId: string,
+      assistantId: string,
+      myStreamToken: number,
+      events: AsyncIterable<AgentEvent>,
+    ) => {
+      let receivedAnyContent = false
+      for await (const ev of events) {
+        if (streamTokenRef.current !== myStreamToken || activeConvIdRef.current !== convId) break
+        if (ev.run_id && !activeRunIdRef.current) {
+          activeRunIdRef.current = ev.run_id
+        }
+        if (ev.event_id) {
+          lastEventIdRef.current = ev.event_id
+        }
+        if (
+          ev.type === 'text_delta' ||
+          ev.type === 'reasoning' ||
+          ev.type === 'tool_call' ||
+          ev.type === 'tool_call_delta'
+        ) {
+          receivedAnyContent = true
+        }
+        const now = Date.now()
+        const effects = extractStreamEffects(ev, now)
+        setMessages((prev) => applyStreamEventToMessages(prev, assistantId, ev, now))
+        if (effects.todos) setTodos(effects.todos)
+        if (effects.usage) setUsageSummary(effects.usage)
+        if (effects.pendingHitl !== undefined) {
+          if (effects.pendingHitl?.run_id) {
+            pausedRunIdRef.current = effects.pendingHitl.run_id
+          }
+          setPendingHitl((prev) => {
+            if (effects.pendingHitl === null && effects.clearPendingHitlQuestionId) {
+              if (prev && prev.question_id !== effects.clearPendingHitlQuestionId) {
+                return prev
+              }
+            }
+            return effects.pendingHitl ?? null
+          })
+        }
+        if (effects.artifact) {
+          setLiveArtifactsVersion((v) => v + 1)
+        }
+        if (effects.statusPhase !== undefined) {
+          setStatusPhase(effects.statusPhase)
+        }
+        if (effects.titleUpdated) {
+          updateConversationTitleInState(convId, effects.titleUpdated)
+        }
+        if (effects.error) {
+          setStreamError(effects.error)
+          if (!receivedAnyContent) {
+            setMessages((prev) => prev.filter((m) => m.id !== assistantId))
+          }
+          break
+        }
+        if (effects.done) {
+          if (effects.paused && (ev.run_id || activeRunIdRef.current)) {
+            pausedRunIdRef.current = ev.run_id ?? activeRunIdRef.current
+          } else {
+            pausedRunIdRef.current = null
+          }
+          break
+        }
+      }
+      return receivedAnyContent
+    },
+    [updateConversationTitleInState],
+  )
 
   const refreshProfiles = useCallback(async () => {
     const res = await bridge.profiles.list()
@@ -148,8 +354,9 @@ export function App() {
       bridge.auth.getState(),
       bridge.settings.get(),
       bridge.bridge.getState(),
+      bridge.bridge.getPendingLocalApprovals().catch(() => [] as LocalApprovalRequest[]),
     ])
-      .then(([, authState, desktopSettings, snap]) => {
+      .then(([, authState, desktopSettings, snap, pendingApprovals]) => {
         if (!active) return
         prevAuthRef.current = authState
         setAuth(authState)
@@ -157,6 +364,17 @@ export function App() {
         setSettingsLoaded(true)
         setBridgeState(snap)
         setApprovalMode(snap.approvalMode)
+        if (pendingApprovals.length > 0) {
+          setLocalApprovalQueue((prev) => {
+            const seen = new Set(prev.map((r) => r.requestId))
+            return [
+              ...prev,
+              ...pendingApprovals.filter(
+                (r) => !seen.has(r.requestId) && !resolvedApprovalIdsRef.current.has(r.requestId),
+              ),
+            ]
+          })
+        }
         setBootstrapError(null)
       })
       .catch((err: unknown) => {
@@ -177,10 +395,21 @@ export function App() {
       setBridgeState(snap)
       setApprovalMode(snap.approvalMode)
     })
+    const unsubApproval = bridge.bridge.onLocalApprovalRequest((req) => {
+      setLocalApprovalQueue((prev) =>
+        prev.some((r) => r.requestId === req.requestId) ? prev : [...prev, req],
+      )
+    })
+    const unsubApprovalResolved = bridge.bridge.onLocalApprovalResolved((requestId) => {
+      resolvedApprovalIdsRef.current.add(requestId)
+      setLocalApprovalQueue((prev) => prev.filter((r) => r.requestId !== requestId))
+    })
     return () => {
       active = false
       unsubAuth()
       unsubBridge()
+      unsubApproval()
+      unsubApprovalResolved()
     }
   }, [bridge, refreshProfiles, resetWorkbenchState])
 
@@ -199,10 +428,17 @@ export function App() {
 
   useEffect(() => {
     const root = document.documentElement
-    const dark =
-      settings.theme === 'dark' ||
-      (settings.theme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches)
-    root.classList.toggle('dark', dark)
+    const applyTheme = () => {
+      const dark =
+        settings.theme === 'dark' ||
+        (settings.theme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches)
+      root.classList.toggle('dark', dark)
+    }
+    applyTheme()
+    if (settings.theme !== 'system') return
+    const mq = window.matchMedia('(prefers-color-scheme: dark)')
+    mq.addEventListener('change', applyTheme)
+    return () => mq.removeEventListener('change', applyTheme)
   }, [settings.theme])
 
   const activeProfile = useMemo(
@@ -296,11 +532,24 @@ export function App() {
     void Promise.all([
       listConversations(apiClient),
       listTopics(apiClient).catch(() => ({ items: [] as Topic[] })),
+      fetchWorkspacePresets(apiClient).catch(() => [] as WorkspacePresetSummary[]),
+      listWorkspaceSkills(apiClient).catch(() => ({
+        org_skills: [] as SkillInstall[],
+        workspace_skills: [] as SkillInstall[],
+      })),
+      listWorkspaceMCPConnectors(apiClient, activeWorkspaceId).catch(
+        () => [] as MCPEffectiveConnector[],
+      ),
     ])
-      .then(([convs, topicsRes]) => {
+      .then(([convs, topicsRes, presets, skillsRes, mcpList]) => {
         if (!active) return
         setConversations(convs)
         setTopics(topicsRes.items)
+        setModelPresets(presets)
+        setSelectedModelKey((prev) => (prev && presets.some((p) => p.key === prev) ? prev : null))
+        setThinkingLevel('default')
+        setWorkspaceSkills([...skillsRes.workspace_skills, ...skillsRes.org_skills])
+        setWorkspaceMcpConnectors(mcpList)
         setActiveConversationId((prev) =>
           prev && convs.some((c) => c.id === prev) ? prev : (convs[0]?.id ?? null),
         )
@@ -338,6 +587,10 @@ export function App() {
     setLoadingMessages(true)
     setOldestSeq(null)
     setHasOlderMessages(false)
+    setTodos([])
+    setUsageSummary(null)
+    setPendingHitl(null)
+    setStatusPhase(null)
     void getConversationBootstrap(apiClient, activeConversationId)
       .then(({ bootstrap }) => {
         if (!active || !bootstrap) return
@@ -345,6 +598,62 @@ export function App() {
         setMessages(normalized)
         setOldestSeq(bootstrap.oldest_seq ?? null)
         setHasOlderMessages(Boolean(bootstrap.has_more))
+        setTodos(bootstrap.todos ?? [])
+        setPendingHitl(bootstrap.pending_hitl ?? null)
+        pausedRunIdRef.current = bootstrap.pending_hitl?.run_id ?? null
+        lastEventIdRef.current = bootstrap.active_run?.last_event_id ?? null
+        if (bootstrap.usage_summary) {
+          setUsageSummary({
+            turn: bootstrap.usage_summary.turn ?? {
+              input_tokens: 0,
+              output_tokens: 0,
+              cache_read_tokens: 0,
+              cache_write_tokens: 0,
+            },
+            session: bootstrap.usage_summary.session,
+            context_window: bootstrap.usage_summary.context_window,
+            context_tokens: bootstrap.usage_summary.context_tokens,
+          })
+        }
+
+        if (bootstrap.active_run && isActiveRunReconnectable(bootstrap.active_run.status)) {
+          const activeRun = bootstrap.active_run
+          const myStreamToken = ++streamTokenRef.current
+          const controller = new AbortController()
+          abortRef.current = controller
+          activeRunIdRef.current = activeRun.run_id
+          setIsStreaming(true)
+          const assistantId = `reconnect-assistant-${activeRun.run_id}`
+          void consumeEventStream(
+            activeConversationId,
+            assistantId,
+            myStreamToken,
+            streamRun(
+              apiClient,
+              activeConversationId,
+              activeRun.run_id,
+              activeRun.last_event_id ?? undefined,
+              controller.signal,
+            ),
+          )
+            .catch((err: unknown) => {
+              if (
+                streamTokenRef.current === myStreamToken &&
+                (err as Error).name !== 'AbortError'
+              ) {
+                setStreamError(err instanceof Error ? err.message : 'Lost connection to active run')
+              }
+            })
+            .finally(() => {
+              if (streamTokenRef.current === myStreamToken) {
+                abortRef.current = null
+                activeRunIdRef.current = null
+                setIsStreaming(false)
+                setStatusPhase(null)
+                setLiveArtifactsVersion((v) => v + 1)
+              }
+            })
+        }
       })
       .catch((err: unknown) => {
         if (!active) return
@@ -356,26 +665,32 @@ export function App() {
     return () => {
       active = false
     }
-  }, [apiClient, auth?.authenticated, activeConversationId])
+  }, [apiClient, auth?.authenticated, activeConversationId, consumeEventStream])
 
   const handleExpandTopic = useCallback(
     (topicId: string) => {
       if (!apiClient || !activeWorkspaceId) return
       if (fetchedTopicIdsRef.current.has(topicId)) return
+      const targetWsId = activeWorkspaceId
       fetchedTopicIdsRef.current.add(topicId)
       setLoadingTopicIds((prev) => ({ ...prev, [topicId]: true }))
       void getTopic(apiClient, topicId)
         .then((detail) => {
+          if (activeWorkspaceIdRef.current !== targetWsId) return
           setTopicConversations((prev) => ({
             ...prev,
             [topicId]: detail.conversations,
           }))
         })
         .catch(() => {
-          fetchedTopicIdsRef.current.delete(topicId)
+          if (activeWorkspaceIdRef.current === targetWsId) {
+            fetchedTopicIdsRef.current.delete(topicId)
+          }
         })
         .finally(() => {
-          setLoadingTopicIds((prev) => ({ ...prev, [topicId]: false }))
+          if (activeWorkspaceIdRef.current === targetWsId) {
+            setLoadingTopicIds((prev) => ({ ...prev, [topicId]: false }))
+          }
         })
     },
     [apiClient, activeWorkspaceId],
@@ -396,7 +711,7 @@ export function App() {
     setLoadingOlderMessages(true)
     void getHistoryWindow(apiClient, targetConvId, { beforeSeq: oldestSeq })
       .then((page) => {
-        if (targetConvId !== activeConversationId) return
+        if (targetConvId !== activeConvIdRef.current) return
         const older = normalizeHistoryMessages(targetConvId, page.messages)
         setMessages((prev) => {
           const seen = new Set(prev.map((m) => m.id))
@@ -407,23 +722,151 @@ export function App() {
         setHasOlderMessages(Boolean(page.has_more))
       })
       .catch((err: unknown) => {
-        if (targetConvId === activeConversationId) {
+        if (targetConvId === activeConvIdRef.current) {
           setStreamError(err instanceof Error ? err.message : 'Failed to load earlier messages')
         }
       })
       .finally(() => {
         loadingOlderRef.current = false
-        setLoadingOlderMessages(false)
+        if (targetConvId === activeConvIdRef.current) {
+          setLoadingOlderMessages(false)
+        }
       })
   }, [apiClient, activeConversationId, oldestSeq, hasOlderMessages])
+
+  const syncSidebarFromServer = useCallback(async () => {
+    if (!apiClient || !activeWorkspaceId || syncInFlightRef.current) return
+    const targetWsId = activeWorkspaceId
+    syncInFlightRef.current = true
+    try {
+      const [freshConvs, topicsResult] = await Promise.all([
+        listConversations(apiClient),
+        listTopics(apiClient)
+          .then((r) => ({ ok: true as const, items: r.items }))
+          .catch(() => ({ ok: false as const, items: [] as Topic[] })),
+      ])
+      if (activeWorkspaceIdRef.current !== targetWsId) return
+      const prevById = new Map(conversationsRef.current.map((c) => [c.id, c]))
+      const newlyUnread: string[] = []
+      for (const c of freshConvs) {
+        const old = prevById.get(c.id)
+        if (old && c.updated_at !== old.updated_at && c.id !== activeConvIdRef.current) {
+          newlyUnread.push(c.id)
+        }
+      }
+      setConversations(freshConvs)
+      if (newlyUnread.length > 0) {
+        setUnreadConversationIds((u) => {
+          const next = { ...u }
+          for (const id of newlyUnread) next[id] = true
+          return next
+        })
+      }
+      if (topicsResult.ok) {
+        setTopics(topicsResult.items)
+      }
+    } catch {
+      // Ignore transient background sync errors
+    } finally {
+      syncInFlightRef.current = false
+    }
+  }, [apiClient, activeWorkspaceId])
+
+  // Real-time multi-device sync via userEventStream + window focus refresh.
+  useEffect(() => {
+    if (!apiClient || !auth?.authenticated || !activeWorkspaceId) return
+    const ac = new AbortController()
+    let backoff = 1000
+
+    const run = async () => {
+      while (!ac.signal.aborted) {
+        let cleanEnd = false
+        try {
+          for await (const ev of streamUserEvents(apiClient, { signal: ac.signal })) {
+            if (ac.signal.aborted) return
+            backoff = 1000
+            void syncSidebarFromServer()
+            void apiClient
+              .fetchRaw(
+                `/api/v1/user/events/${encodeURIComponent(ev.id)}/read`,
+                { method: 'POST', headers: { 'Content-Type': 'application/json' } },
+                { skipWorkspaceRewrite: true },
+              )
+              .catch(() => {})
+          }
+          cleanEnd = true
+        } catch {
+          if (ac.signal.aborted) return
+        }
+        if (ac.signal.aborted) return
+        if (cleanEnd) backoff = 1000
+        await new Promise((r) => window.setTimeout(r, backoff))
+        backoff = Math.min(backoff * 2, 30000)
+      }
+    }
+
+    void run()
+    const onFocus = () => {
+      void syncSidebarFromServer()
+    }
+    window.addEventListener('focus', onFocus)
+    return () => {
+      ac.abort()
+      window.removeEventListener('focus', onFocus)
+    }
+  }, [apiClient, auth?.authenticated, activeWorkspaceId, syncSidebarFromServer])
+
+  // Desktop keyboard shortcuts: Cmd/Ctrl+N (new chat), Cmd/Ctrl+K (search), Cmd/Ctrl+, (settings), Cmd/Ctrl+B (sidebar).
+  const newChatRef = useRef<() => void>(() => {})
+  const isAuthedRef = useRef(false)
+  useEffect(() => {
+    isAuthedRef.current = Boolean(auth?.authenticated)
+  }, [auth?.authenticated])
+  useEffect(() => {
+    modalOpenRef.current = settingsOpen || searchOpen || onboardingOpen
+  }, [settingsOpen, searchOpen, onboardingOpen])
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!isAuthedRef.current) return
+      if (!(e.metaKey || e.ctrlKey) || e.altKey) return
+      const key = e.key.toLowerCase()
+      if (key === 'n' && !e.shiftKey) {
+        if (modalOpenRef.current) return
+        e.preventDefault()
+        newChatRef.current()
+      } else if (key === 'k' && !e.shiftKey) {
+        if (settingsOpen || onboardingOpen) return
+        e.preventDefault()
+        setSearchOpen((v) => !v)
+      } else if (key === ',' && !e.shiftKey) {
+        if (searchOpen || onboardingOpen) return
+        e.preventDefault()
+        setSettingsOpen((v) => !v)
+      } else if (key === 'b' && !e.shiftKey) {
+        if (modalOpenRef.current) return
+        e.preventDefault()
+        setSidebarCollapsed((v) => !v)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [settingsOpen, searchOpen, onboardingOpen])
+
+  const handleRespondLocalApproval = useCallback(
+    (requestId: string, decision: LocalApprovalDecision) => {
+      setLocalApprovalQueue((prev) => prev.filter((r) => r.requestId !== requestId))
+      void bridge.bridge.respondLocalApproval(requestId, decision).catch(() => {})
+    },
+    [bridge.bridge],
+  )
 
   const handleNewChat = async () => {
     if (!apiClient || !activeWorkspaceId) return
     abortActiveStream()
+    clearConversationTransientState()
     const myToken = ++streamTokenRef.current
-    setStreamError(null)
     try {
-      const created = await createConversation(apiClient, 'New conversation')
+      const created = await createConversation(apiClient, '')
       if (streamTokenRef.current !== myToken) return
       skipBootstrapForConvRef.current = created.id
       setConversations((prev) => [created, ...prev])
@@ -437,14 +880,17 @@ export function App() {
       }
     }
   }
+  newChatRef.current = () => {
+    void handleNewChat()
+  }
 
   const handleNewTopicChat = async (topicId: string) => {
     if (!apiClient || !activeWorkspaceId) return
     abortActiveStream()
+    clearConversationTransientState()
     const myToken = ++streamTokenRef.current
-    setStreamError(null)
     try {
-      const res = await createTopicConversation(apiClient, topicId, 'New conversation')
+      const res = await createTopicConversation(apiClient, topicId, '')
       if (streamTokenRef.current !== myToken) return
       const nowIso = new Date().toISOString()
       const created: Conversation = {
@@ -475,19 +921,177 @@ export function App() {
     }
   }
 
+  const slashCommands = useMemo(
+    () => buildSlashCommandItems(workspaceSkills, workspaceMcpConnectors),
+    [workspaceSkills, workspaceMcpConnectors],
+  )
+
+  const handleAttachFiles = useCallback(
+    async (files: File[]) => {
+      if (!apiClient || !activeWorkspaceId || files.length === 0) return
+      const targetWsId = activeWorkspaceId
+      let convId = activeConvIdRef.current
+      if (!convId) {
+        if (!draftCreatePromiseRef.current) {
+          draftCreatePromiseRef.current = createConversation(apiClient, '', { draft: true })
+            .then((created) => {
+              if (activeWorkspaceIdRef.current !== targetWsId || activeConvIdRef.current !== null) {
+                return null
+              }
+              skipBootstrapForConvRef.current = created.id
+              activeConvIdRef.current = created.id
+              setConversations((prev) => [created, ...prev])
+              setActiveConversationId(created.id)
+              return created.id
+            })
+            .catch((err: unknown) => {
+              setStreamError(err instanceof Error ? err.message : 'Failed to create conversation')
+              return null
+            })
+            .finally(() => {
+              draftCreatePromiseRef.current = null
+            })
+        }
+        convId = await draftCreatePromiseRef.current
+        if (!convId || activeWorkspaceIdRef.current !== targetWsId) return
+      }
+
+      const targetConvId = convId
+      for (const file of files) {
+        if (activeConvIdRef.current !== targetConvId) break
+        const localId = `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+        const isImage = file.type.startsWith('image/')
+        const previewUrl = isImage ? URL.createObjectURL(file) : null
+        const ac = new AbortController()
+        uploadControllersRef.current.set(localId, ac)
+        setPendingAttachments((prev) => [
+          ...prev,
+          {
+            localId,
+            filename: file.name || 'attachment',
+            sizeBytes: file.size,
+            isImage,
+            previewUrl,
+            progress: 0,
+            status: 'uploading',
+          },
+        ])
+
+        void uploadAttachment(
+          apiClient,
+          targetConvId,
+          file,
+          (fraction) => {
+            if (activeConvIdRef.current !== targetConvId) return
+            setPendingAttachments((prev) =>
+              prev.map((it) => (it.localId === localId ? { ...it, progress: fraction } : it)),
+            )
+          },
+          ac.signal,
+        )
+          .then((dto) => {
+            uploadControllersRef.current.delete(localId)
+            if (activeConvIdRef.current !== targetConvId) return
+            setPendingAttachments((prev) =>
+              prev.map((it) =>
+                it.localId === localId ? { ...it, status: 'ready', progress: 1, dto } : it,
+              ),
+            )
+          })
+          .catch((err: unknown) => {
+            uploadControllersRef.current.delete(localId)
+            if ((err as Error).name === 'AbortError' || activeConvIdRef.current !== targetConvId) {
+              return
+            }
+            setPendingAttachments((prev) =>
+              prev.map((it) =>
+                it.localId === localId
+                  ? {
+                      ...it,
+                      status: 'error',
+                      error: err instanceof Error ? err.message : 'Upload failed',
+                    }
+                  : it,
+              ),
+            )
+          })
+      }
+    },
+    [apiClient, activeWorkspaceId],
+  )
+
+  const handleRemoveAttachment = useCallback(
+    (localId: string) => {
+      const ac = uploadControllersRef.current.get(localId)
+      if (ac) {
+        ac.abort()
+        uploadControllersRef.current.delete(localId)
+      }
+      const target = pendingAttachmentsRef.current.find((it) => it.localId === localId)
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl)
+      if (target?.dto?.id && apiClient && activeConvIdRef.current) {
+        void deleteAttachment(apiClient, activeConvIdRef.current, target.dto.id).catch(() => {})
+      }
+      setPendingAttachments((prev) => prev.filter((it) => it.localId !== localId))
+    },
+    [apiClient],
+  )
+
+  const handleCompactConversation = useCallback(async (): Promise<boolean> => {
+    if (!apiClient || !activeConversationId || isStreaming) return false
+    setStreamError(null)
+    try {
+      const res = await compactConversation(apiClient, activeConversationId)
+      if (res.marker) {
+        const marker = res.marker
+        setMessages((prev) => [...prev, marker])
+      }
+      return true
+    } catch (err) {
+      setStreamError(err instanceof Error ? err.message : 'Failed to compact conversation')
+      return false
+    }
+  }, [apiClient, activeConversationId, isStreaming])
+
   const handleSend = async (content: string): Promise<boolean> => {
-    if (!apiClient || !activeWorkspaceId || sendingRef.current) return false
+    if (!apiClient || !activeWorkspaceId || sendingRef.current || pendingHitl) return false
+    if (content.trim() === '/compact') {
+      return handleCompactConversation()
+    }
+    const readyAttachmentIds = pendingAttachments
+      .filter((a) => a.status === 'ready' && a.dto?.id)
+      .map((a) => a.dto!.id)
+    const sentAttachmentMeta = pendingAttachments
+      .filter((a) => a.status === 'ready' && a.dto)
+      .map((a) => ({
+        file_id: a.dto!.id,
+        filename: a.dto!.filename,
+        kind: a.dto!.kind,
+        size_bytes: a.dto!.size_bytes,
+        width: a.dto!.width,
+        height: a.dto!.height,
+        thumbnail_url: a.dto!.thumbnail_url,
+        download_url: a.dto!.download_url,
+      }))
     sendingRef.current = true
     const myStreamToken = ++streamTokenRef.current
     setStreamError(null)
-    let convId = activeConversationId
+    let convId = activeConvIdRef.current ?? activeConversationId
     try {
+      if (!convId && draftCreatePromiseRef.current) {
+        const draftId = await draftCreatePromiseRef.current
+        if (streamTokenRef.current !== myStreamToken) {
+          return false
+        }
+        convId = draftId ?? activeConvIdRef.current
+      }
       if (!convId) {
-        const created = await createConversation(apiClient, content.slice(0, 60))
+        const created = await createConversation(apiClient, '')
         if (streamTokenRef.current !== myStreamToken) {
           return false
         }
         skipBootstrapForConvRef.current = created.id
+        activeConvIdRef.current = created.id
         setConversations((prev) => [created, ...prev])
         setActiveConversationId(created.id)
         convId = created.id
@@ -504,79 +1108,357 @@ export function App() {
       id: `local-user-${Date.now()}`,
       role: 'user',
       content: [{ type: 'text', text: content }],
-      timestamp: Date.now(),
+      timestamp: Math.floor(Date.now() / 1000),
+      ...(sentAttachmentMeta.length > 0 ? { metadata: { attachments: sentAttachmentMeta } } : {}),
     }
+    clearPendingAttachments()
     const assistantId = `local-assistant-${Date.now()}`
     const assistantPlaceholder: Message = {
       id: assistantId,
       role: 'assistant',
       content: [],
-      timestamp: Date.now(),
+      timestamp: Math.floor(Date.now() / 1000),
     }
+    const shouldGenerateTitle = !activeConv?.title || messages.length === 0
     setMessages((prev) => [...prev, userMsg, assistantPlaceholder])
     setIsStreaming(true)
 
     const controller = new AbortController()
     abortRef.current = controller
     activeRunIdRef.current = null
-    let acc = ''
 
-    try {
-      for await (const ev of streamMessages(
-        apiClient,
-        convId,
-        content,
-        undefined,
-        controller.signal,
-        {
-          execution_target_type: executionTarget,
-          ...(executionTarget === 'desktop_device' && auth?.deviceId
-            ? { execution_device_id: auth.deviceId }
-            : {}),
-          onRunId: (rid) => {
-            if (streamTokenRef.current === myStreamToken) {
-              activeRunIdRef.current = rid
-            }
-          },
-        },
-      )) {
-        if (streamTokenRef.current !== myStreamToken) break
-        if (ev.type === 'text_delta' && typeof ev.data?.content === 'string') {
-          acc += ev.data.content
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === assistantId ? { ...m, content: [{ type: 'text', text: acc }] } : m,
-            ),
-          )
-        } else if (ev.type === 'error') {
-          const detail =
-            typeof ev.data?.message === 'string' ? ev.data.message : 'Streaming run failed'
-          setStreamError(detail)
-          if (!acc) {
-            setMessages((prev) => prev.filter((m) => m.id !== assistantId))
+    if (shouldGenerateTitle && convId && content.trim()) {
+      const targetConvId = convId
+      void generateConversationTitle(apiClient, targetConvId, content)
+        .then((updated) => {
+          if (updated.title) {
+            updateConversationTitleInState(targetConvId, updated.title)
           }
-          break
-        } else if (ev.type === 'done') {
-          break
-        }
-      }
+        })
+        .catch(() => {})
+    }
+
+    let receivedAnyContent = false
+    try {
+      receivedAnyContent = await consumeEventStream(
+        convId,
+        assistantId,
+        myStreamToken,
+        streamMessages(
+          apiClient,
+          convId,
+          content,
+          readyAttachmentIds.length > 0 ? readyAttachmentIds : undefined,
+          controller.signal,
+          {
+            model_key: selectedModelKey,
+            reasoning: reasoningFromThinking(thinkingLevel),
+            execution_target_type: executionTarget,
+            ...(executionTarget === 'desktop_device' && auth?.deviceId
+              ? { execution_device_id: auth.deviceId }
+              : {}),
+            onRunId: (rid) => {
+              if (streamTokenRef.current === myStreamToken) {
+                activeRunIdRef.current = rid
+              }
+            },
+          },
+        ),
+      )
     } catch (err) {
       if (streamTokenRef.current === myStreamToken && (err as Error).name !== 'AbortError') {
         setStreamError(err instanceof Error ? err.message : 'Failed to send message')
-        if (!acc) {
-          setMessages((prev) => prev.filter((m) => m.id !== assistantId))
+        if (!receivedAnyContent) {
+          setMessages((prev) => prev.filter((m) => m.id !== assistantId && m.id !== userMsg.id))
         }
       }
     } finally {
       if (streamTokenRef.current === myStreamToken) {
+        if (!receivedAnyContent) {
+          setMessages((prev) => {
+            const hasAssistant = prev.some((m) => m.id === assistantId)
+            return hasAssistant ? prev : prev.filter((m) => m.id !== userMsg.id)
+          })
+        }
         sendingRef.current = false
         abortRef.current = null
         activeRunIdRef.current = null
         setIsStreaming(false)
+        setStatusPhase(null)
+        setLiveArtifactsVersion((v) => v + 1)
       }
     }
     return true
   }
+
+  const reattachResumedRun = useCallback(
+    (convId: string, runId: string | null) => {
+      if (!apiClient || !runId || activeConvIdRef.current !== convId) return
+      abortActiveStream()
+      const myStreamToken = ++streamTokenRef.current
+      const controller = new AbortController()
+      abortRef.current = controller
+      activeRunIdRef.current = runId
+      setIsStreaming(true)
+      const cursor = lastEventIdRef.current
+      const assistantId = `resume-assistant-${runId}-${Date.now()}`
+      void consumeEventStream(
+        convId,
+        assistantId,
+        myStreamToken,
+        streamRun(apiClient, convId, runId, cursor ?? undefined, controller.signal),
+      )
+        .catch((err: unknown) => {
+          if (
+            streamTokenRef.current === myStreamToken &&
+            activeConvIdRef.current === convId &&
+            (err as Error).name !== 'AbortError'
+          ) {
+            setStreamError(err instanceof Error ? err.message : 'Lost connection to resumed run')
+          }
+        })
+        .finally(() => {
+          if (streamTokenRef.current === myStreamToken) {
+            abortRef.current = null
+            activeRunIdRef.current = null
+            setIsStreaming(false)
+            setStatusPhase(null)
+            setLiveArtifactsVersion((v) => v + 1)
+          }
+        })
+    },
+    [apiClient, abortActiveStream, consumeEventStream],
+  )
+
+  const handleStaleHitlRecovery = useCallback(
+    (convId: string, questionId: string, err: unknown): boolean => {
+      if (!(err instanceof ApiError) || (err.status !== 404 && err.status !== 409)) {
+        return false
+      }
+      if (activeConvIdRef.current !== convId) return true
+      setPendingHitl((prev) => (prev?.question_id === questionId ? null : prev))
+      if (!apiClient) return true
+      void getConversationBootstrap(apiClient, convId)
+        .then(({ bootstrap }) => {
+          if (!bootstrap || activeConvIdRef.current !== convId) return
+          setMessages(normalizeHistoryMessages(convId, bootstrap.messages))
+          setOldestSeq(bootstrap.oldest_seq ?? null)
+          setHasOlderMessages(Boolean(bootstrap.has_more))
+          setTodos(bootstrap.todos ?? [])
+          setPendingHitl(bootstrap.pending_hitl ?? null)
+          pausedRunIdRef.current = bootstrap.pending_hitl?.run_id ?? null
+          lastEventIdRef.current = bootstrap.active_run?.last_event_id ?? null
+        })
+        .catch(() => {})
+      return true
+    },
+    [apiClient],
+  )
+
+  const handleSubmitAskUser = useCallback(
+    async (questionId: string, answers: Record<string, string | string[]>) => {
+      if (!apiClient || !activeConversationId) return
+      const targetConvId = activeConversationId
+      try {
+        const res = await submitAskUserAnswer(apiClient, targetConvId, questionId, answers)
+        if (activeConvIdRef.current !== targetConvId) return
+        const resumeRunId = res.run_id ?? pausedRunIdRef.current ?? pendingHitl?.run_id ?? null
+        setPendingHitl((prev) => (prev?.question_id === questionId ? null : prev))
+        if (resumeRunId) {
+          reattachResumedRun(targetConvId, resumeRunId)
+        }
+      } catch (err) {
+        if (!handleStaleHitlRecovery(targetConvId, questionId, err)) {
+          throw err
+        }
+      }
+    },
+    [
+      apiClient,
+      activeConversationId,
+      pendingHitl?.run_id,
+      reattachResumedRun,
+      handleStaleHitlRecovery,
+    ],
+  )
+
+  const handleSubmitSandboxConfirm = useCallback(
+    async (questionId: string, decision: 'approve' | 'deny', reason?: string) => {
+      if (!apiClient || !activeConversationId) return
+      const targetConvId = activeConversationId
+      try {
+        const res = await submitSandboxConfirm(
+          apiClient,
+          targetConvId,
+          questionId,
+          decision,
+          reason,
+        )
+        if (activeConvIdRef.current !== targetConvId) return
+        const resumeRunId = res.run_id ?? pausedRunIdRef.current ?? pendingHitl?.run_id ?? null
+        setPendingHitl((prev) => (prev?.question_id === questionId ? null : prev))
+        if (resumeRunId) {
+          reattachResumedRun(targetConvId, resumeRunId)
+        }
+      } catch (err) {
+        if (!handleStaleHitlRecovery(targetConvId, questionId, err)) {
+          throw err
+        }
+      }
+    },
+    [
+      apiClient,
+      activeConversationId,
+      pendingHitl?.run_id,
+      reattachResumedRun,
+      handleStaleHitlRecovery,
+    ],
+  )
+
+  const handleCreateTopic = useCallback(
+    async (title: string) => {
+      if (!apiClient || !activeWorkspaceId) return
+      try {
+        const res = await createTopic(apiClient, { title })
+        setTopics((prev) => [res.topic, ...prev])
+      } catch (err) {
+        setStreamError(err instanceof Error ? err.message : 'Failed to create topic')
+      }
+    },
+    [apiClient, activeWorkspaceId],
+  )
+
+  const handleRenameConversation = useCallback(
+    async (convId: string, title: string) => {
+      if (!apiClient) return
+      try {
+        const updated = await renameConversation(apiClient, convId, title)
+        updateConversationTitleInState(convId, updated.title)
+      } catch (err) {
+        setStreamError(err instanceof Error ? err.message : 'Failed to rename conversation')
+      }
+    },
+    [apiClient, updateConversationTitleInState],
+  )
+
+  const handleTogglePinConversation = useCallback(
+    async (convId: string, isPinned: boolean) => {
+      if (!apiClient) return
+      try {
+        const updated = await setPinConversation(apiClient, convId, isPinned)
+        setConversations((prev) => prev.map((c) => (c.id === convId ? updated : c)))
+        setTopicConversations((prev) => {
+          const next: Record<string, Conversation[]> = {}
+          for (const [tid, list] of Object.entries(prev)) {
+            next[tid] = list.map((c) => (c.id === convId ? updated : c))
+          }
+          return next
+        })
+      } catch (err) {
+        setStreamError(err instanceof Error ? err.message : 'Failed to pin conversation')
+      }
+    },
+    [apiClient],
+  )
+
+  const handleDeleteConversation = useCallback(
+    async (convId: string) => {
+      if (!apiClient) return
+      try {
+        await deleteConversation(apiClient, convId)
+        setConversations((prev) => prev.filter((c) => c.id !== convId))
+        setTopicConversations((prev) => {
+          const next: Record<string, Conversation[]> = {}
+          for (const [tid, list] of Object.entries(prev)) {
+            next[tid] = list.filter((c) => c.id !== convId)
+          }
+          return next
+        })
+        if (activeConversationId === convId) {
+          abortActiveStream()
+          clearConversationTransientState()
+          setActiveConversationId(null)
+          setMessages([])
+        }
+      } catch (err) {
+        setStreamError(err instanceof Error ? err.message : 'Failed to delete conversation')
+      }
+    },
+    [apiClient, activeConversationId, abortActiveStream, clearConversationTransientState],
+  )
+
+  const handleRenameTopic = useCallback(
+    async (topicId: string, title: string) => {
+      if (!apiClient) return
+      try {
+        const res = await updateTopic(apiClient, topicId, { title })
+        setTopics((prev) => prev.map((t) => (t.id === topicId ? res.topic : t)))
+      } catch (err) {
+        setStreamError(err instanceof Error ? err.message : 'Failed to rename topic')
+      }
+    },
+    [apiClient],
+  )
+
+  const handleTogglePinTopic = useCallback(
+    async (topicId: string, isPinned: boolean) => {
+      if (!apiClient) return
+      try {
+        const res = await setTopicPin(apiClient, topicId, isPinned)
+        setTopics((prev) => prev.map((t) => (t.id === topicId ? res.topic : t)))
+      } catch (err) {
+        setStreamError(err instanceof Error ? err.message : 'Failed to pin topic')
+      }
+    },
+    [apiClient],
+  )
+
+  const handleDeleteTopic = useCallback(
+    async (topicId: string) => {
+      if (!apiClient) return
+      try {
+        await deleteTopic(apiClient, topicId)
+        const removedConvIds = new Set(
+          conversationsRef.current.filter((c) => c.topic_id === topicId).map((c) => c.id),
+        )
+        setTopics((prev) => prev.filter((t) => t.id !== topicId))
+        setConversations((prev) => prev.filter((c) => c.topic_id !== topicId))
+        setTopicConversations((prev) => {
+          const next = { ...prev }
+          delete next[topicId]
+          return next
+        })
+        if (activeConvIdRef.current && removedConvIds.has(activeConvIdRef.current)) {
+          abortActiveStream()
+          clearConversationTransientState()
+          setActiveConversationId(null)
+          setMessages([])
+        }
+      } catch (err) {
+        setStreamError(err instanceof Error ? err.message : 'Failed to archive topic')
+      }
+    },
+    [apiClient, abortActiveStream, clearConversationTransientState],
+  )
+
+  const handleSelectConversation = useCallback(
+    (convId: string) => {
+      if (convId === activeConversationId) return
+      abortActiveStream()
+      clearConversationTransientState()
+      setMessages([])
+      setOldestSeq(null)
+      setHasOlderMessages(false)
+      setUnreadConversationIds((prev) => {
+        if (!prev[convId]) return prev
+        const next = { ...prev }
+        delete next[convId]
+        return next
+      })
+      setActiveConversationId(convId)
+    },
+    [activeConversationId, abortActiveStream, clearConversationTransientState],
+  )
 
   const handleStop = () => {
     const runId = activeRunIdRef.current
@@ -608,47 +1490,65 @@ export function App() {
     return undefined
   }, [activeConversationId, conversations, topicConversations])
 
+  const localApprovalOverlay =
+    localApprovalQueue.length > 0 ? (
+      <LocalApprovalCard
+        request={localApprovalQueue[0]}
+        locale={settings.locale}
+        onRespond={handleRespondLocalApproval}
+      />
+    ) : null
+
   if (bootstrapError) {
     return (
-      <div className="flex h-full items-center justify-center bg-background p-6 text-xs text-destructive">
-        {bootstrapError}
-      </div>
+      <>
+        <div className="flex h-full items-center justify-center bg-background p-6 text-xs text-destructive">
+          {bootstrapError}
+        </div>
+        {localApprovalOverlay}
+      </>
     )
   }
 
   if (!auth || !activeProfile) {
     return (
-      <div className="flex h-full items-center justify-center bg-background text-xs text-muted-foreground">
-        Loading CubePlex Desktop…
-      </div>
+      <>
+        <div className="flex h-full items-center justify-center bg-background text-xs text-muted-foreground">
+          Loading CubePlex Desktop…
+        </div>
+        {localApprovalOverlay}
+      </>
     )
   }
 
   if (!auth.authenticated) {
     return (
-      <ServerLoginScreen
-        profiles={profiles}
-        activeProfileId={activeProfile.id}
-        authError={auth.error ?? null}
-        onSelectProfile={async (id) => {
-          resetWorkbenchState()
-          await bridge.profiles.switchActive(id)
-          await refreshProfiles()
-        }}
-        onAddProfile={async (url, label) => {
-          resetWorkbenchState()
-          await bridge.profiles.add(url, label)
-          await refreshProfiles()
-        }}
-        onRemoveProfile={async (id) => {
-          resetWorkbenchState()
-          await bridge.profiles.remove(id)
-          await refreshProfiles()
-        }}
-        onStartLogin={async (id) => {
-          await bridge.auth.startLogin(id)
-        }}
-      />
+      <>
+        <ServerLoginScreen
+          profiles={profiles}
+          activeProfileId={activeProfile.id}
+          authError={auth.error ?? null}
+          onSelectProfile={async (id) => {
+            resetWorkbenchState()
+            await bridge.profiles.switchActive(id)
+            await refreshProfiles()
+          }}
+          onAddProfile={async (url, label) => {
+            resetWorkbenchState()
+            await bridge.profiles.add(url, label)
+            await refreshProfiles()
+          }}
+          onRemoveProfile={async (id) => {
+            resetWorkbenchState()
+            await bridge.profiles.remove(id)
+            await refreshProfiles()
+          }}
+          onStartLogin={async (id) => {
+            await bridge.auth.startLogin(id)
+          }}
+        />
+        {localApprovalOverlay}
+      </>
     )
   }
 
@@ -661,12 +1561,21 @@ export function App() {
         activeWorkspaceId={activeWorkspaceId}
         onSelectWorkspace={(wsId) => {
           abortActiveStream()
+          clearConversationTransientState()
           setActiveWorkspaceId(wsId)
           setActiveConversationId(null)
+          setConversations([])
+          setTopics([])
+          setTopicConversations({})
+          setModelPresets([])
+          setSelectedModelKey(null)
+          setThinkingLevel('default')
+          setWorkspaceSkills([])
+          setWorkspaceMcpConnectors([])
+          setUnreadConversationIds({})
           setMessages([])
           setOldestSeq(null)
           setHasOlderMessages(false)
-          setStreamError(null)
         }}
         topics={topics}
         topicConversations={topicConversations}
@@ -674,24 +1583,29 @@ export function App() {
         conversations={conversations}
         loadingConversations={loadingConversations}
         activeConversationId={activeConversationId}
-        onSelectConversation={(convId) => {
-          if (convId === activeConversationId) return
-          abortActiveStream()
-          setMessages([])
-          setOldestSeq(null)
-          setHasOlderMessages(false)
-          setStreamError(null)
-          setActiveConversationId(convId)
-        }}
+        onSelectConversation={handleSelectConversation}
         onExpandTopic={handleExpandTopic}
         onNewChat={() => void handleNewChat()}
         onNewTopicChat={(topicId) => void handleNewTopicChat(topicId)}
+        onCreateTopic={handleCreateTopic}
+        onRenameConversation={handleRenameConversation}
+        onTogglePinConversation={handleTogglePinConversation}
+        onDeleteConversation={handleDeleteConversation}
+        onRenameTopic={handleRenameTopic}
+        onTogglePinTopic={handleTogglePinTopic}
+        onDeleteTopic={handleDeleteTopic}
+        onOpenSearch={() => setSearchOpen(true)}
+        streamingConversationId={isStreaming ? activeConversationId : null}
+        unreadConversationIds={unreadConversationIds}
         onOpenArtifacts={() => {
           setRightPanelTab('artifacts')
           setRightPanelOpen(true)
         }}
         user={user}
         activeProfile={activeProfile}
+        apiClient={apiClient}
+        locale={settings.locale}
+        platform={bridge.platform}
         theme={settings.theme}
         onChangeTheme={(theme) => {
           void bridge.settings
@@ -711,13 +1625,31 @@ export function App() {
 
       <ChatWorkbench
         conversationId={activeConversationId}
-        title={activeConv?.title ?? 'New conversation'}
+        title={activeConv?.title || t(settings.locale, 'newConversation')}
         messages={messages}
         loadingMessages={loadingMessages}
         hasOlderMessages={hasOlderMessages}
         loadingOlderMessages={loadingOlderMessages}
         onLoadEarlier={handleLoadEarlier}
         isStreaming={isStreaming}
+        statusPhase={statusPhase}
+        pendingHitl={pendingHitl}
+        onSubmitAskUser={handleSubmitAskUser}
+        onSubmitSandboxConfirm={handleSubmitSandboxConfirm}
+        todos={todos}
+        usageSummary={usageSummary}
+        modelPresets={modelPresets}
+        selectedModelKey={selectedModelKey}
+        onSelectModelKey={setSelectedModelKey}
+        thinkingLevel={thinkingLevel}
+        onChangeThinkingLevel={setThinkingLevel}
+        slashCommands={slashCommands}
+        pendingAttachments={pendingAttachments}
+        onAttachFiles={handleAttachFiles}
+        onRemoveAttachment={handleRemoveAttachment}
+        baseUrl={activeProfile.baseUrl}
+        apiClient={apiClient}
+        locale={settings.locale}
         error={streamError}
         executionTarget={executionTarget}
         onChangeExecutionTarget={setExecutionTarget}
@@ -766,8 +1698,26 @@ export function App() {
             void bridge.bridge.openPrivacySettings(pane).catch(() => {})
           }
           platform={bridge.platform}
+          apiClient={apiClient}
+          baseUrl={activeProfile.baseUrl}
+          conversationId={activeConversationId}
+          artifactsRefreshKey={liveArtifactsVersion}
+          locale={settings.locale}
+          onOpenExternalUrl={(url) => {
+            void bridge.shell.openExternal(url).catch(() => {})
+          }}
         />
       )}
+
+      {localApprovalOverlay}
+
+      <ConversationSearchModal
+        open={searchOpen}
+        onClose={() => setSearchOpen(false)}
+        apiClient={apiClient}
+        locale={settings.locale}
+        onSelectConversation={handleSelectConversation}
+      />
 
       <SettingsModal
         open={settingsOpen}
