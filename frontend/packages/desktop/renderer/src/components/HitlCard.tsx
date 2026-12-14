@@ -134,9 +134,7 @@ export function HitlCard({
           <ShieldAlert className="size-4 text-amber-500" />
           <span>{t(locale, 'commandApproval')}</span>
         </div>
-        <p className="mt-1 text-muted-foreground">
-          The agent wants to execute a command that requires your confirmation:
-        </p>
+        <p className="mt-1 text-muted-foreground">{t(locale, 'commandApprovalDesc')}</p>
         <pre className="mt-2 overflow-x-auto rounded-md border border-border bg-card px-3 py-2 font-mono text-[11px] text-foreground">
           {hitl.command}
         </pre>
@@ -150,7 +148,7 @@ export function HitlCard({
             type="text"
             value={denyReason}
             onChange={(e) => setDenyReason(e.target.value)}
-            placeholder="Optional reason if denying…"
+            placeholder={t(locale, 'denyReasonPlaceholder')}
             disabled={submitting}
             className="min-w-[180px] flex-1 rounded-md border border-border bg-background px-2.5 py-1.5 text-xs text-foreground outline-none focus:border-primary"
           />
@@ -293,7 +291,7 @@ export function HitlCard({
                             onChange={(e) =>
                               setCustomInputs((prev) => ({ ...prev, [ciKey]: e.target.value }))
                             }
-                            placeholder="Type your response…"
+                            placeholder={t(locale, 'typeResponse')}
                             disabled={submitting}
                             className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs text-foreground outline-none focus:border-primary"
                           />
@@ -307,7 +305,7 @@ export function HitlCard({
                   type="text"
                   value={typeof val === 'string' ? val : ''}
                   onChange={(e) => setSingle(q.key, e.target.value)}
-                  placeholder="Type your answer…"
+                  placeholder={t(locale, 'typeAnswer')}
                   disabled={submitting}
                   className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs text-foreground outline-none focus:border-primary"
                 />

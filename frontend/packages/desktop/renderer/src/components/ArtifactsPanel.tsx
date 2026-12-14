@@ -22,13 +22,16 @@ import {
   type Artifact,
 } from '@cubeplex/core'
 import { resolveServerMediaUrl } from '../lib/avatar'
+import { t } from '../lib/i18n'
 import { MarkdownContent } from './MarkdownContent'
+import type { DesktopLocale } from '@shared/types'
 
 interface ArtifactsPanelProps {
   apiClient: ApiClient | null
   baseUrl: string
   conversationId: string | null
   refreshKey: number
+  locale?: DesktopLocale
   onOpenExternalUrl: (url: string) => void
 }
 
@@ -141,6 +144,7 @@ export function ArtifactsPanel({
   baseUrl,
   conversationId,
   refreshKey,
+  locale = 'en',
   onOpenExternalUrl,
 }: ArtifactsPanelProps) {
   const [artifacts, setArtifacts] = useState<Artifact[]>([])
@@ -253,9 +257,7 @@ export function ArtifactsPanel({
         const contentType = (res.headers.get('content-type') ?? '').toLowerCase()
         if (
           previewKind !== 'image' &&
-          (contentType.includes('application/x-tar') ||
-            contentType.includes('application/zip') ||
-            contentType.includes('application/octet-stream'))
+          (contentType.includes('application/x-tar') || contentType.includes('application/zip'))
         ) {
           return
         }
@@ -268,11 +270,12 @@ export function ArtifactsPanel({
         } else {
           const text = await res.text()
           if (cancelled) return
-          setPreviewText(text)
           if (previewKind === 'html' && window.cubeplexDesktop?.preview?.registerHtml) {
             const url = await window.cubeplexDesktop.preview.registerHtml(text)
-            if (!cancelled) setPreviewHtmlUrl(url)
+            if (cancelled) return
+            setPreviewHtmlUrl(url)
           }
+          setPreviewText(text)
         }
       } catch (err) {
         if (!cancelled && (err as Error).name !== 'AbortError') {
@@ -465,7 +468,7 @@ export function ArtifactsPanel({
                   className="inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90"
                 >
                   <Download className="size-3.5" />
-                  <span>Download file</span>
+                  <span>{t(locale, 'downloadFile')}</span>
                 </button>
                 {officeViewerUrl && (
                   <button
@@ -499,7 +502,7 @@ export function ArtifactsPanel({
           className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline disabled:opacity-50"
         >
           <RefreshCw className={`size-3 ${loading ? 'animate-spin' : ''}`} />
-          <span>Refresh</span>
+          <span>{t(locale, 'refresh')}</span>
         </button>
       </div>
 
@@ -512,13 +515,13 @@ export function ArtifactsPanel({
       {loading && artifacts.length === 0 ? (
         <div className="flex items-center justify-center gap-2 py-12 text-muted-foreground">
           <Loader2 className="size-4 animate-spin" />
-          <span>Loading artifacts…</span>
+          <span>{t(locale, 'loadingArtifacts')}</span>
         </div>
       ) : artifacts.length === 0 ? (
         <div className="flex flex-col items-center justify-center py-14 text-center text-muted-foreground">
           <FileCode2 className="mb-2 size-5" />
-          <p className="font-medium text-foreground">No artifacts yet</p>
-          <p className="mt-1">Files and previews created during this conversation appear here.</p>
+          <p className="font-medium text-foreground">{t(locale, 'noArtifacts')}</p>
+          <p className="mt-1">{t(locale, 'noArtifactsDesc')}</p>
         </div>
       ) : (
         <div className="space-y-1.5">

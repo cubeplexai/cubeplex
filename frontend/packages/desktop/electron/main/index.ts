@@ -181,7 +181,7 @@ async function bootstrap(): Promise<void> {
     const parsed = new URL(request.url)
     const id = parsed.pathname.replace(/^\/+/, '')
     const html = previewHtmlStore.get(id)
-    if (!html) {
+    if (html === undefined) {
       return new Response('Preview expired', { status: 404 })
     }
     return new Response(html, {
@@ -555,9 +555,16 @@ async function bootstrap(): Promise<void> {
   const cspHeader = buildContentSecurityPolicy(allowedOrigin)
   session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
     const cleanUrl = details.url.split('#')[0].split('?')[0]
-    const matchesApp = allowedOrigin
-      ? details.url.startsWith(allowedOrigin)
-      : cleanUrl === allowedFileUrl
+    let matchesApp = false
+    if (allowedOrigin) {
+      try {
+        matchesApp = new URL(details.url).origin === allowedOrigin
+      } catch {
+        matchesApp = false
+      }
+    } else {
+      matchesApp = cleanUrl === allowedFileUrl
+    }
     if (matchesApp) {
       callback({
         responseHeaders: {

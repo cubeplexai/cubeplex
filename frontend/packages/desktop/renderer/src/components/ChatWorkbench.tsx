@@ -112,7 +112,15 @@ interface ChatWorkbenchProps {
   onOpenExternalUrl: (url: string) => void
 }
 
-function ThinkingBlock({ thinking, durationMs }: { thinking: string; durationMs?: number }) {
+function ThinkingBlock({
+  thinking,
+  durationMs,
+  locale = 'en',
+}: {
+  thinking: string
+  durationMs?: number
+  locale?: DesktopLocale
+}) {
   const [open, setOpen] = useState(false)
   if (!thinking.trim()) return null
   const seconds = durationMs != null && durationMs > 0 ? `${(durationMs / 1000).toFixed(1)}s` : null
@@ -126,7 +134,7 @@ function ThinkingBlock({ thinking, durationMs }: { thinking: string; durationMs?
       >
         {open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
         <Brain className="size-3.5 text-primary/80" />
-        <span className="font-medium">Thought process</span>
+        <span className="font-medium">{t(locale, 'thoughtProcess')}</span>
         {seconds && <span className="font-mono text-[10px] opacity-75">{seconds}</span>}
       </button>
       {open && (
@@ -221,6 +229,7 @@ function AssistantBlocks({
   onOpenExternalUrl,
   baseUrl,
   apiClient,
+  locale = 'en',
 }: {
   blocks: ContentBlock[]
   toolResultsById: Map<string, ToolResultMessage>
@@ -228,6 +237,7 @@ function AssistantBlocks({
   onOpenExternalUrl: (url: string) => void
   baseUrl?: string
   apiClient?: ApiClient | null
+  locale?: DesktopLocale
 }) {
   const hasVisibleBlock = blocks.some(
     (b) =>
@@ -242,7 +252,7 @@ function AssistantBlocks({
     return (
       <div className="flex items-center gap-1.5 py-1 text-xs text-muted-foreground">
         <Loader2 className="size-3.5 animate-spin" />
-        <span>Thinking…</span>
+        <span>{t(locale, 'thinking')}</span>
       </div>
     )
   }
@@ -256,6 +266,7 @@ function AssistantBlocks({
               key={`think-${idx}`}
               thinking={block.thinking}
               durationMs={block.duration_ms}
+              locale={locale}
             />
           )
         }
@@ -298,7 +309,7 @@ function AssistantBlocks({
   )
 }
 
-function ConversationSkeleton() {
+function ConversationSkeleton({ locale = 'en' }: { locale?: DesktopLocale }) {
   return (
     <div
       data-testid="conversation-loading"
@@ -308,7 +319,7 @@ function ConversationSkeleton() {
     >
       <div className="flex items-center justify-center gap-2 pb-2 text-xs text-muted-foreground">
         <Loader2 className="size-3.5 animate-spin text-primary" />
-        <span>Loading conversation…</span>
+        <span>{t(locale, 'loadingConversation')}</span>
       </div>
       <div className="flex justify-end">
         <div className="h-10 w-52 animate-pulse rounded-lg bg-muted" />
@@ -540,16 +551,30 @@ export function ChatWorkbench({
     textareaRef.current?.focus()
   }, [])
 
+  const convIdRef = useRef<string | null>(conversationId)
+  useEffect(() => {
+    convIdRef.current = conversationId
+  }, [conversationId])
+
   const hasUploadingAttachments = pendingAttachments.some((a) => a.status === 'uploading')
   const hasReadyAttachments = pendingAttachments.some((a) => a.status === 'ready')
+  const hitlBlocked = Boolean(pendingHitl)
 
   const submit = async () => {
     const trimmed = draft.trim()
-    if ((!trimmed && !hasReadyAttachments) || isStreaming || hasUploadingAttachments) return
+    if (
+      (!trimmed && !hasReadyAttachments) ||
+      isStreaming ||
+      hasUploadingAttachments ||
+      hitlBlocked
+    ) {
+      return
+    }
+    const convAtSubmit = conversationId
     setSlashMenuOpen(false)
     setDraft('')
     const accepted = await onSend(trimmed).catch(() => false)
-    if (!accepted) {
+    if (!accepted && convIdRef.current === convAtSubmit) {
       setDraft(trimmed)
     }
   }
@@ -595,7 +620,7 @@ export function ChatWorkbench({
           className="flex-1 overflow-y-auto px-6 py-6 md:pl-12"
         >
           {loadingMessages ? (
-            <ConversationSkeleton />
+            <ConversationSkeleton locale={locale} />
           ) : (
             <div className="mx-auto max-w-3xl space-y-5">
               {/* Earlier messages indicator / button */}
@@ -604,7 +629,7 @@ export function ChatWorkbench({
                   {loadingOlderMessages ? (
                     <div className="inline-flex items-center gap-1.5 rounded-full border border-border bg-muted/50 px-3 py-1 text-xs text-muted-foreground">
                       <Loader2 className="size-3 animate-spin" />
-                      <span>Loading earlier messages…</span>
+                      <span>{t(locale, 'loadingEarlier')}</span>
                     </div>
                   ) : (
                     <button
@@ -613,7 +638,7 @@ export function ChatWorkbench({
                       className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
                     >
                       <ChevronUp className="size-3.5" />
-                      <span>Load earlier messages</span>
+                      <span>{t(locale, 'loadEarlier')}</span>
                     </button>
                   )}
                 </div>
@@ -666,6 +691,7 @@ export function ChatWorkbench({
                             onOpenExternalUrl={onOpenExternalUrl}
                             baseUrl={baseUrl}
                             apiClient={apiClient}
+                            locale={locale}
                           />
                           <CitationsBar
                             citations={msg.metadata?.citations}
@@ -934,7 +960,11 @@ export function ChatWorkbench({
               ) : (
                 <button
                   type="button"
-                  disabled={(!draft.trim() && !hasReadyAttachments) || hasUploadingAttachments}
+                  disabled={
+                    (!draft.trim() && !hasReadyAttachments) ||
+                    hasUploadingAttachments ||
+                    hitlBlocked
+                  }
                   onClick={() => void submit()}
                   className="inline-flex items-center gap-1 rounded-md bg-primary px-2.5 py-1 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-40"
                 >

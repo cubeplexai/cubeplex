@@ -160,6 +160,8 @@ export function App() {
   const lastEventIdRef = useRef<string | null>(null)
   const syncInFlightRef = useRef(false)
   const modalOpenRef = useRef(false)
+  const resolvedApprovalIdsRef = useRef<Set<string>>(new Set())
+  const draftCreatePromiseRef = useRef<Promise<string | null> | null>(null)
   const streamTokenRef = useRef(0)
   const sendingRef = useRef(false)
   const skipBootstrapForConvRef = useRef<string | null>(null)
@@ -247,7 +249,6 @@ export function App() {
     setWorkspaceSkills([])
     setWorkspaceMcpConnectors([])
     setUnreadConversationIds({})
-    setLocalApprovalQueue([])
   }, [abortActiveStream, clearConversationTransientState])
 
   const updateConversationTitleInState = useCallback((convId: string, newTitle: string) => {
@@ -276,7 +277,7 @@ export function App() {
     ) => {
       let receivedAnyContent = false
       for await (const ev of events) {
-        if (streamTokenRef.current !== myStreamToken) break
+        if (streamTokenRef.current !== myStreamToken || activeConvIdRef.current !== convId) break
         if (ev.run_id && !activeRunIdRef.current) {
           activeRunIdRef.current = ev.run_id
         }
@@ -365,7 +366,12 @@ export function App() {
         if (pendingApprovals.length > 0) {
           setLocalApprovalQueue((prev) => {
             const seen = new Set(prev.map((r) => r.requestId))
-            return [...prev, ...pendingApprovals.filter((r) => !seen.has(r.requestId))]
+            return [
+              ...prev,
+              ...pendingApprovals.filter(
+                (r) => !seen.has(r.requestId) && !resolvedApprovalIdsRef.current.has(r.requestId),
+              ),
+            ]
           })
         }
         setBootstrapError(null)
@@ -394,6 +400,7 @@ export function App() {
       )
     })
     const unsubApprovalResolved = bridge.bridge.onLocalApprovalResolved((requestId) => {
+      resolvedApprovalIdsRef.current.add(requestId)
       setLocalApprovalQueue((prev) => prev.filter((r) => r.requestId !== requestId))
     })
     return () => {
@@ -420,10 +427,17 @@ export function App() {
 
   useEffect(() => {
     const root = document.documentElement
-    const dark =
-      settings.theme === 'dark' ||
-      (settings.theme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches)
-    root.classList.toggle('dark', dark)
+    const applyTheme = () => {
+      const dark =
+        settings.theme === 'dark' ||
+        (settings.theme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches)
+      root.classList.toggle('dark', dark)
+    }
+    applyTheme()
+    if (settings.theme !== 'system') return
+    const mq = window.matchMedia('(prefers-color-scheme: dark)')
+    mq.addEventListener('change', applyTheme)
+    return () => mq.removeEventListener('change', applyTheme)
   }, [settings.theme])
 
   const activeProfile = useMemo(
@@ -917,18 +931,26 @@ export function App() {
       const targetWsId = activeWorkspaceId
       let convId = activeConvIdRef.current
       if (!convId) {
-        try {
-          const created = await createConversation(apiClient, '', { draft: true })
-          if (activeWorkspaceIdRef.current !== targetWsId) return
-          skipBootstrapForConvRef.current = created.id
-          activeConvIdRef.current = created.id
-          setConversations((prev) => [created, ...prev])
-          setActiveConversationId(created.id)
-          convId = created.id
-        } catch (err) {
-          setStreamError(err instanceof Error ? err.message : 'Failed to create conversation')
-          return
+        if (!draftCreatePromiseRef.current) {
+          draftCreatePromiseRef.current = createConversation(apiClient, '', { draft: true })
+            .then((created) => {
+              if (activeWorkspaceIdRef.current !== targetWsId) return null
+              skipBootstrapForConvRef.current = created.id
+              activeConvIdRef.current = created.id
+              setConversations((prev) => [created, ...prev])
+              setActiveConversationId(created.id)
+              return created.id
+            })
+            .catch((err: unknown) => {
+              setStreamError(err instanceof Error ? err.message : 'Failed to create conversation')
+              return null
+            })
+            .finally(() => {
+              draftCreatePromiseRef.current = null
+            })
         }
+        convId = await draftCreatePromiseRef.current
+        if (!convId || activeWorkspaceIdRef.current !== targetWsId) return
       }
 
       const targetConvId = convId
@@ -1029,7 +1051,7 @@ export function App() {
   }, [apiClient, activeConversationId, isStreaming])
 
   const handleSend = async (content: string): Promise<boolean> => {
-    if (!apiClient || !activeWorkspaceId || sendingRef.current) return false
+    if (!apiClient || !activeWorkspaceId || sendingRef.current || pendingHitl) return false
     if (content.trim() === '/compact') {
       return handleCompactConversation()
     }
@@ -1089,7 +1111,6 @@ export function App() {
     const shouldGenerateTitle = !activeConv?.title || messages.length === 0
     setMessages((prev) => [...prev, userMsg, assistantPlaceholder])
     setIsStreaming(true)
-    setPendingHitl(null)
 
     const controller = new AbortController()
     abortRef.current = controller
@@ -1137,11 +1158,17 @@ export function App() {
       if (streamTokenRef.current === myStreamToken && (err as Error).name !== 'AbortError') {
         setStreamError(err instanceof Error ? err.message : 'Failed to send message')
         if (!receivedAnyContent) {
-          setMessages((prev) => prev.filter((m) => m.id !== assistantId))
+          setMessages((prev) => prev.filter((m) => m.id !== assistantId && m.id !== userMsg.id))
         }
       }
     } finally {
       if (streamTokenRef.current === myStreamToken) {
+        if (!receivedAnyContent) {
+          setMessages((prev) => {
+            const hasAssistant = prev.some((m) => m.id === assistantId)
+            return hasAssistant ? prev : prev.filter((m) => m.id !== userMsg.id)
+          })
+        }
         sendingRef.current = false
         abortRef.current = null
         activeRunIdRef.current = null
@@ -1155,25 +1182,34 @@ export function App() {
 
   const reattachResumedRun = useCallback(
     async (convId: string, runId: string | null) => {
-      if (!apiClient || !runId) return
+      if (!apiClient || !runId || activeConvIdRef.current !== convId) return
       abortActiveStream()
       const myStreamToken = ++streamTokenRef.current
+      activeRunIdRef.current = runId
+      setIsStreaming(true)
       let cursor = lastEventIdRef.current
       if (!cursor) {
         try {
           const { bootstrap } = await getConversationBootstrap(apiClient, convId)
-          if (streamTokenRef.current !== myStreamToken) return
-          cursor = bootstrap?.active_run?.last_event_id ?? null
-          if (cursor) lastEventIdRef.current = cursor
+          if (streamTokenRef.current !== myStreamToken || activeConvIdRef.current !== convId) {
+            return
+          }
+          if (bootstrap) {
+            setMessages(normalizeHistoryMessages(convId, bootstrap.messages))
+            setOldestSeq(bootstrap.oldest_seq ?? null)
+            setHasOlderMessages(Boolean(bootstrap.has_more))
+            setTodos(bootstrap.todos ?? [])
+            setPendingHitl(bootstrap.pending_hitl ?? null)
+            cursor = bootstrap.active_run?.last_event_id ?? null
+            if (cursor) lastEventIdRef.current = cursor
+          }
         } catch {
-          // Proceed with streamRun even if bootstrap cursor fetch failed.
+          // Proceed with streamRun even if bootstrap fetch failed.
         }
       }
-      if (streamTokenRef.current !== myStreamToken) return
+      if (streamTokenRef.current !== myStreamToken || activeConvIdRef.current !== convId) return
       const controller = new AbortController()
       abortRef.current = controller
-      activeRunIdRef.current = runId
-      setIsStreaming(true)
       const assistantId = `resume-assistant-${runId}-${Date.now()}`
       void consumeEventStream(
         convId,
@@ -1182,7 +1218,11 @@ export function App() {
         streamRun(apiClient, convId, runId, cursor ?? undefined, controller.signal),
       )
         .catch((err: unknown) => {
-          if (streamTokenRef.current === myStreamToken && (err as Error).name !== 'AbortError') {
+          if (
+            streamTokenRef.current === myStreamToken &&
+            activeConvIdRef.current === convId &&
+            (err as Error).name !== 'AbortError'
+          ) {
             setStreamError(err instanceof Error ? err.message : 'Lost connection to resumed run')
           }
         })
@@ -1202,11 +1242,13 @@ export function App() {
   const handleSubmitAskUser = useCallback(
     async (questionId: string, answers: Record<string, string | string[]>) => {
       if (!apiClient || !activeConversationId) return
-      const res = await submitAskUserAnswer(apiClient, activeConversationId, questionId, answers)
+      const targetConvId = activeConversationId
+      const res = await submitAskUserAnswer(apiClient, targetConvId, questionId, answers)
+      if (activeConvIdRef.current !== targetConvId) return
       const resumeRunId = res.run_id ?? pausedRunIdRef.current ?? pendingHitl?.run_id ?? null
       setPendingHitl((prev) => (prev?.question_id === questionId ? null : prev))
       if (resumeRunId) {
-        void reattachResumedRun(activeConversationId, resumeRunId)
+        void reattachResumedRun(targetConvId, resumeRunId)
       }
     },
     [apiClient, activeConversationId, pendingHitl?.run_id, reattachResumedRun],
@@ -1215,17 +1257,13 @@ export function App() {
   const handleSubmitSandboxConfirm = useCallback(
     async (questionId: string, decision: 'approve' | 'deny', reason?: string) => {
       if (!apiClient || !activeConversationId) return
-      const res = await submitSandboxConfirm(
-        apiClient,
-        activeConversationId,
-        questionId,
-        decision,
-        reason,
-      )
+      const targetConvId = activeConversationId
+      const res = await submitSandboxConfirm(apiClient, targetConvId, questionId, decision, reason)
+      if (activeConvIdRef.current !== targetConvId) return
       const resumeRunId = res.run_id ?? pausedRunIdRef.current ?? pendingHitl?.run_id ?? null
       setPendingHitl((prev) => (prev?.question_id === questionId ? null : prev))
       if (resumeRunId) {
-        void reattachResumedRun(activeConversationId, resumeRunId)
+        void reattachResumedRun(targetConvId, resumeRunId)
       }
     },
     [apiClient, activeConversationId, pendingHitl?.run_id, reattachResumedRun],
@@ -1607,6 +1645,7 @@ export function App() {
           baseUrl={activeProfile.baseUrl}
           conversationId={activeConversationId}
           artifactsRefreshKey={liveArtifactsVersion}
+          locale={settings.locale}
           onOpenExternalUrl={(url) => {
             void bridge.shell.openExternal(url).catch(() => {})
           }}

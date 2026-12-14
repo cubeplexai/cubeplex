@@ -14,7 +14,7 @@ import {
   X,
 } from 'lucide-react'
 import type { ApiClient, ExecutionTargetType } from '@cubeplex/core'
-import type { BridgeStateSnapshot, DesktopPlatform } from '@shared/types'
+import type { BridgeStateSnapshot, DesktopLocale, DesktopPlatform } from '@shared/types'
 import { ArtifactsPanel } from './ArtifactsPanel'
 
 export type RightPanelTab = 'environment' | 'artifacts'
@@ -41,6 +41,7 @@ interface RightPanelProps {
   baseUrl: string
   conversationId: string | null
   artifactsRefreshKey: number
+  locale?: DesktopLocale
   onOpenExternalUrl: (url: string) => void
 }
 
@@ -66,6 +67,7 @@ export function RightPanel({
   baseUrl,
   conversationId,
   artifactsRefreshKey,
+  locale = 'en',
   onOpenExternalUrl,
 }: RightPanelProps) {
   const [envSubTab, setEnvSubTab] = useState<'files' | 'browser' | 'computer'>('files')
@@ -432,10 +434,12 @@ export function RightPanel({
           </div>
         ) : (
           <ArtifactsPanel
+            key={conversationId ?? 'none'}
             apiClient={apiClient}
             baseUrl={baseUrl}
             conversationId={conversationId}
             refreshKey={artifactsRefreshKey}
+            locale={locale}
             onOpenExternalUrl={onOpenExternalUrl}
           />
         )}
