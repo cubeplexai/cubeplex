@@ -255,10 +255,7 @@ export function ArtifactsPanel({
         if (cancelled) return
 
         const contentType = (res.headers.get('content-type') ?? '').toLowerCase()
-        if (
-          previewKind !== 'image' &&
-          (contentType.includes('application/x-tar') || contentType.includes('application/zip'))
-        ) {
+        if (contentType.includes('application/x-tar') || contentType.includes('application/zip')) {
           return
         }
 

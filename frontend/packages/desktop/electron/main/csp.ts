@@ -30,3 +30,14 @@ export function buildContentSecurityPolicy(devServerOrigin: string | null): stri
     "frame-ancestors 'none'",
   ].join('; ')
 }
+
+/**
+ * Meta-tag CSP for packaged `dist/index.html` (derived from `buildContentSecurityPolicy(null)`
+ * with `frame-ancestors` stripped since browsers ignore `frame-ancestors` inside `<meta>`).
+ */
+export function buildMetaContentSecurityPolicy(): string {
+  return buildContentSecurityPolicy(null)
+    .split('; ')
+    .filter((d) => !d.startsWith('frame-ancestors '))
+    .join('; ')
+}

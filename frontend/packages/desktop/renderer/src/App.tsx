@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  ApiError,
   cancelActiveRun,
   compactConversation,
   createConversation,
@@ -934,7 +935,9 @@ export function App() {
         if (!draftCreatePromiseRef.current) {
           draftCreatePromiseRef.current = createConversation(apiClient, '', { draft: true })
             .then((created) => {
-              if (activeWorkspaceIdRef.current !== targetWsId) return null
+              if (activeWorkspaceIdRef.current !== targetWsId || activeConvIdRef.current !== null) {
+                return null
+              }
               skipBootstrapForConvRef.current = created.id
               activeConvIdRef.current = created.id
               setConversations((prev) => [created, ...prev])
@@ -1073,14 +1076,22 @@ export function App() {
     sendingRef.current = true
     const myStreamToken = ++streamTokenRef.current
     setStreamError(null)
-    let convId = activeConversationId
+    let convId = activeConvIdRef.current ?? activeConversationId
     try {
+      if (!convId && draftCreatePromiseRef.current) {
+        const draftId = await draftCreatePromiseRef.current
+        if (streamTokenRef.current !== myStreamToken) {
+          return false
+        }
+        convId = draftId ?? activeConvIdRef.current
+      }
       if (!convId) {
         const created = await createConversation(apiClient, '')
         if (streamTokenRef.current !== myStreamToken) {
           return false
         }
         skipBootstrapForConvRef.current = created.id
+        activeConvIdRef.current = created.id
         setConversations((prev) => [created, ...prev])
         setActiveConversationId(created.id)
         convId = created.id
@@ -1181,35 +1192,15 @@ export function App() {
   }
 
   const reattachResumedRun = useCallback(
-    async (convId: string, runId: string | null) => {
+    (convId: string, runId: string | null) => {
       if (!apiClient || !runId || activeConvIdRef.current !== convId) return
       abortActiveStream()
       const myStreamToken = ++streamTokenRef.current
-      activeRunIdRef.current = runId
-      setIsStreaming(true)
-      let cursor = lastEventIdRef.current
-      if (!cursor) {
-        try {
-          const { bootstrap } = await getConversationBootstrap(apiClient, convId)
-          if (streamTokenRef.current !== myStreamToken || activeConvIdRef.current !== convId) {
-            return
-          }
-          if (bootstrap) {
-            setMessages(normalizeHistoryMessages(convId, bootstrap.messages))
-            setOldestSeq(bootstrap.oldest_seq ?? null)
-            setHasOlderMessages(Boolean(bootstrap.has_more))
-            setTodos(bootstrap.todos ?? [])
-            setPendingHitl(bootstrap.pending_hitl ?? null)
-            cursor = bootstrap.active_run?.last_event_id ?? null
-            if (cursor) lastEventIdRef.current = cursor
-          }
-        } catch {
-          // Proceed with streamRun even if bootstrap fetch failed.
-        }
-      }
-      if (streamTokenRef.current !== myStreamToken || activeConvIdRef.current !== convId) return
       const controller = new AbortController()
       abortRef.current = controller
+      activeRunIdRef.current = runId
+      setIsStreaming(true)
+      const cursor = lastEventIdRef.current
       const assistantId = `resume-assistant-${runId}-${Date.now()}`
       void consumeEventStream(
         convId,
@@ -1239,34 +1230,89 @@ export function App() {
     [apiClient, abortActiveStream, consumeEventStream],
   )
 
+  const handleStaleHitlRecovery = useCallback(
+    (convId: string, questionId: string, err: unknown): boolean => {
+      if (!(err instanceof ApiError) || (err.status !== 404 && err.status !== 409)) {
+        return false
+      }
+      if (activeConvIdRef.current !== convId) return true
+      setPendingHitl((prev) => (prev?.question_id === questionId ? null : prev))
+      if (!apiClient) return true
+      void getConversationBootstrap(apiClient, convId)
+        .then(({ bootstrap }) => {
+          if (!bootstrap || activeConvIdRef.current !== convId) return
+          setMessages(normalizeHistoryMessages(convId, bootstrap.messages))
+          setOldestSeq(bootstrap.oldest_seq ?? null)
+          setHasOlderMessages(Boolean(bootstrap.has_more))
+          setTodos(bootstrap.todos ?? [])
+          setPendingHitl(bootstrap.pending_hitl ?? null)
+          pausedRunIdRef.current = bootstrap.pending_hitl?.run_id ?? null
+          lastEventIdRef.current = bootstrap.active_run?.last_event_id ?? null
+        })
+        .catch(() => {})
+      return true
+    },
+    [apiClient],
+  )
+
   const handleSubmitAskUser = useCallback(
     async (questionId: string, answers: Record<string, string | string[]>) => {
       if (!apiClient || !activeConversationId) return
       const targetConvId = activeConversationId
-      const res = await submitAskUserAnswer(apiClient, targetConvId, questionId, answers)
-      if (activeConvIdRef.current !== targetConvId) return
-      const resumeRunId = res.run_id ?? pausedRunIdRef.current ?? pendingHitl?.run_id ?? null
-      setPendingHitl((prev) => (prev?.question_id === questionId ? null : prev))
-      if (resumeRunId) {
-        void reattachResumedRun(targetConvId, resumeRunId)
+      try {
+        const res = await submitAskUserAnswer(apiClient, targetConvId, questionId, answers)
+        if (activeConvIdRef.current !== targetConvId) return
+        const resumeRunId = res.run_id ?? pausedRunIdRef.current ?? pendingHitl?.run_id ?? null
+        setPendingHitl((prev) => (prev?.question_id === questionId ? null : prev))
+        if (resumeRunId) {
+          reattachResumedRun(targetConvId, resumeRunId)
+        }
+      } catch (err) {
+        if (!handleStaleHitlRecovery(targetConvId, questionId, err)) {
+          throw err
+        }
       }
     },
-    [apiClient, activeConversationId, pendingHitl?.run_id, reattachResumedRun],
+    [
+      apiClient,
+      activeConversationId,
+      pendingHitl?.run_id,
+      reattachResumedRun,
+      handleStaleHitlRecovery,
+    ],
   )
 
   const handleSubmitSandboxConfirm = useCallback(
     async (questionId: string, decision: 'approve' | 'deny', reason?: string) => {
       if (!apiClient || !activeConversationId) return
       const targetConvId = activeConversationId
-      const res = await submitSandboxConfirm(apiClient, targetConvId, questionId, decision, reason)
-      if (activeConvIdRef.current !== targetConvId) return
-      const resumeRunId = res.run_id ?? pausedRunIdRef.current ?? pendingHitl?.run_id ?? null
-      setPendingHitl((prev) => (prev?.question_id === questionId ? null : prev))
-      if (resumeRunId) {
-        void reattachResumedRun(targetConvId, resumeRunId)
+      try {
+        const res = await submitSandboxConfirm(
+          apiClient,
+          targetConvId,
+          questionId,
+          decision,
+          reason,
+        )
+        if (activeConvIdRef.current !== targetConvId) return
+        const resumeRunId = res.run_id ?? pausedRunIdRef.current ?? pendingHitl?.run_id ?? null
+        setPendingHitl((prev) => (prev?.question_id === questionId ? null : prev))
+        if (resumeRunId) {
+          reattachResumedRun(targetConvId, resumeRunId)
+        }
+      } catch (err) {
+        if (!handleStaleHitlRecovery(targetConvId, questionId, err)) {
+          throw err
+        }
       }
     },
-    [apiClient, activeConversationId, pendingHitl?.run_id, reattachResumedRun],
+    [
+      apiClient,
+      activeConversationId,
+      pendingHitl?.run_id,
+      reattachResumedRun,
+      handleStaleHitlRecovery,
+    ],
   )
 
   const handleCreateTopic = useCallback(
@@ -1330,6 +1376,7 @@ export function App() {
         })
         if (activeConversationId === convId) {
           abortActiveStream()
+          clearConversationTransientState()
           setActiveConversationId(null)
           setMessages([])
         }
@@ -1337,7 +1384,7 @@ export function App() {
         setStreamError(err instanceof Error ? err.message : 'Failed to delete conversation')
       }
     },
-    [apiClient, activeConversationId, abortActiveStream],
+    [apiClient, activeConversationId, abortActiveStream, clearConversationTransientState],
   )
 
   const handleRenameTopic = useCallback(
@@ -1371,17 +1418,27 @@ export function App() {
       if (!apiClient) return
       try {
         await deleteTopic(apiClient, topicId)
+        const removedConvIds = new Set(
+          conversationsRef.current.filter((c) => c.topic_id === topicId).map((c) => c.id),
+        )
         setTopics((prev) => prev.filter((t) => t.id !== topicId))
+        setConversations((prev) => prev.filter((c) => c.topic_id !== topicId))
         setTopicConversations((prev) => {
           const next = { ...prev }
           delete next[topicId]
           return next
         })
+        if (activeConvIdRef.current && removedConvIds.has(activeConvIdRef.current)) {
+          abortActiveStream()
+          clearConversationTransientState()
+          setActiveConversationId(null)
+          setMessages([])
+        }
       } catch (err) {
         setStreamError(err instanceof Error ? err.message : 'Failed to archive topic')
       }
     },
-    [apiClient],
+    [apiClient, abortActiveStream, clearConversationTransientState],
   )
 
   const handleSelectConversation = useCallback(

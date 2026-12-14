@@ -158,7 +158,7 @@ export function extractStreamEffects(event: AgentEvent, now = Date.now()): Strea
 
   if (event.type === 'error') {
     const detail = typeof data.message === 'string' ? data.message : 'Streaming run failed'
-    return { error: detail }
+    return { error: detail, pendingHitl: null }
   }
 
   if (event.type === 'done') {
@@ -168,6 +168,7 @@ export function extractStreamEffects(event: AgentEvent, now = Date.now()): Strea
       done: true,
       paused,
       statusPhase: null,
+      ...(!paused ? { pendingHitl: null } : {}),
       ...(usage ? { usage } : {}),
     }
   }

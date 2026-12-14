@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { buildContentSecurityPolicy } from '../electron/main/csp'
+import { buildContentSecurityPolicy, buildMetaContentSecurityPolicy } from '../electron/main/csp'
 import {
   avatarColor,
   needsAuthenticatedFetch,
@@ -8,10 +8,17 @@ import {
 } from '../renderer/src/lib/avatar'
 
 describe('buildContentSecurityPolicy', () => {
-  it('allows https and localhost images in packaged mode', () => {
+  it('allows https and localhost images in packaged mode and meta CSP', () => {
     const csp = buildContentSecurityPolicy(null)
     expect(csp).toContain("img-src 'self' data: blob: https: http://127.0.0.1:* http://localhost:*")
     expect(csp).toContain("frame-src 'self' blob: data: cubeplex-preview:")
+
+    const metaCsp = buildMetaContentSecurityPolicy()
+    expect(metaCsp).toContain(
+      "img-src 'self' data: blob: https: http://127.0.0.1:* http://localhost:*",
+    )
+    expect(metaCsp).toContain("frame-src 'self' blob: data: cubeplex-preview:")
+    expect(metaCsp).not.toContain('frame-ancestors')
   })
 
   it('includes dev server origin in dev mode', () => {
