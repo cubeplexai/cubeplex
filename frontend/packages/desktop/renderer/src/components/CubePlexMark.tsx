@@ -12,7 +12,7 @@ export function CubePlexMark({ className, ...props }: SVGProps<SVGSVGElement>) {
     >
       <path
         d="M32 7 55 20 32 33 9 20 32 7Z"
-        stroke="var(--primary)"
+        stroke="var(--brand-mark-primary, #1268e8)"
         strokeWidth="4.2"
         strokeLinecap="round"
         strokeLinejoin="round"
