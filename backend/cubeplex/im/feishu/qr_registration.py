@@ -292,14 +292,12 @@ class FeishuQrRegistrationManager:
                         and rec.state != "connecting"
                     ):
                         self._cancel_record(rec, datetime.now(UTC))
-                return
             except asyncio.CancelledError:
                 raise
             except Exception:
                 logger.opt(exception=True).warning(
                     "[FeishuQR] cancel pubsub listener error; reconnecting in 1s"
                 )
-                await asyncio.sleep(1.0)
             finally:
                 if pubsub is not None:
                     with contextlib.suppress(Exception):
@@ -307,6 +305,7 @@ class FeishuQrRegistrationManager:
                     with contextlib.suppress(Exception):
                         await pubsub.aclose()  # type: ignore[no-untyped-call]
                 self._cancel_pubsub = None
+            await asyncio.sleep(1.0)
 
     def _prune(self, now: datetime) -> None:
         cutoff = now - _TERMINAL_RETENTION

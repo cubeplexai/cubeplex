@@ -69,8 +69,13 @@ class UserEventBus:
         ):
             return
         pubsub = self._redis.pubsub()
+        try:
+            await pubsub.subscribe(self._channel)
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await pubsub.aclose()  # type: ignore[no-untyped-call]
+            raise
         self._pubsub = pubsub
-        await pubsub.subscribe(self._channel)
         self._listener_task = asyncio.create_task(
             self._listen_loop(pubsub), name="user-event-bus-listener"
         )
@@ -125,19 +130,19 @@ class UserEventBus:
                         )
                         continue
                     self._deliver_local(event)
-                return
             except asyncio.CancelledError:
                 raise
             except Exception:
                 logger.opt(exception=True).warning(
                     "[UserEventBus] pubsub listener error; reconnecting in 1s"
                 )
+            finally:
                 if pubsub is not None:
                     with contextlib.suppress(Exception):
                         await pubsub.aclose()  # type: ignore[no-untyped-call]
                     pubsub = None
                     self._pubsub = None
-                await asyncio.sleep(1.0)
+            await asyncio.sleep(1.0)
 
     def _deliver_local(self, event: UserEventDTO) -> None:
         queues = list(self._subscribers.get(event.user_id, ()))

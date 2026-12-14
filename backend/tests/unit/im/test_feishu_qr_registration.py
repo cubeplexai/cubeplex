@@ -358,10 +358,14 @@ async def test_qr_registration_cross_instance_poll_and_cancel() -> None:
         assert cancelled is not None
         assert cancelled.state == "cancelled"
 
-        await asyncio.sleep(0.05)
-        on_a = await mgr_a.get_status(
-            started.attempt_id, org_id="org-1", workspace_id="ws-1", user_id="user-1"
-        )
+        on_a = None
+        for _ in range(20):
+            await asyncio.sleep(0.01)
+            on_a = await mgr_a.get_status(
+                started.attempt_id, org_id="org-1", workspace_id="ws-1", user_id="user-1"
+            )
+            if on_a is not None and on_a.state == "cancelled":
+                break
         assert on_a is not None
         assert on_a.state == "cancelled"
     finally:
