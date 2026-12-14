@@ -29,7 +29,6 @@ import {
   updateTopic,
   uploadAttachment,
   type AgentEvent,
-  type Artifact,
   type Conversation,
   type ExecutionTargetType,
   type MCPEffectiveConnector,
@@ -58,7 +57,11 @@ import {
   reasoningFromThinking,
   type WorkspacePresetSummary,
 } from './lib/composerHelpers'
-import { applyStreamEvent, isActiveRunReconnectable } from './lib/streamReducer'
+import {
+  applyStreamEventToMessages,
+  extractStreamEffects,
+  isActiveRunReconnectable,
+} from './lib/streamReducer'
 import type { PendingAttachmentItem } from './components/ComposerExtras'
 import { ServerLoginScreen } from './components/ServerLoginScreen'
 import { Sidebar } from './components/Sidebar'
@@ -152,12 +155,56 @@ export function App() {
 
   const abortRef = useRef<AbortController | null>(null)
   const activeRunIdRef = useRef<string | null>(null)
+  const pausedRunIdRef = useRef<string | null>(null)
   const streamTokenRef = useRef(0)
   const sendingRef = useRef(false)
   const skipBootstrapForConvRef = useRef<string | null>(null)
   const prevAuthRef = useRef<AuthState | null>(null)
   const fetchedTopicIdsRef = useRef<Set<string>>(new Set())
   const loadingOlderRef = useRef(false)
+  const uploadControllersRef = useRef<Map<string, AbortController>>(new Map())
+  const pendingAttachmentsRef = useRef<PendingAttachmentItem[]>([])
+  const conversationsRef = useRef<Conversation[]>([])
+  const activeConvIdRef = useRef<string | null>(null)
+  const activeWorkspaceIdRef = useRef<string | null>(null)
+
+  useEffect(() => {
+    pendingAttachmentsRef.current = pendingAttachments
+  }, [pendingAttachments])
+
+  useEffect(() => {
+    conversationsRef.current = conversations
+  }, [conversations])
+
+  useEffect(() => {
+    activeConvIdRef.current = activeConversationId
+  }, [activeConversationId])
+
+  useEffect(() => {
+    activeWorkspaceIdRef.current = activeWorkspaceId
+  }, [activeWorkspaceId])
+
+  const clearPendingAttachments = useCallback(() => {
+    for (const ac of uploadControllersRef.current.values()) {
+      ac.abort()
+    }
+    uploadControllersRef.current.clear()
+    for (const item of pendingAttachmentsRef.current) {
+      if (item.previewUrl) URL.revokeObjectURL(item.previewUrl)
+    }
+    pendingAttachmentsRef.current = []
+    setPendingAttachments([])
+  }, [])
+
+  const clearConversationTransientState = useCallback(() => {
+    clearPendingAttachments()
+    pausedRunIdRef.current = null
+    setTodos([])
+    setUsageSummary(null)
+    setPendingHitl(null)
+    setStatusPhase(null)
+    setStreamError(null)
+  }, [clearPendingAttachments])
 
   const abortActiveStream = useCallback(() => {
     streamTokenRef.current += 1
@@ -170,6 +217,7 @@ export function App() {
 
   const resetWorkbenchState = useCallback(() => {
     abortActiveStream()
+    clearConversationTransientState()
     skipBootstrapForConvRef.current = null
     fetchedTopicIdsRef.current.clear()
     loadingOlderRef.current = false
@@ -188,23 +236,12 @@ export function App() {
     setOldestSeq(null)
     setHasOlderMessages(false)
     setLoadingOlderMessages(false)
-    setStreamError(null)
-    setStatusPhase(null)
-    setPendingHitl(null)
-    setTodos([])
-    setUsageSummary(null)
     setModelPresets([])
     setSelectedModelKey(null)
     setThinkingLevel('default')
     setWorkspaceSkills([])
     setWorkspaceMcpConnectors([])
-    setPendingAttachments((prev) => {
-      for (const item of prev) {
-        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl)
-      }
-      return []
-    })
-  }, [abortActiveStream])
+  }, [abortActiveStream, clearConversationTransientState])
 
   const updateConversationTitleInState = useCallback((convId: string, newTitle: string) => {
     setConversations((prev) => prev.map((c) => (c.id === convId ? { ...c, title: newTitle } : c)))
@@ -244,42 +281,46 @@ export function App() {
         ) {
           receivedAnyContent = true
         }
-        let nextEffects: ReturnType<typeof applyStreamEvent>['effects'] = {}
-        setMessages((prev) => {
-          const reduced = applyStreamEvent(prev, assistantId, ev)
-          nextEffects = reduced.effects
-          return reduced.messages
-        })
-        if (nextEffects.todos) setTodos(nextEffects.todos)
-        if (nextEffects.usage) setUsageSummary(nextEffects.usage)
-        if (nextEffects.pendingHitl !== undefined) {
+        const now = Date.now()
+        const effects = extractStreamEffects(ev, now)
+        setMessages((prev) => applyStreamEventToMessages(prev, assistantId, ev, now))
+        if (effects.todos) setTodos(effects.todos)
+        if (effects.usage) setUsageSummary(effects.usage)
+        if (effects.pendingHitl !== undefined) {
+          if (effects.pendingHitl?.run_id) {
+            pausedRunIdRef.current = effects.pendingHitl.run_id
+          }
           setPendingHitl((prev) => {
-            if (nextEffects.pendingHitl === null && nextEffects.clearPendingHitlQuestionId) {
-              if (prev && prev.question_id !== nextEffects.clearPendingHitlQuestionId) {
+            if (effects.pendingHitl === null && effects.clearPendingHitlQuestionId) {
+              if (prev && prev.question_id !== effects.clearPendingHitlQuestionId) {
                 return prev
               }
             }
-            return nextEffects.pendingHitl ?? null
+            return effects.pendingHitl ?? null
           })
         }
-        if (nextEffects.artifact) {
+        if (effects.artifact) {
           setLiveArtifactsVersion((v) => v + 1)
-          void (nextEffects.artifact as Artifact)
         }
-        if (nextEffects.statusPhase !== undefined) {
-          setStatusPhase(nextEffects.statusPhase)
+        if (effects.statusPhase !== undefined) {
+          setStatusPhase(effects.statusPhase)
         }
-        if (nextEffects.titleUpdated) {
-          updateConversationTitleInState(convId, nextEffects.titleUpdated)
+        if (effects.titleUpdated) {
+          updateConversationTitleInState(convId, effects.titleUpdated)
         }
-        if (nextEffects.error) {
-          setStreamError(nextEffects.error)
+        if (effects.error) {
+          setStreamError(effects.error)
           if (!receivedAnyContent) {
             setMessages((prev) => prev.filter((m) => m.id !== assistantId))
           }
           break
         }
-        if (nextEffects.done) {
+        if (effects.done) {
+          if (effects.paused && (ev.run_id || activeRunIdRef.current)) {
+            pausedRunIdRef.current = ev.run_id ?? activeRunIdRef.current
+          } else {
+            pausedRunIdRef.current = null
+          }
           break
         }
       }
@@ -301,8 +342,9 @@ export function App() {
       bridge.auth.getState(),
       bridge.settings.get(),
       bridge.bridge.getState(),
+      bridge.bridge.getPendingLocalApprovals().catch(() => [] as LocalApprovalRequest[]),
     ])
-      .then(([, authState, desktopSettings, snap]) => {
+      .then(([, authState, desktopSettings, snap, pendingApprovals]) => {
         if (!active) return
         prevAuthRef.current = authState
         setAuth(authState)
@@ -310,6 +352,12 @@ export function App() {
         setSettingsLoaded(true)
         setBridgeState(snap)
         setApprovalMode(snap.approvalMode)
+        if (pendingApprovals.length > 0) {
+          setLocalApprovalQueue((prev) => {
+            const seen = new Set(prev.map((r) => r.requestId))
+            return [...prev, ...pendingApprovals.filter((r) => !seen.has(r.requestId))]
+          })
+        }
         setBootstrapError(null)
       })
       .catch((err: unknown) => {
@@ -467,6 +515,8 @@ export function App() {
         setConversations(convs)
         setTopics(topicsRes.items)
         setModelPresets(presets)
+        setSelectedModelKey((prev) => (prev && presets.some((p) => p.key === prev) ? prev : null))
+        setThinkingLevel('default')
         setWorkspaceSkills([...skillsRes.workspace_skills, ...skillsRes.org_skills])
         setWorkspaceMcpConnectors(mcpList)
         setActiveConversationId((prev) =>
@@ -519,6 +569,7 @@ export function App() {
         setHasOlderMessages(Boolean(bootstrap.has_more))
         setTodos(bootstrap.todos ?? [])
         setPendingHitl(bootstrap.pending_hitl ?? null)
+        pausedRunIdRef.current = bootstrap.pending_hitl?.run_id ?? null
         if (bootstrap.usage_summary) {
           setUsageSummary({
             turn: bootstrap.usage_summary.turn ?? {
@@ -588,20 +639,26 @@ export function App() {
     (topicId: string) => {
       if (!apiClient || !activeWorkspaceId) return
       if (fetchedTopicIdsRef.current.has(topicId)) return
+      const targetWsId = activeWorkspaceId
       fetchedTopicIdsRef.current.add(topicId)
       setLoadingTopicIds((prev) => ({ ...prev, [topicId]: true }))
       void getTopic(apiClient, topicId)
         .then((detail) => {
+          if (activeWorkspaceIdRef.current !== targetWsId) return
           setTopicConversations((prev) => ({
             ...prev,
             [topicId]: detail.conversations,
           }))
         })
         .catch(() => {
-          fetchedTopicIdsRef.current.delete(topicId)
+          if (activeWorkspaceIdRef.current === targetWsId) {
+            fetchedTopicIdsRef.current.delete(topicId)
+          }
         })
         .finally(() => {
-          setLoadingTopicIds((prev) => ({ ...prev, [topicId]: false }))
+          if (activeWorkspaceIdRef.current === targetWsId) {
+            setLoadingTopicIds((prev) => ({ ...prev, [topicId]: false }))
+          }
         })
     },
     [apiClient, activeWorkspaceId],
@@ -622,7 +679,7 @@ export function App() {
     setLoadingOlderMessages(true)
     void getHistoryWindow(apiClient, targetConvId, { beforeSeq: oldestSeq })
       .then((page) => {
-        if (targetConvId !== activeConversationId) return
+        if (targetConvId !== activeConvIdRef.current) return
         const older = normalizeHistoryMessages(targetConvId, page.messages)
         setMessages((prev) => {
           const seen = new Set(prev.map((m) => m.id))
@@ -633,46 +690,43 @@ export function App() {
         setHasOlderMessages(Boolean(page.has_more))
       })
       .catch((err: unknown) => {
-        if (targetConvId === activeConversationId) {
+        if (targetConvId === activeConvIdRef.current) {
           setStreamError(err instanceof Error ? err.message : 'Failed to load earlier messages')
         }
       })
       .finally(() => {
         loadingOlderRef.current = false
-        setLoadingOlderMessages(false)
+        if (targetConvId === activeConvIdRef.current) {
+          setLoadingOlderMessages(false)
+        }
       })
   }, [apiClient, activeConversationId, oldestSeq, hasOlderMessages])
 
-  const activeConvIdRef = useRef<string | null>(null)
-  useEffect(() => {
-    activeConvIdRef.current = activeConversationId
-  }, [activeConversationId])
-
   const syncSidebarFromServer = useCallback(async () => {
     if (!apiClient || !activeWorkspaceId) return
+    const targetWsId = activeWorkspaceId
     try {
       const [freshConvs, freshTopics] = await Promise.all([
         listConversations(apiClient),
         listTopics(apiClient).catch(() => ({ items: [] as Topic[] })),
       ])
-      setConversations((prev) => {
-        const prevById = new Map(prev.map((c) => [c.id, c]))
-        const newlyUnread: string[] = []
-        for (const c of freshConvs) {
-          const old = prevById.get(c.id)
-          if (old && c.updated_at !== old.updated_at && c.id !== activeConvIdRef.current) {
-            newlyUnread.push(c.id)
-          }
+      if (activeWorkspaceIdRef.current !== targetWsId) return
+      const prevById = new Map(conversationsRef.current.map((c) => [c.id, c]))
+      const newlyUnread: string[] = []
+      for (const c of freshConvs) {
+        const old = prevById.get(c.id)
+        if (old && c.updated_at !== old.updated_at && c.id !== activeConvIdRef.current) {
+          newlyUnread.push(c.id)
         }
-        if (newlyUnread.length > 0) {
-          setUnreadConversationIds((u) => {
-            const next = { ...u }
-            for (const id of newlyUnread) next[id] = true
-            return next
-          })
-        }
-        return freshConvs
-      })
+      }
+      setConversations(freshConvs)
+      if (newlyUnread.length > 0) {
+        setUnreadConversationIds((u) => {
+          const next = { ...u }
+          for (const id of newlyUnread) next[id] = true
+          return next
+        })
+      }
       setTopics(freshTopics.items)
     } catch {
       // Ignore transient background sync errors
@@ -694,7 +748,11 @@ export function App() {
             backoff = 1000
             void syncSidebarFromServer()
             void apiClient
-              .post(`/api/v1/user/events/${encodeURIComponent(ev.id)}/read`, {})
+              .fetchRaw(
+                `/api/v1/user/events/${encodeURIComponent(ev.id)}/read`,
+                { method: 'POST', headers: { 'Content-Type': 'application/json' } },
+                { skipWorkspaceRewrite: true },
+              )
               .catch(() => {})
           }
           cleanEnd = true
@@ -721,8 +779,13 @@ export function App() {
 
   // Desktop keyboard shortcuts: Cmd/Ctrl+N (new chat), Cmd/Ctrl+K (search), Cmd/Ctrl+, (settings), Cmd/Ctrl+B (sidebar).
   const newChatRef = useRef<() => void>(() => {})
+  const isAuthedRef = useRef(false)
+  useEffect(() => {
+    isAuthedRef.current = Boolean(auth?.authenticated)
+  }, [auth?.authenticated])
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (!isAuthedRef.current) return
       if (!(e.metaKey || e.ctrlKey) || e.altKey) return
       const key = e.key.toLowerCase()
       if (key === 'n' && !e.shiftKey) {
@@ -754,8 +817,8 @@ export function App() {
   const handleNewChat = async () => {
     if (!apiClient || !activeWorkspaceId) return
     abortActiveStream()
+    clearConversationTransientState()
     const myToken = ++streamTokenRef.current
-    setStreamError(null)
     try {
       const created = await createConversation(apiClient, 'New conversation')
       if (streamTokenRef.current !== myToken) return
@@ -778,8 +841,8 @@ export function App() {
   const handleNewTopicChat = async (topicId: string) => {
     if (!apiClient || !activeWorkspaceId) return
     abortActiveStream()
+    clearConversationTransientState()
     const myToken = ++streamTokenRef.current
-    setStreamError(null)
     try {
       const res = await createTopicConversation(apiClient, topicId, 'New conversation')
       if (streamTokenRef.current !== myToken) return
@@ -820,11 +883,14 @@ export function App() {
   const handleAttachFiles = useCallback(
     async (files: File[]) => {
       if (!apiClient || !activeWorkspaceId || files.length === 0) return
-      let convId = activeConversationId
+      const targetWsId = activeWorkspaceId
+      let convId = activeConvIdRef.current
       if (!convId) {
         try {
           const created = await createConversation(apiClient, 'New conversation', { draft: true })
+          if (activeWorkspaceIdRef.current !== targetWsId) return
           skipBootstrapForConvRef.current = created.id
+          activeConvIdRef.current = created.id
           setConversations((prev) => [created, ...prev])
           setActiveConversationId(created.id)
           convId = created.id
@@ -834,10 +900,14 @@ export function App() {
         }
       }
 
+      const targetConvId = convId
       for (const file of files) {
+        if (activeConvIdRef.current !== targetConvId) break
         const localId = `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
         const isImage = file.type.startsWith('image/')
         const previewUrl = isImage ? URL.createObjectURL(file) : null
+        const ac = new AbortController()
+        uploadControllersRef.current.set(localId, ac)
         setPendingAttachments((prev) => [
           ...prev,
           {
@@ -851,12 +921,21 @@ export function App() {
           },
         ])
 
-        void uploadAttachment(apiClient, convId, file, (fraction) => {
-          setPendingAttachments((prev) =>
-            prev.map((it) => (it.localId === localId ? { ...it, progress: fraction } : it)),
-          )
-        })
+        void uploadAttachment(
+          apiClient,
+          targetConvId,
+          file,
+          (fraction) => {
+            if (activeConvIdRef.current !== targetConvId) return
+            setPendingAttachments((prev) =>
+              prev.map((it) => (it.localId === localId ? { ...it, progress: fraction } : it)),
+            )
+          },
+          ac.signal,
+        )
           .then((dto) => {
+            uploadControllersRef.current.delete(localId)
+            if (activeConvIdRef.current !== targetConvId) return
             setPendingAttachments((prev) =>
               prev.map((it) =>
                 it.localId === localId ? { ...it, status: 'ready', progress: 1, dto } : it,
@@ -864,6 +943,10 @@ export function App() {
             )
           })
           .catch((err: unknown) => {
+            uploadControllersRef.current.delete(localId)
+            if ((err as Error).name === 'AbortError' || activeConvIdRef.current !== targetConvId) {
+              return
+            }
             setPendingAttachments((prev) =>
               prev.map((it) =>
                 it.localId === localId
@@ -878,21 +961,24 @@ export function App() {
           })
       }
     },
-    [apiClient, activeWorkspaceId, activeConversationId],
+    [apiClient, activeWorkspaceId],
   )
 
   const handleRemoveAttachment = useCallback(
     (localId: string) => {
-      setPendingAttachments((prev) => {
-        const target = prev.find((it) => it.localId === localId)
-        if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl)
-        if (target?.dto?.id && apiClient && activeConversationId) {
-          void deleteAttachment(apiClient, activeConversationId, target.dto.id).catch(() => {})
-        }
-        return prev.filter((it) => it.localId !== localId)
-      })
+      const ac = uploadControllersRef.current.get(localId)
+      if (ac) {
+        ac.abort()
+        uploadControllersRef.current.delete(localId)
+      }
+      const target = pendingAttachmentsRef.current.find((it) => it.localId === localId)
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl)
+      if (target?.dto?.id && apiClient && activeConvIdRef.current) {
+        void deleteAttachment(apiClient, activeConvIdRef.current, target.dto.id).catch(() => {})
+      }
+      setPendingAttachments((prev) => prev.filter((it) => it.localId !== localId))
     },
-    [apiClient, activeConversationId],
+    [apiClient],
   )
 
   const handleCompactConversation = useCallback(async () => {
@@ -960,12 +1046,7 @@ export function App() {
       timestamp: Math.floor(Date.now() / 1000),
       ...(sentAttachmentMeta.length > 0 ? { metadata: { attachments: sentAttachmentMeta } } : {}),
     }
-    setPendingAttachments((prev) => {
-      for (const item of prev) {
-        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl)
-      }
-      return []
-    })
+    clearPendingAttachments()
     const assistantId = `local-assistant-${Date.now()}`
     const assistantPlaceholder: Message = {
       id: assistantId,
@@ -983,7 +1064,7 @@ export function App() {
     abortRef.current = controller
     activeRunIdRef.current = null
 
-    if (shouldGenerateTitle && convId) {
+    if (shouldGenerateTitle && convId && content.trim()) {
       const targetConvId = convId
       void generateConversationTitle(apiClient, targetConvId, content)
         .then((updated) => {
@@ -1041,22 +1122,69 @@ export function App() {
     return true
   }
 
+  const reattachResumedRun = useCallback(
+    (convId: string, runId: string | null) => {
+      if (!apiClient || !runId || isStreaming) return
+      const myStreamToken = ++streamTokenRef.current
+      const controller = new AbortController()
+      abortRef.current = controller
+      activeRunIdRef.current = runId
+      setIsStreaming(true)
+      const assistantId = `resume-assistant-${runId}-${Date.now()}`
+      void consumeEventStream(
+        convId,
+        assistantId,
+        myStreamToken,
+        streamRun(apiClient, convId, runId, undefined, controller.signal),
+      )
+        .catch((err: unknown) => {
+          if (streamTokenRef.current === myStreamToken && (err as Error).name !== 'AbortError') {
+            setStreamError(err instanceof Error ? err.message : 'Lost connection to resumed run')
+          }
+        })
+        .finally(() => {
+          if (streamTokenRef.current === myStreamToken) {
+            abortRef.current = null
+            activeRunIdRef.current = null
+            setIsStreaming(false)
+            setStatusPhase(null)
+            setLiveArtifactsVersion((v) => v + 1)
+          }
+        })
+    },
+    [apiClient, isStreaming, consumeEventStream],
+  )
+
   const handleSubmitAskUser = useCallback(
     async (questionId: string, answers: Record<string, string | string[]>) => {
       if (!apiClient || !activeConversationId) return
-      await submitAskUserAnswer(apiClient, activeConversationId, questionId, answers)
+      const res = await submitAskUserAnswer(apiClient, activeConversationId, questionId, answers)
+      const resumeRunId = res.run_id ?? pausedRunIdRef.current ?? pendingHitl?.run_id ?? null
       setPendingHitl((prev) => (prev?.question_id === questionId ? null : prev))
+      if (resumeRunId) {
+        reattachResumedRun(activeConversationId, resumeRunId)
+      }
     },
-    [apiClient, activeConversationId],
+    [apiClient, activeConversationId, pendingHitl?.run_id, reattachResumedRun],
   )
 
   const handleSubmitSandboxConfirm = useCallback(
     async (questionId: string, decision: 'approve' | 'deny', reason?: string) => {
       if (!apiClient || !activeConversationId) return
-      await submitSandboxConfirm(apiClient, activeConversationId, questionId, decision, reason)
+      const res = await submitSandboxConfirm(
+        apiClient,
+        activeConversationId,
+        questionId,
+        decision,
+        reason,
+      )
+      const resumeRunId = res.run_id ?? pausedRunIdRef.current ?? pendingHitl?.run_id ?? null
       setPendingHitl((prev) => (prev?.question_id === questionId ? null : prev))
+      if (resumeRunId) {
+        reattachResumedRun(activeConversationId, resumeRunId)
+      }
     },
-    [apiClient, activeConversationId],
+    [apiClient, activeConversationId, pendingHitl?.run_id, reattachResumedRun],
   )
 
   const handleCreateTopic = useCallback(
@@ -1178,10 +1306,10 @@ export function App() {
     (convId: string) => {
       if (convId === activeConversationId) return
       abortActiveStream()
+      clearConversationTransientState()
       setMessages([])
       setOldestSeq(null)
       setHasOlderMessages(false)
-      setStreamError(null)
       setUnreadConversationIds((prev) => {
         if (!prev[convId]) return prev
         const next = { ...prev }
@@ -1190,7 +1318,7 @@ export function App() {
       })
       setActiveConversationId(convId)
     },
-    [activeConversationId, abortActiveStream],
+    [activeConversationId, abortActiveStream, clearConversationTransientState],
   )
 
   const handleStop = () => {
@@ -1223,47 +1351,65 @@ export function App() {
     return undefined
   }, [activeConversationId, conversations, topicConversations])
 
+  const localApprovalOverlay =
+    localApprovalQueue.length > 0 ? (
+      <LocalApprovalCard
+        request={localApprovalQueue[0]}
+        locale={settings.locale}
+        onRespond={handleRespondLocalApproval}
+      />
+    ) : null
+
   if (bootstrapError) {
     return (
-      <div className="flex h-full items-center justify-center bg-background p-6 text-xs text-destructive">
-        {bootstrapError}
-      </div>
+      <>
+        <div className="flex h-full items-center justify-center bg-background p-6 text-xs text-destructive">
+          {bootstrapError}
+        </div>
+        {localApprovalOverlay}
+      </>
     )
   }
 
   if (!auth || !activeProfile) {
     return (
-      <div className="flex h-full items-center justify-center bg-background text-xs text-muted-foreground">
-        Loading CubePlex Desktop…
-      </div>
+      <>
+        <div className="flex h-full items-center justify-center bg-background text-xs text-muted-foreground">
+          Loading CubePlex Desktop…
+        </div>
+        {localApprovalOverlay}
+      </>
     )
   }
 
   if (!auth.authenticated) {
     return (
-      <ServerLoginScreen
-        profiles={profiles}
-        activeProfileId={activeProfile.id}
-        authError={auth.error ?? null}
-        onSelectProfile={async (id) => {
-          resetWorkbenchState()
-          await bridge.profiles.switchActive(id)
-          await refreshProfiles()
-        }}
-        onAddProfile={async (url, label) => {
-          resetWorkbenchState()
-          await bridge.profiles.add(url, label)
-          await refreshProfiles()
-        }}
-        onRemoveProfile={async (id) => {
-          resetWorkbenchState()
-          await bridge.profiles.remove(id)
-          await refreshProfiles()
-        }}
-        onStartLogin={async (id) => {
-          await bridge.auth.startLogin(id)
-        }}
-      />
+      <>
+        <ServerLoginScreen
+          profiles={profiles}
+          activeProfileId={activeProfile.id}
+          authError={auth.error ?? null}
+          onSelectProfile={async (id) => {
+            resetWorkbenchState()
+            await bridge.profiles.switchActive(id)
+            await refreshProfiles()
+          }}
+          onAddProfile={async (url, label) => {
+            resetWorkbenchState()
+            await bridge.profiles.add(url, label)
+            await refreshProfiles()
+          }}
+          onRemoveProfile={async (id) => {
+            resetWorkbenchState()
+            await bridge.profiles.remove(id)
+            await refreshProfiles()
+          }}
+          onStartLogin={async (id) => {
+            await bridge.auth.startLogin(id)
+          }}
+        />
+        {localApprovalOverlay}
+      </>
     )
   }
 
@@ -1276,12 +1422,12 @@ export function App() {
         activeWorkspaceId={activeWorkspaceId}
         onSelectWorkspace={(wsId) => {
           abortActiveStream()
+          clearConversationTransientState()
           setActiveWorkspaceId(wsId)
           setActiveConversationId(null)
           setMessages([])
           setOldestSeq(null)
           setHasOlderMessages(false)
-          setStreamError(null)
         }}
         topics={topics}
         topicConversations={topicConversations}
@@ -1311,6 +1457,7 @@ export function App() {
         activeProfile={activeProfile}
         apiClient={apiClient}
         locale={settings.locale}
+        platform={bridge.platform}
         theme={settings.theme}
         onChangeTheme={(theme) => {
           void bridge.settings
@@ -1413,18 +1560,13 @@ export function App() {
         />
       )}
 
-      {localApprovalQueue.length > 0 && (
-        <LocalApprovalCard
-          request={localApprovalQueue[0]}
-          locale={settings.locale}
-          onRespond={handleRespondLocalApproval}
-        />
-      )}
+      {localApprovalOverlay}
 
       <ConversationSearchModal
         open={searchOpen}
         onClose={() => setSearchOpen(false)}
         apiClient={apiClient}
+        locale={settings.locale}
         onSelectConversation={handleSelectConversation}
       />
 

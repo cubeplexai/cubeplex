@@ -8,7 +8,11 @@ import rehypeKatex from 'rehype-katex'
 import mermaid from 'mermaid'
 import { Check, Copy } from 'lucide-react'
 import type { ApiClient } from '@cubeplex/core'
-import { needsAuthenticatedFetch, resolveServerMediaUrl } from '../lib/avatar'
+import {
+  fetchAuthenticatedMedia,
+  needsAuthenticatedFetch,
+  resolveServerMediaUrl,
+} from '../lib/avatar'
 
 interface MarkdownContentProps {
   content: string
@@ -28,35 +32,70 @@ function extractText(node: React.ReactNode): string {
   return ''
 }
 
+let mermaidQueue: Promise<void> = Promise.resolve()
+
+function enqueueMermaidRender<T>(task: () => Promise<T>): Promise<T> {
+  const result = mermaidQueue.then(task, task)
+  mermaidQueue = result.then(
+    () => undefined,
+    () => undefined,
+  )
+  return result
+}
+
+function useDocumentDarkMode(): boolean {
+  const [dark, setDark] = useState(
+    () => typeof document !== 'undefined' && document.documentElement.classList.contains('dark'),
+  )
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return
+    const el = document.documentElement
+    const obs = new MutationObserver(() => {
+      setDark(el.classList.contains('dark'))
+    })
+    obs.observe(el, { attributes: true, attributeFilter: ['class'] })
+    return () => obs.disconnect()
+  }, [])
+  return dark
+}
+
 function MermaidBlock({ code }: { code: string }) {
   const reactId = useId().replace(/:/g, '')
+  const isDark = useDocumentDarkMode()
   const [svg, setSvg] = useState<string | null>(null)
   const [failed, setFailed] = useState(false)
 
   useEffect(() => {
     let cancelled = false
-    const isDark =
-      typeof document !== 'undefined' && document.documentElement.classList.contains('dark')
-    mermaid.initialize({
-      startOnLoad: false,
-      securityLevel: 'strict',
-      theme: isDark ? 'dark' : 'default',
-    })
-    void mermaid
-      .render(`mmd-${reactId}`, code)
-      .then((res) => {
+    void enqueueMermaidRender(async () => {
+      if (cancelled) return
+      const container = document.createElement('div')
+      container.style.position = 'fixed'
+      container.style.left = '-99999px'
+      container.style.top = '-99999px'
+      document.body.appendChild(container)
+      try {
+        mermaid.initialize({
+          startOnLoad: false,
+          securityLevel: 'strict',
+          suppressErrorRendering: true,
+          theme: isDark ? 'dark' : 'default',
+        })
+        const res = await mermaid.render(`mmd-${reactId}-${isDark ? 'd' : 'l'}`, code, container)
         if (!cancelled) {
           setSvg(res.svg)
           setFailed(false)
         }
-      })
-      .catch(() => {
+      } catch {
         if (!cancelled) setFailed(true)
-      })
+      } finally {
+        container.remove()
+      }
+    })
     return () => {
       cancelled = true
     }
-  }, [code, reactId])
+  }, [code, reactId, isDark])
 
   if (failed || !svg) {
     return (
@@ -145,13 +184,10 @@ function MarkdownImage({
     }
     let cancelled = false
     let created: string | null = null
+    const ac = new AbortController()
     void (async () => {
       try {
-        const headers =
-          apiClient && typeof apiClient.getRequestHeaders === 'function'
-            ? await apiClient.getRequestHeaders('GET')
-            : {}
-        const res = await fetch(resolved, { headers })
+        const res = await fetchAuthenticatedMedia(apiClient, resolved, baseUrl, ac.signal)
         if (!res.ok) return
         const blob = await res.blob()
         if (cancelled) return
@@ -163,9 +199,10 @@ function MarkdownImage({
     })()
     return () => {
       cancelled = true
+      ac.abort()
       if (created) URL.revokeObjectURL(created)
     }
-  }, [resolved, shouldAuth, apiClient])
+  }, [resolved, shouldAuth, apiClient, baseUrl])
 
   const finalSrc = shouldAuth ? blobUrl : resolved
   if (!finalSrc) return null
@@ -189,7 +226,7 @@ export function MarkdownContent({
   return (
     <div className="desktop-markdown min-w-0 break-words text-sm leading-relaxed text-foreground">
       <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkBreaks, remarkMath]}
+        remarkPlugins={[[remarkGfm, { singleTilde: false }], remarkBreaks, remarkMath]}
         rehypePlugins={[rehypeKatex, [rehypeHighlight, { detect: false, ignoreMissing: true }]]}
         components={{
           h1: ({ children }) => (

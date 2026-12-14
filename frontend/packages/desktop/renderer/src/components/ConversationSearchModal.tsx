@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState } from 'react'
 import { Loader2, MessageSquare, Search, X } from 'lucide-react'
 import { searchConversations, type ApiClient, type SearchResult } from '@cubeplex/core'
+import type { DesktopLocale } from '@shared/types'
+import { t } from '../lib/i18n'
 
 interface ConversationSearchModalProps {
   open: boolean
   onClose: () => void
   apiClient: ApiClient | null
+  locale?: DesktopLocale
   onSelectConversation: (conversationId: string) => void
 }
 
@@ -13,6 +16,7 @@ export function ConversationSearchModal({
   open,
   onClose,
   apiClient,
+  locale = 'en',
   onSelectConversation,
 }: ConversationSearchModalProps) {
   const [query, setQuery] = useState('')
@@ -82,7 +86,7 @@ export function ConversationSearchModal({
             onKeyDown={(e) => {
               if (e.key === 'Escape') onClose()
             }}
-            placeholder="Search conversations…"
+            placeholder={t(locale, 'searchPlaceholder')}
             className="min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground"
           />
           {loading && <Loader2 className="size-4 shrink-0 animate-spin text-muted-foreground" />}

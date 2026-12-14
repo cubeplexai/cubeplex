@@ -4,6 +4,7 @@ import glyphsDef from '@dicebear/styles/glyphs.json'
 import type { ApiClient } from '@cubeplex/core'
 import {
   avatarColor,
+  fetchAuthenticatedMedia,
   needsAuthenticatedFetch,
   normalizeAvatarStyle,
   resolveServerMediaUrl,
@@ -103,15 +104,12 @@ export function UserAvatar({
     }
     let cancelled = false
     let createdUrl: string | null = null
+    const ac = new AbortController()
     setAuthFetchFailed(false)
 
     void (async () => {
       try {
-        const headers =
-          apiClient && typeof apiClient.getRequestHeaders === 'function'
-            ? await apiClient.getRequestHeaders('GET')
-            : {}
-        const res = await fetch(resolvedUrl, { headers })
+        const res = await fetchAuthenticatedMedia(apiClient, resolvedUrl, baseUrl, ac.signal)
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
         const blob = await res.blob()
         if (cancelled) return
@@ -127,11 +125,12 @@ export function UserAvatar({
 
     return () => {
       cancelled = true
+      ac.abort()
       if (createdUrl) {
         URL.revokeObjectURL(createdUrl)
       }
     }
-  }, [resolvedUrl, shouldAuthFetch, apiClient])
+  }, [resolvedUrl, shouldAuthFetch, apiClient, baseUrl])
 
   const finalSrc = shouldAuthFetch ? blobUrl : resolvedUrl
   const [realLoaded, setRealLoaded] = useState(false)

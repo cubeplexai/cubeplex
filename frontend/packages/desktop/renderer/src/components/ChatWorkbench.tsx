@@ -375,6 +375,7 @@ export function ChatWorkbench({
 }: ChatWorkbenchProps) {
   const [draft, setDraft] = useState('')
   const [slashMenuOpen, setSlashMenuOpen] = useState(false)
+  const [slashOpenedByTyping, setSlashOpenedByTyping] = useState(false)
   const [slashSelectedIdx, setSlashSelectedIdx] = useState(0)
   const [isDraggingFiles, setIsDraggingFiles] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -680,6 +681,7 @@ export function ChatWorkbench({
 
               {pendingHitl && onSubmitAskUser && onSubmitSandboxConfirm && (
                 <HitlCard
+                  key={pendingHitl.question_id}
                   hitl={pendingHitl}
                   onSubmitAskUser={onSubmitAskUser}
                   onSubmitSandboxConfirm={onSubmitSandboxConfirm}
@@ -706,7 +708,11 @@ export function ChatWorkbench({
               setIsDraggingFiles(true)
             }
           }}
-          onDragLeave={() => setIsDraggingFiles(false)}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setIsDraggingFiles(false)
+            }
+          }}
           onDrop={(e) => {
             e.preventDefault()
             setIsDraggingFiles(false)
@@ -753,11 +759,13 @@ export function ChatWorkbench({
             onChange={(e) => {
               const val = e.target.value
               setDraft(val)
-              if (val.startsWith('/') && !val.includes(' ')) {
+              if (val.startsWith('/') && !/\s/.test(val)) {
                 setSlashMenuOpen(true)
+                setSlashOpenedByTyping(true)
                 setSlashSelectedIdx(0)
-              } else if (slashMenuOpen && !val.startsWith('/')) {
+              } else if (slashMenuOpen && (!val.startsWith('/') || /\s/.test(val))) {
                 setSlashMenuOpen(false)
+                setSlashOpenedByTyping(false)
               }
             }}
             onPaste={(e) => {
@@ -781,7 +789,7 @@ export function ChatWorkbench({
                   )
                   return
                 }
-                if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+                if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && slashOpenedByTyping)) {
                   e.preventDefault()
                   const chosen =
                     filteredSlashItems[Math.min(slashSelectedIdx, filteredSlashItems.length - 1)]
@@ -821,6 +829,7 @@ export function ChatWorkbench({
                   type="button"
                   onClick={() => {
                     setSlashMenuOpen((v) => !v)
+                    setSlashOpenedByTyping(false)
                     setSlashSelectedIdx(0)
                   }}
                   title="Skills & MCP tools (/)"

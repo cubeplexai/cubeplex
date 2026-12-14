@@ -62,6 +62,7 @@ const bridge: CubeplexDesktopBridge = {
         ipcRenderer.removeListener('cubeplex:bridge:approval-request', listener)
       }
     },
+    getPendingLocalApprovals: () => ipcRenderer.invoke('cubeplex:bridge:get-pending-approvals'),
     respondLocalApproval: (requestId: string, decision: LocalApprovalDecision) =>
       ipcRenderer.invoke('cubeplex:bridge:approval-respond', requestId, decision),
   },

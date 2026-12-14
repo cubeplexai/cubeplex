@@ -1,7 +1,11 @@
 import { useEffect, useState } from 'react'
 import { Check, Copy, ExternalLink, FileText, Image as ImageIcon, Scissors } from 'lucide-react'
 import type { ApiClient, CitationData, MessageAttachment } from '@cubeplex/core'
-import { needsAuthenticatedFetch, resolveServerMediaUrl } from '../lib/avatar'
+import {
+  fetchAuthenticatedMedia,
+  needsAuthenticatedFetch,
+  resolveServerMediaUrl,
+} from '../lib/avatar'
 import { formatFileSize } from '../lib/composerHelpers'
 
 function AttachmentImageThumb({
@@ -26,13 +30,10 @@ function AttachmentImageThumb({
     }
     let cancelled = false
     let created: string | null = null
+    const ac = new AbortController()
     void (async () => {
       try {
-        const headers =
-          apiClient && typeof apiClient.getRequestHeaders === 'function'
-            ? await apiClient.getRequestHeaders('GET')
-            : {}
-        const res = await fetch(resolved, { headers })
+        const res = await fetchAuthenticatedMedia(apiClient, resolved, baseUrl, ac.signal)
         if (!res.ok) return
         const blob = await res.blob()
         if (cancelled) return
@@ -44,9 +45,10 @@ function AttachmentImageThumb({
     })()
     return () => {
       cancelled = true
+      ac.abort()
       if (created) URL.revokeObjectURL(created)
     }
-  }, [resolved, shouldAuth, apiClient])
+  }, [resolved, shouldAuth, apiClient, baseUrl])
 
   const finalSrc = shouldAuth ? blobUrl : resolved
   if (!finalSrc) {
@@ -95,13 +97,33 @@ export function MessageAttachments({
           )
         }
         const dlUrl = resolveServerMediaUrl(att.download_url, baseUrl)
+        const handleDownloadAttachment = async () => {
+          if (!dlUrl) return
+          if (needsAuthenticatedFetch(dlUrl, baseUrl)) {
+            try {
+              const res = await fetchAuthenticatedMedia(apiClient, dlUrl, baseUrl)
+              if (!res.ok) return
+              const blob = await res.blob()
+              const objUrl = URL.createObjectURL(blob)
+              const link = document.createElement('a')
+              link.href = objUrl
+              link.download = att.filename || 'attachment'
+              document.body.appendChild(link)
+              link.click()
+              link.remove()
+              window.setTimeout(() => URL.revokeObjectURL(objUrl), 1000)
+            } catch {
+              // ignore download errors
+            }
+            return
+          }
+          if (onOpenExternalUrl) onOpenExternalUrl(dlUrl)
+        }
         return (
           <button
             key={att.file_id}
             type="button"
-            onClick={() => {
-              if (dlUrl && onOpenExternalUrl) onOpenExternalUrl(dlUrl)
-            }}
+            onClick={() => void handleDownloadAttachment()}
             className="inline-flex max-w-[220px] items-center gap-1.5 rounded-md border border-border bg-background/80 px-2 py-1 text-left text-xs text-foreground hover:bg-background"
           >
             <FileText className="size-3.5 shrink-0 text-muted-foreground" />

@@ -1,6 +1,86 @@
 import { useState } from 'react'
 import { AlertTriangle, Check, HelpCircle, Loader2, ShieldAlert, X } from 'lucide-react'
-import type { PendingHitl } from '@cubeplex/core'
+import type { AskQuestion, PendingHitl } from '@cubeplex/core'
+
+export function customInputKey(questionKey: string, optionValue: string): string {
+  return `${questionKey}:${optionValue}`
+}
+
+export function canSubmitAskQuestions(
+  questions: AskQuestion[],
+  answers: Record<string, string | string[]>,
+  customInputs: Record<string, string>,
+): boolean {
+  return questions.every((q) => {
+    const val = answers[q.key]
+    if (!q.options || q.options.length === 0) {
+      if (!q.required) return true
+      return typeof val === 'string' && val.trim().length > 0
+    }
+
+    if (q.multi_select) {
+      const selected = Array.isArray(val) ? val : []
+      if (q.required && selected.length === 0) return false
+      for (const v of selected) {
+        const opt = q.options.find((o) => o.value === v)
+        if (opt?.allow_input && !(customInputs[customInputKey(q.key, v)] ?? '').trim()) {
+          return false
+        }
+      }
+      return true
+    }
+
+    const selectedVal = typeof val === 'string' ? val : ''
+    if (!selectedVal) return !q.required
+    const opt = q.options.find((o) => o.value === selectedVal)
+    if (opt?.allow_input) {
+      return (customInputs[customInputKey(q.key, selectedVal)] ?? '').trim().length > 0
+    }
+    return true
+  })
+}
+
+export function buildAskUserPayload(
+  questions: AskQuestion[],
+  answers: Record<string, string | string[]>,
+  customInputs: Record<string, string>,
+): Record<string, string | string[]> {
+  const payload: Record<string, string | string[]> = {}
+  for (const q of questions) {
+    const val = answers[q.key]
+    if (!q.options || q.options.length === 0) {
+      if (typeof val === 'string' && val.trim()) {
+        payload[q.key] = val.trim()
+      }
+      continue
+    }
+
+    if (q.multi_select) {
+      const selected = Array.isArray(val) ? val : []
+      const mapped = selected
+        .map((v) => {
+          const opt = q.options?.find((o) => o.value === v)
+          if (opt?.allow_input) {
+            return (customInputs[customInputKey(q.key, v)] ?? '').trim()
+          }
+          return v
+        })
+        .filter((s) => s.length > 0)
+      if (mapped.length > 0 || q.required) {
+        payload[q.key] = mapped
+      }
+    } else if (typeof val === 'string' && val) {
+      const opt = q.options.find((o) => o.value === val)
+      if (opt?.allow_input) {
+        const custom = (customInputs[customInputKey(q.key, val)] ?? '').trim()
+        if (custom) payload[q.key] = custom
+      } else {
+        payload[q.key] = val
+      }
+    }
+  }
+  return payload
+}
 
 interface HitlCardProps {
   hitl: PendingHitl
@@ -32,6 +112,7 @@ export function HitlCard({ hitl, onSubmitAskUser, onSubmitSandboxConfirm }: Hitl
         )
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Failed to submit decision')
+      } finally {
         setSubmitting(false)
       }
     }
@@ -102,6 +183,15 @@ export function HitlCard({ hitl, onSubmitAskUser, onSubmitSandboxConfirm }: Hitl
     setAnswers((prev) => {
       const current = Array.isArray(prev[key]) ? prev[key] : []
       const exists = current.includes(value)
+      if (exists) {
+        setCustomInputs((ci) => {
+          const k = customInputKey(key, value)
+          if (!(k in ci)) return ci
+          const next = { ...ci }
+          delete next[k]
+          return next
+        })
+      }
       return {
         ...prev,
         [key]: exists ? current.filter((v) => v !== value) : [...current, value],
@@ -113,38 +203,18 @@ export function HitlCard({ hitl, onSubmitAskUser, onSubmitSandboxConfirm }: Hitl
     setAnswers((prev) => ({ ...prev, [key]: value }))
   }
 
-  const canSubmit = hitl.questions.every((q) => {
-    if (!q.required) return true
-    const val = answers[q.key]
-    const custom = (customInputs[q.key] ?? '').trim()
-    if (Array.isArray(val)) return val.length > 0 || custom.length > 0
-    return (typeof val === 'string' && val.trim().length > 0) || custom.length > 0
-  })
+  const canSubmit = canSubmitAskQuestions(hitl.questions, answers, customInputs)
 
   const handleAskSubmit = async () => {
     if (submitting || !canSubmit) return
     setSubmitting(true)
     setError(null)
-    const payload: Record<string, string | string[]> = {}
-    for (const q of hitl.questions) {
-      const val = answers[q.key]
-      const custom = (customInputs[q.key] ?? '').trim()
-      if (q.multi_select) {
-        const list = Array.isArray(val) ? [...val] : []
-        if (custom) list.push(custom)
-        payload[q.key] = list
-      } else if (custom && (!val || val === '__other__')) {
-        payload[q.key] = custom
-      } else if (typeof val === 'string') {
-        payload[q.key] = val
-      } else if (custom) {
-        payload[q.key] = custom
-      }
-    }
+    const payload = buildAskUserPayload(hitl.questions, answers, customInputs)
     try {
       await onSubmitAskUser(hitl.question_id, payload)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to submit answer')
+    } finally {
       setSubmitting(false)
     }
   }
@@ -173,6 +243,7 @@ export function HitlCard({ hitl, onSubmitAskUser, onSubmitSandboxConfirm }: Hitl
                     const selected = q.multi_select
                       ? Array.isArray(val) && val.includes(opt.value)
                       : val === opt.value
+                    const ciKey = customInputKey(q.key, opt.value)
                     return (
                       <div key={opt.value} className="space-y-1">
                         <button
@@ -210,9 +281,9 @@ export function HitlCard({ hitl, onSubmitAskUser, onSubmitSandboxConfirm }: Hitl
                         {opt.allow_input && selected && (
                           <input
                             type="text"
-                            value={customInputs[q.key] ?? ''}
+                            value={customInputs[ciKey] ?? ''}
                             onChange={(e) =>
-                              setCustomInputs((prev) => ({ ...prev, [q.key]: e.target.value }))
+                              setCustomInputs((prev) => ({ ...prev, [ciKey]: e.target.value }))
                             }
                             placeholder="Type your response…"
                             disabled={submitting}
@@ -226,7 +297,7 @@ export function HitlCard({ hitl, onSubmitAskUser, onSubmitSandboxConfirm }: Hitl
               ) : (
                 <input
                   type="text"
-                  value={typeof val === 'string' ? val : (customInputs[q.key] ?? '')}
+                  value={typeof val === 'string' ? val : ''}
                   onChange={(e) => setSingle(q.key, e.target.value)}
                   placeholder="Type your answer…"
                   disabled={submitting}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   ArrowLeft,
   Check,
@@ -21,7 +21,7 @@ import {
   type ApiClient,
   type Artifact,
 } from '@cubeplex/core'
-import { needsAuthenticatedFetch, resolveServerMediaUrl } from '../lib/avatar'
+import { resolveServerMediaUrl } from '../lib/avatar'
 import { MarkdownContent } from './MarkdownContent'
 
 interface ArtifactsPanelProps {
@@ -32,11 +32,37 @@ interface ArtifactsPanelProps {
   onOpenExternalUrl: (url: string) => void
 }
 
-type PreviewKind = 'image' | 'html' | 'markdown' | 'code' | 'other'
+export type ArtifactPreviewKind = 'image' | 'html' | 'markdown' | 'code' | 'office' | 'other'
 
-function classifyArtifact(artifact: Artifact): PreviewKind {
+const OFFICE_EXT_RE = /\.(docx|xlsx|pptx)$/i
+
+export function isOfficeArtifact(artifact: Artifact): boolean {
+  const name = artifact.entry_file || artifact.name || artifact.path || ''
+  return OFFICE_EXT_RE.test(name)
+}
+
+export function artifactEntryFile(artifact: Artifact): string {
+  if (artifact.entry_file) return artifact.entry_file
+  const raw = artifact.name || artifact.path || 'index.html'
+  return raw.replace(/^\/+/, '')
+}
+
+export function buildArtifactPreviewPath(conversationId: string, artifact: Artifact): string {
+  const encodedPath = artifactEntryFile(artifact)
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/')
+  return `/api/v1/conversations/${encodeURIComponent(conversationId)}/artifacts/${encodeURIComponent(artifact.id)}/preview/v${artifact.version}/${encodedPath}`
+}
+
+export function buildArtifactDownloadPath(conversationId: string, artifact: Artifact): string {
+  return `/api/v1/conversations/${encodeURIComponent(conversationId)}/artifacts/${encodeURIComponent(artifact.id)}/download?version=${artifact.version}`
+}
+
+export function classifyArtifact(artifact: Artifact): ArtifactPreviewKind {
   const mime = (artifact.mime_type ?? '').toLowerCase()
-  const name = (artifact.name || artifact.path || '').toLowerCase()
+  const name = (artifact.entry_file || artifact.name || artifact.path || '').toLowerCase()
+  if (isOfficeArtifact(artifact)) return 'office'
   if (artifact.artifact_type === 'image' || mime.startsWith('image/')) return 'image'
   if (
     artifact.artifact_type === 'website' ||
@@ -63,7 +89,16 @@ function classifyArtifact(artifact: Artifact): PreviewKind {
   return 'other'
 }
 
-function artifactIcon(kind: PreviewKind) {
+function wrapSandboxedHtml(html: string): string {
+  const cspMeta =
+    "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:;\">"
+  if (/<head[\s>]/i.test(html)) {
+    return html.replace(/<head([\s>])/i, `<head$1${cspMeta}`)
+  }
+  return `${cspMeta}${html}`
+}
+
+function artifactIcon(kind: ArtifactPreviewKind) {
   switch (kind) {
     case 'image':
       return <FileImage className="size-3.5 shrink-0 text-primary" />
@@ -87,33 +122,41 @@ export function ArtifactsPanel({
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [selectedId, setSelectedId] = useState<string | null>(null)
+  const listReqIdRef = useRef(0)
 
   const [previewLoading, setPreviewLoading] = useState(false)
   const [previewError, setPreviewError] = useState<string | null>(null)
   const [previewText, setPreviewText] = useState<string | null>(null)
   const [previewBlobUrl, setPreviewBlobUrl] = useState<string | null>(null)
-  const [downloadUrl, setDownloadUrl] = useState<string | null>(null)
-  const [viewerUrl, setViewerUrl] = useState<string | null>(null)
+  const [officeViewerUrl, setOfficeViewerUrl] = useState<string | null>(null)
+  const [downloadError, setDownloadError] = useState<string | null>(null)
   const [viewMode, setViewMode] = useState<'preview' | 'code'>('preview')
   const [copied, setCopied] = useState(false)
 
   const fetchList = useCallback(() => {
+    const reqId = ++listReqIdRef.current
     if (!apiClient || !conversationId) {
       setArtifacts([])
       setSelectedId(null)
+      setLoading(false)
+      setError(null)
       return
     }
     setLoading(true)
     setError(null)
     void listArtifacts(apiClient, conversationId)
       .then((list) => {
+        if (listReqIdRef.current !== reqId) return
         setArtifacts(list)
         setSelectedId((prev) => (prev && list.some((a) => a.id === prev) ? prev : null))
       })
       .catch((err: unknown) => {
+        if (listReqIdRef.current !== reqId) return
         setError(err instanceof Error ? err.message : 'Failed to load artifacts')
       })
-      .finally(() => setLoading(false))
+      .finally(() => {
+        if (listReqIdRef.current === reqId) setLoading(false)
+      })
   }, [apiClient, conversationId])
 
   useEffect(() => {
@@ -127,44 +170,55 @@ export function ArtifactsPanel({
     if (!apiClient || !conversationId || !selected || !previewKind) {
       setPreviewText(null)
       setPreviewBlobUrl(null)
-      setDownloadUrl(null)
-      setViewerUrl(null)
+      setOfficeViewerUrl(null)
       setPreviewError(null)
+      setDownloadError(null)
       return
     }
 
     let cancelled = false
     let createdBlobUrl: string | null = null
+    const ac = new AbortController()
     setPreviewLoading(true)
     setPreviewError(null)
+    setDownloadError(null)
     setPreviewText(null)
     setPreviewBlobUrl(null)
+    setOfficeViewerUrl(null)
     setViewMode('preview')
 
     void (async () => {
       try {
-        const token = await requestPreviewToken(
-          apiClient,
-          conversationId,
-          selected.id,
-          selected.version,
-        )
-        if (cancelled) return
-        const resolvedDownload = resolveServerMediaUrl(token.download_url, baseUrl)
-        const resolvedViewer = resolveServerMediaUrl(token.viewer_url, baseUrl)
-        setDownloadUrl(resolvedDownload)
-        setViewerUrl(resolvedViewer)
-
-        if (!resolvedDownload || previewKind === 'other') {
+        if (previewKind === 'office') {
+          const token = await requestPreviewToken(
+            apiClient,
+            conversationId,
+            selected.id,
+            selected.version,
+          )
+          if (cancelled) return
+          setOfficeViewerUrl(resolveServerMediaUrl(token.viewer_url, baseUrl))
           return
         }
 
-        const headers =
-          needsAuthenticatedFetch(resolvedDownload, baseUrl) &&
-          typeof apiClient.getRequestHeaders === 'function'
-            ? await apiClient.getRequestHeaders('GET')
-            : {}
-        const res = await fetch(resolvedDownload, { headers })
+        if (previewKind === 'other') {
+          return
+        }
+
+        const previewPath = buildArtifactPreviewPath(conversationId, selected)
+        let res = await apiClient.fetchRaw(previewPath, {
+          method: 'GET',
+          cache: 'no-store',
+          signal: ac.signal,
+        })
+        if (!res.ok) {
+          const dlPath = buildArtifactDownloadPath(conversationId, selected)
+          res = await apiClient.fetchRaw(dlPath, {
+            method: 'GET',
+            cache: 'no-store',
+            signal: ac.signal,
+          })
+        }
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
         if (cancelled) return
 
@@ -179,7 +233,7 @@ export function ArtifactsPanel({
           setPreviewText(text)
         }
       } catch (err) {
-        if (!cancelled) {
+        if (!cancelled && (err as Error).name !== 'AbortError') {
           setPreviewError(err instanceof Error ? err.message : 'Failed to load preview')
         }
       } finally {
@@ -189,20 +243,17 @@ export function ArtifactsPanel({
 
     return () => {
       cancelled = true
+      ac.abort()
       if (createdBlobUrl) URL.revokeObjectURL(createdBlobUrl)
     }
   }, [apiClient, baseUrl, conversationId, selected, previewKind])
 
   const handleDownload = async () => {
-    if (!selected || !downloadUrl) return
+    if (!apiClient || !conversationId || !selected) return
+    setDownloadError(null)
     try {
-      const headers =
-        apiClient &&
-        needsAuthenticatedFetch(downloadUrl, baseUrl) &&
-        typeof apiClient.getRequestHeaders === 'function'
-          ? await apiClient.getRequestHeaders('GET')
-          : {}
-      const res = await fetch(downloadUrl, { headers })
+      const dlPath = buildArtifactDownloadPath(conversationId, selected)
+      const res = await apiClient.fetchRaw(dlPath, { method: 'GET', cache: 'no-store' })
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const blob = await res.blob()
       const objectUrl = URL.createObjectURL(blob)
@@ -213,8 +264,8 @@ export function ArtifactsPanel({
       link.click()
       link.remove()
       window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000)
-    } catch {
-      onOpenExternalUrl(downloadUrl)
+    } catch (err) {
+      setDownloadError(err instanceof Error ? err.message : 'Download failed')
     }
   }
 
@@ -281,21 +332,19 @@ export function ArtifactsPanel({
                 )}
               </button>
             )}
-            {downloadUrl && (
+            <button
+              type="button"
+              onClick={() => void handleDownload()}
+              title="Download"
+              className="grid size-6 place-items-center rounded border border-border text-muted-foreground hover:bg-muted hover:text-foreground"
+            >
+              <Download className="size-3.5" />
+            </button>
+            {officeViewerUrl && (
               <button
                 type="button"
-                onClick={() => void handleDownload()}
-                title="Download"
-                className="grid size-6 place-items-center rounded border border-border text-muted-foreground hover:bg-muted hover:text-foreground"
-              >
-                <Download className="size-3.5" />
-              </button>
-            )}
-            {viewerUrl && (
-              <button
-                type="button"
-                onClick={() => onOpenExternalUrl(viewerUrl)}
-                title="Open in browser"
+                onClick={() => onOpenExternalUrl(officeViewerUrl)}
+                title="Open Office preview in browser"
                 className="grid size-6 place-items-center rounded border border-border text-muted-foreground hover:bg-muted hover:text-foreground"
               >
                 <ExternalLink className="size-3.5" />
@@ -303,6 +352,12 @@ export function ArtifactsPanel({
             )}
           </div>
         </div>
+
+        {downloadError && (
+          <div className="rounded-md border border-destructive/40 bg-destructive/5 px-2.5 py-1.5 text-destructive">
+            {downloadError}
+          </div>
+        )}
 
         <div className="min-h-0 flex-1 overflow-auto">
           {previewLoading ? (
@@ -326,12 +381,17 @@ export function ArtifactsPanel({
             <iframe
               title={selected.name}
               sandbox="allow-scripts"
-              srcDoc={previewText}
+              srcDoc={wrapSandboxedHtml(previewText)}
               className="h-[480px] w-full rounded-md border border-border bg-white"
             />
           ) : previewKind === 'markdown' && previewText != null && viewMode === 'preview' ? (
             <div className="rounded-md border border-border bg-card p-3">
-              <MarkdownContent content={previewText} onOpenExternal={onOpenExternalUrl} />
+              <MarkdownContent
+                content={previewText}
+                onOpenExternal={onOpenExternalUrl}
+                baseUrl={baseUrl}
+                apiClient={apiClient}
+              />
             </div>
           ) : previewText != null ? (
             <pre className="overflow-auto rounded-md border border-border bg-card p-3 font-mono text-[11px] leading-relaxed text-foreground">
@@ -343,7 +403,7 @@ export function ArtifactsPanel({
               <p className="text-[11px] text-muted-foreground">
                 {selected.mime_type || selected.artifact_type} · v{selected.version}
               </p>
-              {downloadUrl && (
+              <div className="flex items-center justify-center gap-2 pt-1">
                 <button
                   type="button"
                   onClick={() => void handleDownload()}
@@ -352,7 +412,17 @@ export function ArtifactsPanel({
                   <Download className="size-3.5" />
                   <span>Download file</span>
                 </button>
-              )}
+                {officeViewerUrl && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenExternalUrl(officeViewerUrl)}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-border px-3 py-1.5 text-xs font-medium text-foreground hover:bg-muted"
+                  >
+                    <ExternalLink className="size-3.5" />
+                    <span>Open Preview</span>
+                  </button>
+                )}
+              </div>
             </div>
           )}
         </div>

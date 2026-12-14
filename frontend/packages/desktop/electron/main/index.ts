@@ -169,23 +169,30 @@ async function bootstrap(): Promise<void> {
   const policy = new PolicyEngine({ dataDir })
 
   let emitBridgeState = () => {}
-  const pendingLocalApprovals = new Map<string, (decision: LocalApprovalDecision) => void>()
+  const pendingLocalApprovals = new Map<
+    string,
+    { payload: LocalApprovalRequest; resolve: (decision: LocalApprovalDecision) => void }
+  >()
   let approvalSeq = 0
 
   const resolveAllPendingApprovalsAsDeny = () => {
-    for (const [id, resolve] of pendingLocalApprovals.entries()) {
+    for (const [id, entry] of pendingLocalApprovals.entries()) {
       pendingLocalApprovals.delete(id)
-      resolve('deny')
+      entry.resolve('deny')
     }
   }
+
+  ipcMain.handle('cubeplex:bridge:get-pending-approvals', () =>
+    Array.from(pendingLocalApprovals.values()).map((entry) => entry.payload),
+  )
 
   ipcMain.handle(
     'cubeplex:bridge:approval-respond',
     (_ev, requestId: string, decision: LocalApprovalDecision) => {
-      const resolver = pendingLocalApprovals.get(requestId)
-      if (resolver) {
+      const entry = pendingLocalApprovals.get(requestId)
+      if (entry) {
         pendingLocalApprovals.delete(requestId)
-        resolver(decision)
+        entry.resolve(decision)
       }
     },
   )
@@ -201,7 +208,11 @@ async function bootstrap(): Promise<void> {
     const allowTrustL1 = req.riskLevel === 'L1' && policy.getApprovalMode() === 'ask'
     let decision: LocalApprovalDecision = 'deny'
 
-    if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()) {
+    if (
+      mainWindow &&
+      !mainWindow.isDestroyed() &&
+      (mainWindow.isVisible() || mainWindow.isMinimized())
+    ) {
       const requestId = `local-approval-${++approvalSeq}-${Date.now()}`
       const payload: LocalApprovalRequest = {
         requestId,
@@ -213,9 +224,11 @@ async function bootstrap(): Promise<void> {
         allowTrustL1,
       }
       decision = await new Promise<LocalApprovalDecision>((resolve) => {
-        pendingLocalApprovals.set(requestId, resolve)
+        pendingLocalApprovals.set(requestId, { payload, resolve })
         sendToWindow('cubeplex:bridge:approval-request', payload)
         if (mainWindow && !mainWindow.isDestroyed()) {
+          if (mainWindow.isMinimized()) mainWindow.restore()
+          mainWindow.show()
           mainWindow.focus()
         }
       })
@@ -509,21 +522,23 @@ async function bootstrap(): Promise<void> {
   const allowedOrigin = devServerUrl ? new URL(devServerUrl).origin : null
   const allowedFileUrl = pathToFileURL(distIndexPath).href
 
-  if (allowedOrigin) {
-    const cspHeader = buildContentSecurityPolicy(allowedOrigin)
-    session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
-      if (details.url.startsWith(allowedOrigin)) {
-        callback({
-          responseHeaders: {
-            ...details.responseHeaders,
-            'Content-Security-Policy': [cspHeader],
-          },
-        })
-        return
-      }
-      callback({ responseHeaders: details.responseHeaders })
-    })
-  }
+  const cspHeader = buildContentSecurityPolicy(allowedOrigin)
+  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    const cleanUrl = details.url.split('#')[0].split('?')[0]
+    const matchesApp = allowedOrigin
+      ? details.url.startsWith(allowedOrigin)
+      : cleanUrl === allowedFileUrl
+    if (matchesApp) {
+      callback({
+        responseHeaders: {
+          ...details.responseHeaders,
+          'Content-Security-Policy': [cspHeader],
+        },
+      })
+      return
+    }
+    callback({ responseHeaders: details.responseHeaders })
+  })
 
   const isAllowedAppNavigation = (targetUrl: string): boolean => {
     try {
@@ -571,9 +586,24 @@ async function bootstrap(): Promise<void> {
       }
     })
 
+    mainWindow.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
+      if (isMainFrame && !isInPlace) {
+        resolveAllPendingApprovalsAsDeny()
+      }
+    })
+
+    mainWindow.webContents.on('render-process-gone', () => {
+      resolveAllPendingApprovalsAsDeny()
+    })
+
+    mainWindow.on('hide', () => {
+      resolveAllPendingApprovalsAsDeny()
+    })
+
     mainWindow.on('close', (event) => {
       if (!isQuitting && settings.hideToTrayOnClose) {
         event.preventDefault()
+        resolveAllPendingApprovalsAsDeny()
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.hide()
         }

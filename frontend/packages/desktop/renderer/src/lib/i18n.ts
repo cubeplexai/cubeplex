@@ -92,7 +92,9 @@ export function t(locale: DesktopLocale, key: MessageKey): string {
   return MESSAGES[locale]?.[key] ?? MESSAGES.en[key]
 }
 
-export function isOrgAdmin(user: MeResult | null | undefined): boolean {
+export function isOrgAdmin(user: MeResult | null | undefined, orgId?: string | null): boolean {
   if (!user?.org_memberships || !Array.isArray(user.org_memberships)) return false
-  return user.org_memberships.some((m) => m.role === 'owner' || m.role === 'admin')
+  return user.org_memberships.some(
+    (m) => (m.role === 'owner' || m.role === 'admin') && (!orgId || m.org_id === orgId),
+  )
 }

@@ -1,3 +1,5 @@
+import type { ApiClient } from '@cubeplex/core'
+
 export type AvatarStyle = 'glyphs' | 'notionists' | 'micah' | 'open-peeps' | 'bottts'
 
 const VALID_STYLES = new Set<AvatarStyle>(['glyphs', 'notionists', 'micah', 'open-peeps', 'bottts'])
@@ -60,4 +62,29 @@ export function needsAuthenticatedFetch(
   } catch {
     return false
   }
+}
+
+/**
+ * Fetch a same-origin `/api/...` media resource via `apiClient.fetchRaw` so
+ * Bearer auth, single-flight 401 refresh, retry, and `credentials: 'omit'` apply.
+ */
+export async function fetchAuthenticatedMedia(
+  apiClient: ApiClient | null | undefined,
+  resolvedUrl: string,
+  baseUrl: string | null | undefined,
+  signal?: AbortSignal,
+): Promise<Response> {
+  if (
+    apiClient &&
+    needsAuthenticatedFetch(resolvedUrl, baseUrl) &&
+    typeof apiClient.fetchRaw === 'function'
+  ) {
+    const parsed = new URL(resolvedUrl)
+    return apiClient.fetchRaw(
+      `${parsed.pathname}${parsed.search}`,
+      { method: 'GET', cache: 'no-store', signal },
+      { skipWorkspaceRewrite: true },
+    )
+  }
+  return fetch(resolvedUrl, { credentials: 'omit', signal })
 }

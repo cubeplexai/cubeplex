@@ -118,6 +118,7 @@ export interface CubeplexDesktopBridge {
     openPrivacySettings(pane: 'accessibility' | 'screen'): Promise<void>
     onStateChanged(cb: (snapshot: BridgeStateSnapshot) => void): () => void
     onLocalApprovalRequest(cb: (req: LocalApprovalRequest) => void): () => void
+    getPendingLocalApprovals(): Promise<LocalApprovalRequest[]>
     respondLocalApproval(requestId: string, decision: LocalApprovalDecision): Promise<void>
   }
   settings: {
