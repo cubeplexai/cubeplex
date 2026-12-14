@@ -69,8 +69,8 @@ class UserEventBus:
         ):
             return
         pubsub = self._redis.pubsub()
-        await pubsub.subscribe(self._channel)
         self._pubsub = pubsub
+        await pubsub.subscribe(self._channel)
         self._listener_task = asyncio.create_task(
             self._listen_loop(pubsub), name="user-event-bus-listener"
         )
@@ -98,19 +98,19 @@ class UserEventBus:
             return
         with contextlib.suppress(RuntimeError):
             self._listener_task = asyncio.create_task(
-                self._lazy_listen(), name="user-event-bus-listener"
+                self._listen_loop(None), name="user-event-bus-listener"
             )
 
-    async def _lazy_listen(self) -> None:
-        assert self._redis is not None
-        pubsub = self._redis.pubsub()
-        await pubsub.subscribe(self._channel)
-        self._pubsub = pubsub
-        await self._listen_loop(pubsub)
-
-    async def _listen_loop(self, pubsub: PubSub) -> None:
+    async def _listen_loop(self, initial_pubsub: PubSub | None) -> None:
+        pubsub = initial_pubsub
         while True:
             try:
+                if pubsub is None:
+                    if self._redis is None:
+                        return
+                    pubsub = self._redis.pubsub()
+                    self._pubsub = pubsub
+                    await pubsub.subscribe(self._channel)
                 async for msg in pubsub.listen():
                     if msg.get("type") != "message":
                         continue
@@ -132,14 +132,12 @@ class UserEventBus:
                 logger.opt(exception=True).warning(
                     "[UserEventBus] pubsub listener error; reconnecting in 1s"
                 )
-                with contextlib.suppress(Exception):
-                    await pubsub.aclose()  # type: ignore[no-untyped-call]
+                if pubsub is not None:
+                    with contextlib.suppress(Exception):
+                        await pubsub.aclose()  # type: ignore[no-untyped-call]
+                    pubsub = None
+                    self._pubsub = None
                 await asyncio.sleep(1.0)
-                if self._redis is None:
-                    return
-                pubsub = self._redis.pubsub()
-                await pubsub.subscribe(self._channel)
-                self._pubsub = pubsub
 
     def _deliver_local(self, event: UserEventDTO) -> None:
         queues = list(self._subscribers.get(event.user_id, ()))

@@ -124,6 +124,7 @@ class _AttemptRecord:
     error_message: str | None = None
     updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     qr_ready_event: asyncio.Event = field(default_factory=asyncio.Event)
+    persist_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     task: asyncio.Task[None] | None = None
 
     def snapshot(self) -> FeishuQrSnapshot:
@@ -166,6 +167,7 @@ class FeishuQrRegistrationManager:
         self._key_prefix = key_prefix
         self._cancel_channel = f"{key_prefix}:feishu_qr_cancel"
         self._attempts: dict[str, _AttemptRecord] = {}
+        self._persist_tasks: set[asyncio.Task[None]] = set()
         self._cancel_listener_task: asyncio.Task[None] | None = None
         self._cancel_pubsub: PubSub | None = None
 
@@ -210,39 +212,52 @@ class FeishuQrRegistrationManager:
             error_message=data.get("error_message"),
         )
 
+    async def _clear_active_key_if_owner(
+        self, org_id: str, workspace_id: str, user_id: str, attempt_id: str
+    ) -> None:
+        if self._redis is None:
+            return
+        active_key = self._active_key(org_id, workspace_id, user_id)
+        cur = await self._redis.get(active_key)
+        if cur is not None:
+            cur_str = cur.decode() if isinstance(cur, bytes) else str(cur)
+            if cur_str == attempt_id:
+                await self._redis.delete(active_key)
+
     async def _persist_record(self, rec: _AttemptRecord) -> None:
         if self._redis is None:
             return
-        ttl = (
-            1200
-            if rec.state in _ACTIVE_STATES
-            else max(60, int(_TERMINAL_RETENTION.total_seconds()))
-        )
-        try:
-            await self._redis.set(
-                self._attempt_key(rec.attempt_id),
-                self._serialize_record(rec),
-                ex=ttl,
+        async with rec.persist_lock:
+            ttl = (
+                1200
+                if rec.state in _ACTIVE_STATES
+                else max(60, int(_TERMINAL_RETENTION.total_seconds()))
             )
-            active_key = self._active_key(rec.org_id, rec.workspace_id, rec.user_id)
-            if rec.state in _ACTIVE_STATES:
-                await self._redis.set(active_key, rec.attempt_id, ex=ttl)
-            else:
-                cur = await self._redis.get(active_key)
-                if cur is not None:
-                    cur_str = cur.decode() if isinstance(cur, bytes) else str(cur)
-                    if cur_str == rec.attempt_id:
-                        await self._redis.delete(active_key)
-        except Exception:
-            logger.opt(exception=True).warning(
-                "[FeishuQR] failed to persist attempt {} to Redis", rec.attempt_id
-            )
+            try:
+                await self._redis.set(
+                    self._attempt_key(rec.attempt_id),
+                    self._serialize_record(rec),
+                    ex=ttl,
+                )
+                active_key = self._active_key(rec.org_id, rec.workspace_id, rec.user_id)
+                if rec.state in _ACTIVE_STATES:
+                    await self._redis.set(active_key, rec.attempt_id, ex=ttl)
+                else:
+                    await self._clear_active_key_if_owner(
+                        rec.org_id, rec.workspace_id, rec.user_id, rec.attempt_id
+                    )
+            except Exception:
+                logger.opt(exception=True).warning(
+                    "[FeishuQR] failed to persist attempt {} to Redis", rec.attempt_id
+                )
 
     def _persist_bg(self, rec: _AttemptRecord) -> None:
         if self._redis is None:
             return
         with contextlib.suppress(RuntimeError):
-            asyncio.create_task(self._persist_record(rec))
+            t = asyncio.create_task(self._persist_record(rec))
+            self._persist_tasks.add(t)
+            t.add_done_callback(self._persist_tasks.discard)
 
     def _ensure_cancel_listener(self) -> None:
         if self._redis is None:
@@ -255,31 +270,43 @@ class FeishuQrRegistrationManager:
             )
 
     async def _listen_cancellations(self) -> None:
-        assert self._redis is not None
-        pubsub = self._redis.pubsub()
-        await pubsub.subscribe(self._cancel_channel)
-        self._cancel_pubsub = pubsub
-        try:
-            async for msg in pubsub.listen():
-                if msg.get("type") != "message":
-                    continue
-                data = msg.get("data")
-                if not data:
-                    continue
-                attempt_id = data.decode() if isinstance(data, bytes) else str(data)
-                rec = self._attempts.get(attempt_id)
-                if rec is not None and rec.state in _ACTIVE_STATES and rec.state != "connecting":
-                    self._cancel_record(rec, datetime.now(UTC))
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.opt(exception=True).warning("[FeishuQR] cancel pubsub listener stopped")
-        finally:
-            with contextlib.suppress(Exception):
-                await pubsub.unsubscribe(self._cancel_channel)
-            with contextlib.suppress(Exception):
-                await pubsub.aclose()  # type: ignore[no-untyped-call]
-            self._cancel_pubsub = None
+        while True:
+            if self._redis is None:
+                return
+            pubsub: PubSub | None = None
+            try:
+                pubsub = self._redis.pubsub()
+                self._cancel_pubsub = pubsub
+                await pubsub.subscribe(self._cancel_channel)
+                async for msg in pubsub.listen():
+                    if msg.get("type") != "message":
+                        continue
+                    data = msg.get("data")
+                    if not data:
+                        continue
+                    attempt_id = data.decode() if isinstance(data, bytes) else str(data)
+                    rec = self._attempts.get(attempt_id)
+                    if (
+                        rec is not None
+                        and rec.state in _ACTIVE_STATES
+                        and rec.state != "connecting"
+                    ):
+                        self._cancel_record(rec, datetime.now(UTC))
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.opt(exception=True).warning(
+                    "[FeishuQR] cancel pubsub listener error; reconnecting in 1s"
+                )
+                await asyncio.sleep(1.0)
+            finally:
+                if pubsub is not None:
+                    with contextlib.suppress(Exception):
+                        await pubsub.unsubscribe(self._cancel_channel)
+                    with contextlib.suppress(Exception):
+                        await pubsub.aclose()  # type: ignore[no-untyped-call]
+                self._cancel_pubsub = None
 
     def _prune(self, now: datetime) -> None:
         cutoff = now - _TERMINAL_RETENTION
@@ -488,7 +515,7 @@ class FeishuQrRegistrationManager:
                 json.dumps(data),
                 ex=max(60, int(_TERMINAL_RETENTION.total_seconds())),
             )
-            await self._redis.delete(self._active_key(org_id, workspace_id, user_id))
+            await self._clear_active_key_if_owner(org_id, workspace_id, user_id, attempt_id)
             await self._redis.publish(self._cancel_channel, attempt_id)
         return self._snapshot_from_dict(data)
 
@@ -502,6 +529,8 @@ class FeishuQrRegistrationManager:
                 tasks.append(rec.task)
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        if self._persist_tasks:
+            await asyncio.gather(*list(self._persist_tasks), return_exceptions=True)
         listener = self._cancel_listener_task
         self._cancel_listener_task = None
         if listener is not None and not listener.done():
