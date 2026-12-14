@@ -35,7 +35,7 @@ export function AssistantMessageContainer({
         <div className={cn(ASSISTANT_CONTENT_MAX_CLASS, 'space-y-2', contentClassName)}>
           {children}
           {meta && (
-            <div className="flex flex-wrap items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+            <div className="flex flex-wrap items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 has-[[aria-expanded=true]]:opacity-100">
               {meta}
             </div>
           )}

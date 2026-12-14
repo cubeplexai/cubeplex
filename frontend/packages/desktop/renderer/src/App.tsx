@@ -1393,13 +1393,18 @@ export function App() {
       if (!apiClient || !activeConversationId) return
       try {
         const forked = await forkConversation(apiClient, activeConversationId, runId)
+        abortActiveStream()
+        clearConversationTransientState()
+        setMessages([])
+        setOldestSeq(null)
+        setHasOlderMessages(false)
         setConversations((prev) => [forked, ...prev.filter((c) => c.id !== forked.id)])
         setActiveConversationId(forked.id)
       } catch (err) {
         setStreamError(err instanceof Error ? err.message : 'Failed to fork conversation')
       }
     },
-    [apiClient, activeConversationId],
+    [apiClient, activeConversationId, abortActiveStream, clearConversationTransientState],
   )
 
   const handleRenameTopic = useCallback(

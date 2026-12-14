@@ -543,6 +543,13 @@ export function ChatWorkbench({
     [messages, isStreaming],
   )
 
+  const lastAssistantIdx = useMemo(() => {
+    for (let i = displayRows.length - 1; i >= 0; i--) {
+      if (displayRows[i].kind === 'assistant-turn') return i
+    }
+    return -1
+  }, [displayRows])
+
   const triggerLoadEarlier = useCallback(() => {
     if (!hasOlderMessages || loadingOlderMessages || loadingMessages) return
     const scroller = scrollerRef.current
@@ -788,8 +795,7 @@ export function ChatWorkbench({
                     {t(locale, 'readyPrompt')}
                   </p>
                   <p className="mt-1.5 mb-6 text-xs text-muted-foreground">
-                    Choose {platform === 'windows' ? 'This PC' : 'This Mac'} or Cloud Sandbox per
-                    turn in the composer bar below.
+                    {t(locale, platform === 'windows' ? 'readySubtitleWin' : 'readySubtitleMac')}
                   </p>
                   <PromptCardGrid
                     items={promptCards}
@@ -803,7 +809,9 @@ export function ChatWorkbench({
                 displayRows.map((row, idx) => {
                   const isLast = idx === displayRows.length - 1
                   if (row.kind === 'compaction') {
-                    return <CompactionMarker key={row.message.id || `compact-${idx}`} />
+                    return (
+                      <CompactionMarker key={row.message.id || `compact-${idx}`} locale={locale} />
+                    )
                   }
                   if (row.kind === 'background-task') {
                     return (
@@ -854,6 +862,7 @@ export function ChatWorkbench({
                     row.messages
                       .map((m) => turnIdByMessage.get(m.id))
                       .find((id): id is string => Boolean(id)) ?? undefined
+                  const isLastAssistant = idx === lastAssistantIdx
                   const isAssistantStreaming = isStreaming && isLast
                   const hasVisibleAssistantBlock =
                     msg.content.some(
@@ -876,7 +885,7 @@ export function ChatWorkbench({
                             timestamp={msg.timestamp}
                             modelId={msg.model_id}
                             contextTokens={
-                              isLast
+                              isLastAssistant
                                 ? (usageSummary?.context_tokens ??
                                   (usageSummary?.turn
                                     ? usageSummary.turn.input_tokens +
@@ -884,18 +893,20 @@ export function ChatWorkbench({
                                     : null))
                                 : null
                             }
-                            contextWindow={isLast ? (usageSummary?.context_window ?? null) : null}
+                            contextWindow={
+                              isLastAssistant ? (usageSummary?.context_window ?? null) : null
+                            }
                             runId={msg.run_id}
                             workspaceId={workspaceId}
                             conversationId={conversationId}
                             apiClient={apiClient}
                             baseUrl={baseUrl}
-                            showMemory={isLast}
+                            showMemory={isLastAssistant}
                             onForkRun={onForkRun}
                             onOpenExternalUrl={onOpenExternalUrl}
                             locale={locale}
                             extra={
-                              isLast ? (
+                              isLastAssistant ? (
                                 <TokenUsageBar usage={usageSummary} locale={locale} />
                               ) : undefined
                             }

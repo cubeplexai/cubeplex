@@ -43,10 +43,8 @@ export {
 export {
   MetaContextUsageMeter,
   MetaCopyButton,
-  MetaModelChip,
   MetaTimeChip,
   type MetaContextUsageMeterProps,
   type MetaCopyButtonProps,
-  type MetaModelChipProps,
   type MetaTimeChipProps,
 } from './chat/MessageMeta'

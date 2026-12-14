@@ -193,6 +193,7 @@ export function RunInfoChip({
             <MetaContextUsageMeter
               used={contextTokens}
               window={contextWindow}
+              label={t('contextWindowLabel')}
               className="px-0 py-0 text-[11px]"
             />
           </div>

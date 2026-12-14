@@ -72,25 +72,6 @@ export function MetaCopyButton({ content, labels, className }: MetaCopyButtonPro
   )
 }
 
-export interface MetaModelChipProps {
-  modelId?: string | null
-  className?: string
-}
-
-export function MetaModelChip({ modelId, className }: MetaModelChipProps) {
-  if (!modelId) return null
-  return (
-    <span
-      className={cn(
-        'inline-flex items-center rounded-md px-2 py-1 text-xs font-mono text-muted-foreground/80',
-        className,
-      )}
-    >
-      {modelId}
-    </span>
-  )
-}
-
 function formatCompactTokens(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`
@@ -100,12 +81,15 @@ function formatCompactTokens(n: number): string {
 export interface MetaContextUsageMeterProps {
   used: number | null | undefined
   window: number | null | undefined
+  /** Optional localized prefix for the tooltip (defaults to "Context"). */
+  label?: string
   className?: string
 }
 
 export function MetaContextUsageMeter({
   used,
   window: contextWindow,
+  label = 'Context',
   className,
 }: MetaContextUsageMeterProps) {
   if (used == null || used <= 0 || contextWindow == null || contextWindow <= 0) return null
@@ -114,7 +98,7 @@ export function MetaContextUsageMeter({
 
   return (
     <span
-      title={`Context: ${formatCompactTokens(used)} / ${formatCompactTokens(contextWindow)} (${pct}%)`}
+      title={`${label}: ${formatCompactTokens(used)} / ${formatCompactTokens(contextWindow)} (${pct}%)`}
       className={cn(
         'inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs text-muted-foreground/80',
         className,

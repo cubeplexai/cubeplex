@@ -160,13 +160,13 @@ export function MessageAttachments({
   )
 }
 
-export function CompactionMarker() {
+export function CompactionMarker({ locale = 'en' }: { locale?: DesktopLocale }) {
   return (
     <div className="my-3 flex items-center gap-3 text-[11px] text-muted-foreground">
       <div className="h-px flex-1 bg-border" />
       <span className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/50 px-2.5 py-0.5">
         <Scissors className="size-3" />
-        <span>Context compacted</span>
+        <span>{t(locale, 'contextCompacted')}</span>
       </span>
       <div className="h-px flex-1 bg-border" />
     </div>
@@ -461,6 +461,7 @@ function DesktopRunInfoChip({
               <MetaContextUsageMeter
                 used={contextTokens}
                 window={contextWindow}
+                label={t(locale, 'contextWindow')}
                 className="px-0 py-0 text-[11px]"
               />
             </div>
