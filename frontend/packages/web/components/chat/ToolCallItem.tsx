@@ -3,12 +3,12 @@
 import { useEffect, useRef, useState, memo } from 'react'
 import type { MCPToolIcon, NestedStep, PendingConfirm, ToolCallRef } from '@cubeplex/core'
 import { humanizeToolName, nestedStepsFromDetails, splitToolName } from '@cubeplex/core'
-import { Check, Loader2, Plug } from 'lucide-react'
+import { Plug } from 'lucide-react'
+import { ToolCallRow, formatDuration } from '@cubeplex/ui'
 import { getToolIcon, getParamSummary } from '@/lib/toolIcons'
 import { useMcpToolRegistryStore, useToolDetailStore } from '@cubeplex/core'
 import { useNowSeconds } from '@/hooks/useNowSeconds'
 import { SandboxConfirmCard } from './SandboxConfirmCard'
-import { cn } from '@/lib/utils'
 
 /** Pick the best renderable icon src: prefer per-tool over server icon;
  * prefer cached_src (offline data URI) over remote src. Theme matching is
@@ -66,16 +66,6 @@ function nestedStepsOf(
 ): NestedStep[] {
   if (toolResult?.nestedSteps && toolResult.nestedSteps.length > 0) return toolResult.nestedSteps
   return nestedStepsFromDetails(toolResult?.details) ?? []
-}
-
-function formatDuration(ms: number): string {
-  if (ms < 0) return '0s'
-  if (ms < 1000) return `${(ms / 1000).toFixed(1)}s`
-  const seconds = Math.round(ms / 1000)
-  if (seconds < 60) return `${seconds}s`
-  const m = Math.floor(seconds / 60)
-  const s = seconds % 60
-  return s > 0 ? `${m}m${s}s` : `${m}m`
 }
 
 /**
@@ -150,66 +140,41 @@ export const ToolCallItem = memo(function ToolCallItem({
     )
   }
 
+  const icon = visibleMcpIconSrc ? (
+    // eslint-disable-next-line @next/next/no-img-element
+    <img
+      src={visibleMcpIconSrc}
+      alt=""
+      className="size-4 shrink-0 rounded-[4px] object-contain opacity-90"
+      onError={() => setMcpIconFailed(true)}
+    />
+  ) : mcpEntry ? (
+    <Plug className="size-3.5 shrink-0 opacity-70" />
+  ) : (
+    <FallbackIcon className="size-3.5 shrink-0 opacity-70" />
+  )
+
+  const status = pendingConfirm ? 'idle' : isPending ? 'pending' : toolResult ? 'success' : 'idle'
+  const durationLabel = pendingConfirm
+    ? null
+    : isPending
+      ? formatDuration(elapsed)
+      : toolResult && Number.isFinite(duration) && duration >= 0
+        ? formatDuration(duration)
+        : null
+
   return (
-    <div>
-      <button
-        type="button"
-        onClick={canOpen ? handleViewInPanel : undefined}
-        disabled={!canOpen}
-        title={labelTooltip}
-        className={cn(
-          'group flex w-full max-w-full items-center gap-2 rounded-lg border border-transparent px-2 py-1',
-          'text-left text-[12px] leading-5 transition-colors',
-          canOpen
-            ? 'cursor-pointer text-muted-foreground hover:border-border/60 hover:bg-muted/55 hover:text-foreground'
-            : 'cursor-default text-muted-foreground',
-        )}
-      >
-        {visibleMcpIconSrc ? (
-          // eslint-disable-next-line @next/next/no-img-element
-          <img
-            src={visibleMcpIconSrc}
-            alt=""
-            className="size-4 shrink-0 rounded-[4px] object-contain opacity-90"
-            onError={() => setMcpIconFailed(true)}
-          />
-        ) : mcpEntry ? (
-          <Plug className="size-3.5 shrink-0 opacity-70" />
-        ) : (
-          <FallbackIcon className="size-3.5 shrink-0 opacity-70" />
-        )}
-
-        <span className="min-w-0 flex-1 truncate">
-          {isMcpTool && serverName && !hasMcpLogo && (
-            <span className="mr-1.5 text-[10px] font-medium uppercase tracking-[0.08em] text-muted-foreground/60">
-              {serverName}
-            </span>
-          )}
-          <span className={cn('font-medium', isPending ? 'text-foreground' : 'text-foreground/90')}>
-            {displayName}
-          </span>
-          {summary && <span className="ml-2 text-muted-foreground/70">{summary}</span>}
-        </span>
-
-        <span className="ml-auto flex shrink-0 items-center gap-1 tabular-nums text-[11px] text-muted-foreground/70">
-          {pendingConfirm ? null : isPending ? (
-            <>
-              <Loader2 className="size-3 animate-spin opacity-70" />
-              <span>{formatDuration(elapsed)}</span>
-            </>
-          ) : toolResult ? (
-            <>
-              <Check className="size-3 text-success-fg" strokeWidth={2.5} />
-              {/* Always show completed duration (incl. sub-500ms). The old
-                  `>= 500` gate made fast tools flash a live clock then lose
-                  the number the moment the result landed. */}
-              {Number.isFinite(duration) && duration >= 0 && (
-                <span>{formatDuration(duration)}</span>
-              )}
-            </>
-          ) : null}
-        </span>
-      </button>
+    <ToolCallRow
+      icon={icon}
+      serverName={isMcpTool && serverName && !hasMcpLogo ? serverName : null}
+      displayName={displayName}
+      summary={summary}
+      status={status}
+      durationLabel={durationLabel}
+      tooltip={labelTooltip}
+      interactive={canOpen}
+      onClick={handleViewInPanel}
+    >
       {nestedSteps.length > 0 && (
         <div className="mb-1 ml-7 flex flex-col gap-px border-l border-border/70 pl-2">
           {nestedSteps.map((step, index) => (
@@ -241,6 +206,6 @@ export const ToolCallItem = memo(function ToolCallItem({
           />
         </div>
       )}
-    </div>
+    </ToolCallRow>
   )
 })

@@ -1,22 +1,29 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
-  AlertCircle,
-  Brain,
-  CheckCircle2,
-  ChevronDown,
-  ChevronRight,
   ChevronUp,
   Cloud,
+  FileText,
   Laptop,
   Loader2,
   PanelRight,
-  Paperclip,
-  Send,
   Shield,
-  Sparkles,
-  Square,
+  Table2,
+  Workflow,
   Wrench,
 } from 'lucide-react'
+import {
+  AssistantMessageContainer,
+  CHAT_COLUMN_CLASS,
+  ComposerSendButton,
+  ComposerShell,
+  ComposerStopButton,
+  PromptCardGrid,
+  StreamingDots,
+  ThinkingBlock,
+  ToolCallRow,
+  UserMessageBubble,
+  type PromptCardItem,
+} from '@cubeplex/ui'
 import {
   getTextContent,
   getToolResultPreviewContent,
@@ -46,6 +53,7 @@ import {
 } from '../lib/turnNav'
 import {
   AttachmentChips,
+  DesktopComposerAddMenu,
   ModelEffortPicker,
   SlashCommandMenu,
   type PendingAttachmentItem,
@@ -112,41 +120,22 @@ interface ChatWorkbenchProps {
   onOpenExternalUrl: (url: string) => void
 }
 
-function ThinkingBlock({
-  thinking,
-  durationMs,
-  locale = 'en',
-}: {
-  thinking: string
-  durationMs?: number
-  locale?: DesktopLocale
-}) {
-  const [open, setOpen] = useState(false)
-  if (!thinking.trim()) return null
-  const seconds = durationMs != null && durationMs > 0 ? `${(durationMs / 1000).toFixed(1)}s` : null
-
-  return (
-    <div className="my-1.5 rounded-md border border-border/80 bg-muted/40 text-xs">
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        className="flex w-full items-center gap-1.5 px-2.5 py-1.5 text-left text-muted-foreground hover:text-foreground"
-      >
-        {open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
-        <Brain className="size-3.5 text-primary/80" />
-        <span className="font-medium">{t(locale, 'thoughtProcess')}</span>
-        {seconds && <span className="font-mono text-[10px] opacity-75">{seconds}</span>}
-      </button>
-      {open && (
-        <div className="border-t border-border/60 px-3 py-2 text-xs leading-relaxed text-muted-foreground whitespace-pre-wrap">
-          {thinking}
-        </div>
-      )}
-    </div>
-  )
+function summarizeToolArgs(args: Record<string, unknown> | string): string | null {
+  if (typeof args === 'string') {
+    const trimmed = args.trim()
+    return trimmed.length > 0 ? trimmed.slice(0, 80) : null
+  }
+  const preferredKeys = ['path', 'file_path', 'command', 'cmd', 'query', 'url', 'pattern', 'name']
+  for (const key of preferredKeys) {
+    const val = args[key]
+    if (typeof val === 'string' && val.trim().length > 0) {
+      return val.trim().slice(0, 80)
+    }
+  }
+  return null
 }
 
-function ToolCallPill({
+function DesktopToolCallItem({
   name,
   args,
   result,
@@ -166,40 +155,30 @@ function ToolCallPill({
         : ''
   const resultText = result ? getToolResultPreviewContent(result) : ''
   const isError = Boolean(result?.is_error)
+  const hasDetails = Boolean(formattedArgs || resultText)
+  const displayName = humanizeToolName(name) || name
+  const summary = summarizeToolArgs(args)
+  const status = running ? 'pending' : isError ? 'error' : result ? 'success' : 'idle'
 
   return (
-    <div
-      className={`my-1.5 rounded-md border text-xs ${
-        isError ? 'border-destructive/40 bg-destructive/5' : 'border-border/80 bg-muted/30'
-      }`}
+    <ToolCallRow
+      icon={<Wrench className="size-3.5 shrink-0 opacity-70" />}
+      displayName={displayName}
+      summary={summary}
+      status={status}
+      tooltip={summary ? `${displayName} — ${summary}` : displayName}
+      interactive={hasDetails}
+      expanded={hasDetails ? open : undefined}
+      onClick={hasDetails ? () => setOpen((v) => !v) : undefined}
     >
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        className="flex w-full items-center gap-1.5 px-2.5 py-1.5 text-left text-muted-foreground hover:text-foreground"
-      >
-        {open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
-        {running ? (
-          <Loader2 className="size-3 animate-spin text-primary" />
-        ) : isError ? (
-          <AlertCircle className="size-3 text-destructive" />
-        ) : result ? (
-          <CheckCircle2 className="size-3 text-emerald-500" />
-        ) : (
-          <Wrench className="size-3 text-muted-foreground" />
-        )}
-        <span className="truncate font-mono text-[11px] font-medium text-foreground/90">
-          {humanizeToolName(name) || name}
-        </span>
-      </button>
-      {open && (formattedArgs || resultText) && (
-        <div className="space-y-2 border-t border-border/60 px-3 py-2">
+      {open && hasDetails && (
+        <div className="mb-1.5 ml-6 mt-1 space-y-2 rounded-md border border-border/70 bg-sunken p-2.5">
           {formattedArgs && (
             <div>
               <div className="mb-1 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
                 Input
               </div>
-              <pre className="max-h-40 overflow-auto rounded bg-background/60 p-2 font-mono text-[11px] text-muted-foreground">
+              <pre className="max-h-40 overflow-auto rounded bg-background/70 p-2 font-mono text-[11px] text-muted-foreground">
                 {formattedArgs}
               </pre>
             </div>
@@ -209,7 +188,7 @@ function ToolCallPill({
               <div className="mb-1 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
                 {isError ? 'Error' : 'Output'}
               </div>
-              <pre className="max-h-56 overflow-auto rounded bg-background/60 p-2 font-mono text-[11px] text-foreground whitespace-pre-wrap break-words">
+              <pre className="max-h-56 overflow-auto rounded bg-background/70 p-2 font-mono text-[11px] text-foreground whitespace-pre-wrap break-words">
                 {resultText.length > 6000
                   ? `${resultText.slice(0, 6000)}\n…(truncated)`
                   : resultText}
@@ -218,7 +197,7 @@ function ToolCallPill({
           )}
         </div>
       )}
-    </div>
+    </ToolCallRow>
   )
 }
 
@@ -248,32 +227,32 @@ function AssistantBlocks({
   )
 
   if (!hasVisibleBlock) {
-    if (!isStreaming) return null
-    return (
-      <div className="flex items-center gap-1.5 py-1 text-xs text-muted-foreground">
-        <Loader2 className="size-3.5 animate-spin" />
-        <span>{t(locale, 'thinking')}</span>
-      </div>
-    )
+    return null
   }
 
   return (
-    <div className="space-y-1.5">
+    <div className="space-y-2">
       {blocks.map((block, idx) => {
         if (block.type === 'thinking') {
+          if (!block.thinking.trim() && !isStreaming) return null
+          const isThinkingStreaming = isStreaming && idx === blocks.length - 1
           return (
             <ThinkingBlock
               key={`think-${idx}`}
               thinking={block.thinking}
+              isStreaming={isThinkingStreaming}
               durationMs={block.duration_ms}
-              locale={locale}
+              labels={{
+                thinking: t(locale, 'thinking'),
+                thought: t(locale, 'thought'),
+              }}
             />
           )
         }
         if (block.type === 'tool_call') {
           const result = toolResultsById.get(block.id)
           return (
-            <ToolCallPill
+            <DesktopToolCallItem
               key={`tool-${block.id || idx}`}
               name={block.name}
               args={block.arguments}
@@ -284,7 +263,7 @@ function AssistantBlocks({
         }
         if (block.type === 'tool_call_streaming') {
           return (
-            <ToolCallPill
+            <DesktopToolCallItem
               key={`tool-stream-${block.tool_call_id || idx}`}
               name={block.name}
               args={block.args_text}
@@ -313,7 +292,7 @@ function ConversationSkeleton({ locale = 'en' }: { locale?: DesktopLocale }) {
   return (
     <div
       data-testid="conversation-loading"
-      className="mx-auto max-w-3xl space-y-5 py-4"
+      className={`${CHAT_COLUMN_CLASS} space-y-5 py-4`}
       aria-busy="true"
       aria-label="Loading conversation"
     >
@@ -531,6 +510,40 @@ export function ChatWorkbench({
     setSlashSelectedIdx(0)
   }, [conversationId])
 
+  useEffect(() => {
+    const el = textareaRef.current
+    if (!el) return
+    el.style.height = 'auto'
+    el.style.height = `${Math.min(el.scrollHeight, 180)}px`
+  }, [draft])
+
+  const promptCards: PromptCardItem[] = useMemo(
+    () => [
+      {
+        id: 'document',
+        icon: <FileText className="size-4" strokeWidth={1.75} />,
+        title: t(locale, 'promptDocTitle'),
+        description: t(locale, 'promptDocDesc'),
+        prompt: t(locale, 'promptDocText'),
+      },
+      {
+        id: 'analyze',
+        icon: <Table2 className="size-4" strokeWidth={1.75} />,
+        title: t(locale, 'promptAnalyzeTitle'),
+        description: t(locale, 'promptAnalyzeDesc'),
+        prompt: t(locale, 'promptAnalyzeText'),
+      },
+      {
+        id: 'automate',
+        icon: <Workflow className="size-4" strokeWidth={1.75} />,
+        title: t(locale, 'promptAutomateTitle'),
+        description: t(locale, 'promptAutomateDesc'),
+        prompt: t(locale, 'promptAutomateText'),
+      },
+    ],
+    [locale],
+  )
+
   const filteredSlashItems = useMemo(() => {
     if (!slashMenuOpen) return []
     const query = draft.startsWith('/') ? draft.split(/\s/)[0] : ''
@@ -622,7 +635,7 @@ export function ChatWorkbench({
           {loadingMessages ? (
             <ConversationSkeleton locale={locale} />
           ) : (
-            <div className="mx-auto max-w-3xl space-y-5">
+            <div className={`${CHAT_COLUMN_CLASS} space-y-6`}>
               {/* Earlier messages indicator / button */}
               {(hasOlderMessages || loadingOlderMessages) && (
                 <div className="flex justify-center pb-1">
@@ -645,14 +658,21 @@ export function ChatWorkbench({
               )}
 
               {visibleMessages.length === 0 ? (
-                <div className="py-20 text-center">
-                  <p className="text-base font-medium text-foreground">
+                <div className="flex flex-col items-center py-16 text-center">
+                  <p className="text-xl font-medium tracking-tight text-foreground">
                     {t(locale, 'readyPrompt')}
                   </p>
-                  <p className="mt-1 text-xs text-muted-foreground">
+                  <p className="mt-1.5 mb-6 text-xs text-muted-foreground">
                     Choose {platform === 'windows' ? 'This PC' : 'This Mac'} or Cloud Sandbox per
                     turn in the composer bar below.
                   </p>
+                  <PromptCardGrid
+                    items={promptCards}
+                    onSelect={(prompt) => {
+                      setDraft(prompt)
+                      textareaRef.current?.focus()
+                    }}
+                  />
                 </div>
               ) : (
                 visibleMessages.map((msg, idx) => {
@@ -666,58 +686,105 @@ export function ChatWorkbench({
                   const turnId = turnIdByMessage.get(msg.id)
                   const isLast = idx === visibleMessages.length - 1
                   const msgText = getTextContent(msg)
-                  return (
-                    <div
-                      key={msg.id || `msg-${idx}`}
-                      data-turn-id={turnId}
-                      className={`group/msg flex flex-col ${isUser ? 'items-end' : 'items-start'}`}
-                    >
-                      {isUser ? (
-                        <div className="max-w-[82%] rounded-xl bg-muted px-3.5 py-2.5 text-sm leading-relaxed whitespace-pre-wrap break-words text-foreground">
+
+                  if (isUser) {
+                    return (
+                      <UserMessageBubble
+                        key={msg.id || `msg-${idx}`}
+                        dataTurnId={turnId}
+                        attachments={
                           <MessageAttachments
                             attachments={msg.metadata?.attachments}
                             baseUrl={baseUrl}
                             apiClient={apiClient}
                             onOpenExternalUrl={onOpenExternalUrl}
                           />
-                          {msgText}
-                        </div>
-                      ) : (
-                        <div className="min-w-0 max-w-[92%] rounded-xl border border-border bg-card px-4 py-3 text-foreground">
-                          <AssistantBlocks
-                            blocks={msg.content}
-                            toolResultsById={toolResultsById}
-                            isStreaming={isStreaming && isLast}
-                            onOpenExternalUrl={onOpenExternalUrl}
+                        }
+                        meta={
+                          <MessageActionBar
+                            text={msgText}
+                            timestamp={msg.timestamp}
+                            align="right"
+                          />
+                        }
+                      >
+                        {msgText && (
+                          <MarkdownContent
+                            content={msgText}
+                            onOpenExternal={onOpenExternalUrl}
                             baseUrl={baseUrl}
                             apiClient={apiClient}
-                            locale={locale}
                           />
-                          <CitationsBar
-                            citations={msg.metadata?.citations}
-                            onOpenExternalUrl={onOpenExternalUrl}
+                        )}
+                      </UserMessageBubble>
+                    )
+                  }
+
+                  const isAssistantStreaming = isStreaming && isLast
+                  const hasVisibleAssistantBlock =
+                    msg.content.some(
+                      (b) =>
+                        (b.type === 'text' && b.text.trim().length > 0) ||
+                        (b.type === 'thinking' && b.thinking.trim().length > 0) ||
+                        b.type === 'tool_call' ||
+                        b.type === 'tool_call_streaming',
+                    ) || Boolean(msg.metadata?.citations?.length)
+
+                  return (
+                    <AssistantMessageContainer
+                      key={msg.id || `msg-${idx}`}
+                      dataTurnId={turnId}
+                      showContent={hasVisibleAssistantBlock}
+                      meta={
+                        !isAssistantStreaming ? (
+                          <>
+                            <MessageActionBar
+                              text={msgText}
+                              timestamp={msg.timestamp}
+                              modelId={msg.role === 'assistant' ? msg.model_id : undefined}
+                              align="left"
+                            />
+                            {isLast && <TokenUsageBar usage={usageSummary} />}
+                          </>
+                        ) : undefined
+                      }
+                      streamingIndicator={
+                        isAssistantStreaming ? (
+                          <StreamingDots
+                            statusText={
+                              statusPhase === 'sandbox_creating'
+                                ? t(locale, 'startingSandbox')
+                                : statusPhase === 'sandbox_failed'
+                                  ? t(locale, 'sandboxFailed')
+                                  : null
+                            }
+                            variant={statusPhase === 'sandbox_failed' ? 'error' : 'default'}
                           />
-                        </div>
-                      )}
-                      {!(isStreaming && isLast && !isUser) && (
-                        <MessageActionBar
-                          text={msgText}
-                          timestamp={msg.timestamp}
-                          modelId={msg.role === 'assistant' ? msg.model_id : undefined}
-                          align={isUser ? 'right' : 'left'}
-                        />
-                      )}
-                    </div>
+                        ) : undefined
+                      }
+                    >
+                      <AssistantBlocks
+                        blocks={msg.content}
+                        toolResultsById={toolResultsById}
+                        isStreaming={isAssistantStreaming}
+                        onOpenExternalUrl={onOpenExternalUrl}
+                        baseUrl={baseUrl}
+                        apiClient={apiClient}
+                        locale={locale}
+                      />
+                      <CitationsBar
+                        citations={msg.metadata?.citations}
+                        onOpenExternalUrl={onOpenExternalUrl}
+                      />
+                    </AssistantMessageContainer>
                   )
                 })
               )}
 
-              {statusPhase === 'sandbox_creating' && (
-                <div className="flex items-center gap-2 rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
-                  <Loader2 className="size-3.5 animate-spin text-primary" />
-                  <span>{t(locale, 'startingSandbox')}</span>
-                </div>
-              )}
+              {statusPhase === 'sandbox_creating' &&
+                !(
+                  isStreaming && visibleMessages[visibleMessages.length - 1]?.role === 'assistant'
+                ) && <StreamingDots statusText={t(locale, 'startingSandbox')} />}
 
               {pendingHitl && onSubmitAskUser && onSubmitSandboxConfirm && (
                 <HitlCard
@@ -742,7 +809,22 @@ export function ChatWorkbench({
       {/* Composer with per-turn execution target switcher */}
       <div className="shrink-0 bg-background px-6 pb-3 pt-1">
         <TaskProgressStrip todos={todos} isRunning={isStreaming} />
-        <div
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            const files = Array.from(e.target.files ?? [])
+            if (files.length > 0 && onAttachFiles) {
+              onAttachFiles(files)
+            }
+            e.target.value = ''
+          }}
+        />
+        <ComposerShell
+          className={CHAT_COLUMN_CLASS}
+          isDragging={isDraggingFiles}
           onDragOver={(e) => {
             if (e.dataTransfer?.types?.includes('Files')) {
               e.preventDefault()
@@ -762,40 +844,122 @@ export function ChatWorkbench({
               onAttachFiles(files)
             }
           }}
-          className={`relative mx-auto max-w-3xl rounded-lg border bg-card p-2 transition-colors ${
-            isDraggingFiles ? 'border-primary ring-1 ring-primary/40' : 'border-border'
-          }`}
+          overlays={
+            slashMenuOpen && filteredSlashItems.length > 0 ? (
+              <SlashCommandMenu
+                items={filteredSlashItems}
+                selectedIndex={Math.min(slashSelectedIdx, filteredSlashItems.length - 1)}
+                onSelect={handleSelectSlashItem}
+                onClose={() => setSlashMenuOpen(false)}
+              />
+            ) : undefined
+          }
+          header={
+            onRemoveAttachment ? (
+              <AttachmentChips items={pendingAttachments} onRemove={onRemoveAttachment} />
+            ) : undefined
+          }
+          leftActions={
+            <div className="flex flex-wrap items-center gap-1.5">
+              <DesktopComposerAddMenu
+                canAttach={Boolean(onAttachFiles)}
+                canSkills={slashCommands.length > 0}
+                attachLabel={t(locale, 'attachFiles')}
+                skillsLabel={t(locale, 'skillsAndTools')}
+                onAttach={() => fileInputRef.current?.click()}
+                onSkills={() => {
+                  setSlashMenuOpen((v) => !v)
+                  setSlashOpenedByTyping(false)
+                  setSlashSelectedIdx(0)
+                }}
+              />
+
+              {/* Per-turn Execution Target Switcher (Desktop-specific) */}
+              <div className="inline-flex rounded-md border border-border bg-background/60 p-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => onChangeExecutionTarget('cloud_sandbox')}
+                  className={`inline-flex items-center gap-1 rounded px-2 py-0.5 transition-colors ${
+                    executionTarget === 'cloud_sandbox'
+                      ? 'bg-card font-medium text-foreground shadow-xs'
+                      : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  <Cloud className="size-3" />
+                  <span>Cloud</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!hasLocalDevice}
+                  onClick={() => onChangeExecutionTarget('desktop_device')}
+                  title={
+                    hasLocalDevice
+                      ? 'Run tools on this computer via Local Bridge'
+                      : 'Sign in and pair this device first'
+                  }
+                  className={`inline-flex items-center gap-1 rounded px-2 py-0.5 transition-colors disabled:opacity-40 ${
+                    executionTarget === 'desktop_device'
+                      ? 'bg-card font-medium text-foreground shadow-xs'
+                      : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  <Laptop className="size-3" />
+                  <span>{platform === 'windows' ? 'This PC' : 'This Mac'}</span>
+                </button>
+              </div>
+
+              {executionTarget === 'desktop_device' && (
+                <div className="inline-flex items-center gap-1 rounded-md border border-border bg-background/60 px-2 py-0.5 text-xs text-muted-foreground">
+                  <Shield className="size-3" />
+                  <select
+                    aria-label="Approval mode"
+                    value={approvalMode}
+                    onChange={(e) => onChangeApprovalMode(e.target.value as ApprovalMode)}
+                    className="bg-transparent text-xs text-foreground outline-none"
+                  >
+                    <option value="ask">Ask</option>
+                    <option value="trust_session">Trust Session</option>
+                    <option value="full_auto">Full Auto</option>
+                  </select>
+                </div>
+              )}
+            </div>
+          }
+          rightActions={
+            <>
+              {onSelectModelKey && onChangeThinkingLevel && (
+                <ModelEffortPicker
+                  presets={modelPresets}
+                  selectedModelKey={selectedModelKey}
+                  onSelectModelKey={onSelectModelKey}
+                  thinkingLevel={thinkingLevel}
+                  onChangeThinkingLevel={onChangeThinkingLevel}
+                />
+              )}
+              {isStreaming ? (
+                <ComposerStopButton onClick={onStop} ariaLabel={t(locale, 'stop')} />
+              ) : (
+                <ComposerSendButton
+                  onClick={() => void submit()}
+                  disabled={
+                    (!draft.trim() && !hasReadyAttachments) ||
+                    hasUploadingAttachments ||
+                    hitlBlocked
+                  }
+                  active={
+                    (Boolean(draft.trim()) || hasReadyAttachments) &&
+                    !hasUploadingAttachments &&
+                    !hitlBlocked
+                  }
+                  ariaLabel={t(locale, 'send')}
+                />
+              )}
+            </>
+          }
         >
-          {slashMenuOpen && filteredSlashItems.length > 0 && (
-            <SlashCommandMenu
-              items={filteredSlashItems}
-              selectedIndex={Math.min(slashSelectedIdx, filteredSlashItems.length - 1)}
-              onSelect={handleSelectSlashItem}
-              onClose={() => setSlashMenuOpen(false)}
-            />
-          )}
-
-          {onRemoveAttachment && (
-            <AttachmentChips items={pendingAttachments} onRemove={onRemoveAttachment} />
-          )}
-
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            className="hidden"
-            onChange={(e) => {
-              const files = Array.from(e.target.files ?? [])
-              if (files.length > 0 && onAttachFiles) {
-                onAttachFiles(files)
-              }
-              e.target.value = ''
-            }}
-          />
-
           <textarea
             ref={textareaRef}
-            rows={2}
+            rows={1}
             value={draft}
             onChange={(e) => {
               const val = e.target.value
@@ -849,132 +1013,9 @@ export function ChatWorkbench({
               }
             }}
             placeholder={t(locale, 'composerPlaceholder')}
-            className="w-full resize-none bg-transparent px-2 py-1 text-sm text-foreground outline-none placeholder:text-muted-foreground"
+            className="min-h-7 max-h-[180px] w-full resize-none overflow-y-auto bg-transparent px-3.5 py-1 text-md leading-relaxed text-foreground outline-none placeholder:text-muted-foreground/60"
           />
-          <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-1.5">
-            <div className="flex flex-wrap items-center gap-1.5">
-              {onAttachFiles && (
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  title="Attach files or images"
-                  aria-label="Attach files"
-                  className="grid size-7 place-items-center rounded-md border border-border bg-background text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-                >
-                  <Paperclip className="size-3.5" />
-                </button>
-              )}
-
-              {slashCommands.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSlashMenuOpen((v) => !v)
-                    setSlashOpenedByTyping(false)
-                    setSlashSelectedIdx(0)
-                  }}
-                  title="Skills & MCP tools (/)"
-                  aria-label="Skills and tools"
-                  className={`grid size-7 place-items-center rounded-md border transition-colors ${
-                    slashMenuOpen
-                      ? 'border-primary bg-primary/10 text-primary'
-                      : 'border-border bg-background text-muted-foreground hover:bg-muted hover:text-foreground'
-                  }`}
-                >
-                  <Sparkles className="size-3.5" />
-                </button>
-              )}
-
-              {onSelectModelKey && onChangeThinkingLevel && (
-                <ModelEffortPicker
-                  presets={modelPresets}
-                  selectedModelKey={selectedModelKey}
-                  onSelectModelKey={onSelectModelKey}
-                  thinkingLevel={thinkingLevel}
-                  onChangeThinkingLevel={onChangeThinkingLevel}
-                />
-              )}
-
-              {/* Per-turn Execution Target Switcher */}
-              <div className="inline-flex rounded-md border border-border bg-muted/50 p-0.5 text-xs">
-                <button
-                  type="button"
-                  onClick={() => onChangeExecutionTarget('cloud_sandbox')}
-                  className={`inline-flex items-center gap-1 rounded px-2 py-1 transition-colors ${
-                    executionTarget === 'cloud_sandbox'
-                      ? 'bg-background font-medium text-foreground shadow-xs'
-                      : 'text-muted-foreground hover:text-foreground'
-                  }`}
-                >
-                  <Cloud className="size-3" />
-                  <span>Cloud</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={!hasLocalDevice}
-                  onClick={() => onChangeExecutionTarget('desktop_device')}
-                  title={
-                    hasLocalDevice
-                      ? 'Run tools on this computer via Local Bridge'
-                      : 'Sign in and pair this device first'
-                  }
-                  className={`inline-flex items-center gap-1 rounded px-2 py-1 transition-colors disabled:opacity-40 ${
-                    executionTarget === 'desktop_device'
-                      ? 'bg-background font-medium text-foreground shadow-xs'
-                      : 'text-muted-foreground hover:text-foreground'
-                  }`}
-                >
-                  <Laptop className="size-3" />
-                  <span>{platform === 'windows' ? 'This PC' : 'This Mac'}</span>
-                </button>
-              </div>
-
-              {executionTarget === 'desktop_device' && (
-                <div className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2 py-1 text-xs text-muted-foreground">
-                  <Shield className="size-3" />
-                  <select
-                    aria-label="Approval mode"
-                    value={approvalMode}
-                    onChange={(e) => onChangeApprovalMode(e.target.value as ApprovalMode)}
-                    className="bg-transparent text-xs text-foreground outline-none"
-                  >
-                    <option value="ask">Ask</option>
-                    <option value="trust_session">Trust Session</option>
-                    <option value="full_auto">Full Auto</option>
-                  </select>
-                </div>
-              )}
-            </div>
-
-            <div className="flex items-center gap-1.5">
-              <TokenUsageBar usage={usageSummary} />
-              {isStreaming ? (
-                <button
-                  type="button"
-                  onClick={onStop}
-                  className="inline-flex items-center gap-1 rounded-md bg-destructive px-2.5 py-1 text-xs font-medium text-white hover:opacity-90"
-                >
-                  <Square className="size-3 fill-current" />
-                  <span>{t(locale, 'stop')}</span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  disabled={
-                    (!draft.trim() && !hasReadyAttachments) ||
-                    hasUploadingAttachments ||
-                    hitlBlocked
-                  }
-                  onClick={() => void submit()}
-                  className="inline-flex items-center gap-1 rounded-md bg-primary px-2.5 py-1 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-40"
-                >
-                  <Send className="size-3" />
-                  <span>{t(locale, 'send')}</span>
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
+        </ComposerShell>
       </div>
     </main>
   )

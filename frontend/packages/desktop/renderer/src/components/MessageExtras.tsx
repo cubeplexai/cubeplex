@@ -236,7 +236,7 @@ export function MessageActionBar({
 
   return (
     <div
-      className={`mt-1 flex items-center gap-2 text-[11px] text-muted-foreground opacity-0 transition-opacity group-hover/msg:opacity-100 ${
+      className={`flex items-center gap-2 text-[11px] text-muted-foreground ${
         align === 'right' ? 'justify-end' : 'justify-start'
       }`}
     >

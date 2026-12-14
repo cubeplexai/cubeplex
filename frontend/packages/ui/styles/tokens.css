@@ -1,0 +1,450 @@
+@source "../src";
+
+/* Hide scrollbar but keep scrollable */
+@utility scrollbar-none {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+  &::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+/* Use class hooks (not prefers-color-scheme) so dark: variants work with
+   the theme toggle. Both .dark (default) and .operator-dark trigger the
+   dark variant. */
+@custom-variant dark (&:where(.dark, .dark *, .operator-dark, .operator-dark *));
+
+:root {
+  --brand-mark-primary: #1268e8;
+}
+
+/* Token layer — "Vercel Mono" direction.
+   Shared source of truth for @cubeplex/web and @cubeplex/desktop.
+   Light mode is the default @theme; .dark overrides below. */
+@theme {
+  /* fonts: Geist + CJK fallback chain */
+  --font-sans:
+    var(--font-geist-sans), 'Geist', -apple-system, BlinkMacSystemFont, 'PingFang SC',
+    'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, 'SFMono-Regular', monospace;
+
+  --color-background: #ffffff;
+  --color-foreground: #171717;
+  --color-card: #fafafa; /* panel surface */
+  --color-card-foreground: #171717;
+  --color-raised: #f5f5f5; /* input bar, user bubble, hover fills */
+  --color-sunken: #fafafa; /* code blocks, terminal */
+  --color-primary: #0070f3; /* THE accent */
+  --color-primary-foreground: #ffffff;
+  --color-secondary: #f5f5f5;
+  --color-secondary-foreground: #171717;
+  --color-muted: #f5f5f5;
+  --color-muted-foreground: #666666;
+  --color-faint: #999999;
+  --color-accent: #f0f0f0; /* hover slot (shadcn) — selected states use raised+indicator */
+  --color-accent-foreground: #171717;
+  --color-popover: #ffffff;
+  --color-popover-foreground: #171717;
+  --color-border: #eaeaea;
+  --color-border-strong: #d4d4d4;
+  --color-input: #eaeaea;
+  --color-ring: #0070f3;
+
+  /* status sets: surface / border / fg / solid */
+  --color-success-surface: #e6f6ee;
+  --color-success-border: #b3e6cc;
+  --color-success-fg: #0f7b3f;
+  --color-success-solid: #17a35a;
+  --color-warning-surface: #fff7e6;
+  --color-warning-border: #ffe1a6;
+  --color-warning-fg: #925f00;
+  --color-warning-solid: #f5a623;
+  --color-danger-surface: #fdebeb;
+  --color-danger-border: #f5c2c2;
+  --color-danger-fg: #c22929;
+  --color-danger-solid: #e5484d;
+  --color-info-surface: #e9f2fe;
+  --color-info-border: #c0dcfb;
+  --color-info-fg: #0a5cc2;
+  --color-info-solid: #3b82f6;
+
+  /* shadcn `destructive` slot, mapped onto danger */
+  --color-destructive: #e5484d;
+  --color-destructive-foreground: #ffffff;
+
+  /* shape */
+  --radius-xs: 4px; /* badges, chips */
+  --radius: 6px; /* buttons, inputs, cards */
+  --radius-lg: 10px; /* panels, modals */
+
+  /* type scale: 11(text-2xs)/12(text-xs)/13(text-sm)/14(text-md)/16(text-base)/20/24.
+     --text-base stays default 16px: iOS anti-zoom on inputs + title hierarchy. */
+  --text-2xs: 11px;
+  --text-2xs--line-height: 1.45;
+  --text-sm: 13px;
+  --text-sm--line-height: 1.55;
+  --text-md: 14px;
+  --text-md--line-height: 1.55;
+  --text-xl: 20px;
+  --text-xl--line-height: 1.35;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 1.25;
+
+  /* motion — Tailwind 4 generates duration-* from --duration-* */
+  --duration-fast: 120ms;
+  --duration-base: 200ms;
+  --duration-slow: 300ms;
+  --transition-duration-fast: 120ms;
+  --transition-duration-base: 200ms;
+  --transition-duration-slow: 300ms;
+  --ease-out-quart: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@layer base {
+  .dark {
+    --color-background: #0a0a0a;
+    --color-foreground: #d4d4d7;
+    --color-card: #141414;
+    --color-card-foreground: #d4d4d7;
+    --color-raised: #181818;
+    --color-sunken: #050505;
+    --color-primary: #0070f3;
+    --color-primary-foreground: #ffffff;
+    --color-secondary: #181818;
+    --color-secondary-foreground: #d4d4d7;
+    --color-muted: #181818;
+    --color-muted-foreground: #8e8e93;
+    --color-faint: #595960;
+    --color-accent: #1c1c1c;
+    --color-accent-foreground: #d4d4d7;
+    --color-popover: #141414;
+    --color-popover-foreground: #d4d4d7;
+    --color-border: #262626;
+    --color-border-strong: #3a3a3a;
+    --color-input: #262626;
+    --color-ring: #0070f3;
+
+    --color-success-surface: rgba(45, 145, 90, 0.1);
+    --color-success-border: rgba(45, 145, 90, 0.3);
+    --color-success-fg: #6db58a;
+    --color-success-solid: #3f8c63;
+    --color-warning-surface: rgba(200, 145, 50, 0.1);
+    --color-warning-border: rgba(200, 145, 50, 0.3);
+    --color-warning-fg: #d1a164;
+    --color-warning-solid: #b07e3a;
+    --color-danger-surface: rgba(195, 75, 80, 0.1);
+    --color-danger-border: rgba(195, 75, 80, 0.3);
+    --color-danger-fg: #d97478;
+    --color-danger-solid: #b54146;
+    --color-info-surface: rgba(80, 130, 200, 0.1);
+    --color-info-border: rgba(80, 130, 200, 0.3);
+    --color-info-fg: #7eaadf;
+    --color-info-solid: #4a78b8;
+
+    --color-destructive: #e5484d;
+    --color-destructive-foreground: #ffffff;
+  }
+
+  .operator-light {
+    --font-sans: var(--font-inter-tight), system-ui, -apple-system, sans-serif;
+    --font-mono: var(--font-jetbrains-mono), ui-monospace, 'SFMono-Regular', monospace;
+
+    --color-background: #fafafa;
+    --color-foreground: #0a0a0b;
+    --color-card: #ffffff;
+    --color-card-foreground: #0a0a0b;
+    --color-raised: #f4f4f5;
+    --color-sunken: #f4f4f5;
+
+    --color-primary: #0a0a0b;
+    --color-primary-foreground: #fafafa;
+
+    --color-secondary: #f4f4f5;
+    --color-secondary-foreground: #0a0a0b;
+    --color-muted: #f4f4f5;
+    --color-muted-foreground: #52525b;
+    --color-faint: #a1a1aa;
+    --color-accent: #f4f4f5;
+    --color-accent-foreground: #0a0a0b;
+    --color-popover: #ffffff;
+    --color-popover-foreground: #0a0a0b;
+    --color-border: #e4e4e7;
+    --color-border-strong: #d4d4d8;
+    --color-input: #e4e4e7;
+    --color-ring: #3b5bd9;
+
+    --color-success-surface: rgba(22, 163, 74, 0.08);
+    --color-success-border: rgba(22, 163, 74, 0.3);
+    --color-success-fg: #15803d;
+    --color-success-solid: #16a34a;
+    --color-warning-surface: rgba(217, 119, 6, 0.08);
+    --color-warning-border: rgba(217, 119, 6, 0.3);
+    --color-warning-fg: #b45309;
+    --color-warning-solid: #d97706;
+    --color-danger-surface: rgba(220, 38, 38, 0.08);
+    --color-danger-border: rgba(220, 38, 38, 0.3);
+    --color-danger-fg: #b91c1c;
+    --color-danger-solid: #dc2626;
+    --color-info-surface: rgba(59, 91, 217, 0.08);
+    --color-info-border: rgba(59, 91, 217, 0.3);
+    --color-info-fg: #3b5bd9;
+    --color-info-solid: #3b5bd9;
+
+    --color-destructive: #dc2626;
+    --color-destructive-foreground: #ffffff;
+  }
+
+  .operator-dark {
+    --font-sans: var(--font-inter-tight), system-ui, -apple-system, sans-serif;
+    --font-mono: var(--font-jetbrains-mono), ui-monospace, 'SFMono-Regular', monospace;
+
+    --color-background: #18181b;
+    --color-foreground: #f4f4f5;
+    --color-card: #0a0a0b;
+    --color-card-foreground: #f4f4f5;
+    --color-raised: #27272a;
+    --color-sunken: #050506;
+
+    --color-primary: #fafafa;
+    --color-primary-foreground: #18181b;
+
+    --color-secondary: #27272a;
+    --color-secondary-foreground: #f4f4f5;
+    --color-muted: #27272a;
+    --color-muted-foreground: #a1a1aa;
+    --color-faint: #71717a;
+    --color-accent: #27272a;
+    --color-accent-foreground: #f4f4f5;
+    --color-popover: #0a0a0b;
+    --color-popover-foreground: #f4f4f5;
+    --color-border: #3f3f46;
+    --color-border-strong: #52525b;
+    --color-input: #3f3f46;
+    --color-ring: #6a83e3;
+
+    --color-success-surface: rgba(45, 145, 90, 0.1);
+    --color-success-border: rgba(45, 145, 90, 0.3);
+    --color-success-fg: #6db58a;
+    --color-success-solid: #3f8c63;
+    --color-warning-surface: rgba(200, 145, 50, 0.1);
+    --color-warning-border: rgba(200, 145, 50, 0.3);
+    --color-warning-fg: #d1a164;
+    --color-warning-solid: #b07e3a;
+    --color-danger-surface: rgba(195, 75, 80, 0.1);
+    --color-danger-border: rgba(195, 75, 80, 0.3);
+    --color-danger-fg: #d97478;
+    --color-danger-solid: #b54146;
+    --color-info-surface: rgba(106, 131, 227, 0.1);
+    --color-info-border: rgba(106, 131, 227, 0.35);
+    --color-info-fg: #6a83e3;
+    --color-info-solid: #6a83e3;
+
+    --color-destructive: #d97478;
+    --color-destructive-foreground: #18181b;
+  }
+
+  :where(.operator-light, .operator-dark) *,
+  :where(.operator-light, .operator-dark) *::before,
+  :where(.operator-light, .operator-dark) *::after {
+    --radius-xs: 3px;
+    --radius: 5px;
+    --radius-lg: 6px;
+  }
+  :where(.operator-light, .operator-dark) :where(.uppercase) {
+    font-family: var(--font-mono);
+    letter-spacing: 0.12em;
+    font-weight: 500;
+  }
+  :where(.operator-light, .operator-dark) :where(code, pre, .font-mono, .tabular-nums) {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* rehype-highlight token colors (GitHub palette, light + .dark) */
+.hljs-comment,
+.hljs-quote {
+  color: #6e7781;
+  font-style: italic;
+}
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-literal,
+.hljs-doctag,
+.hljs-formula {
+  color: #cf222e;
+}
+.hljs-string,
+.hljs-regexp,
+.hljs-meta .hljs-string {
+  color: #0a3069;
+}
+.hljs-number,
+.hljs-variable,
+.hljs-template-variable,
+.hljs-attr,
+.hljs-attribute,
+.hljs-symbol,
+.hljs-bullet,
+.hljs-link {
+  color: #0550ae;
+}
+.hljs-title,
+.hljs-title.function_,
+.hljs-section,
+.hljs-name {
+  color: #8250df;
+}
+.hljs-built_in,
+.hljs-type,
+.hljs-class .hljs-title,
+.hljs-params {
+  color: #953800;
+}
+.hljs-tag {
+  color: #116329;
+}
+.hljs-meta {
+  color: #6e7781;
+}
+.hljs-emphasis {
+  font-style: italic;
+}
+.hljs-strong {
+  font-weight: 600;
+}
+
+.dark .hljs-comment,
+.dark .hljs-quote {
+  color: #8b949e;
+}
+.dark .hljs-keyword,
+.dark .hljs-selector-tag,
+.dark .hljs-literal,
+.dark .hljs-doctag,
+.dark .hljs-formula {
+  color: #ff7b72;
+}
+.dark .hljs-string,
+.dark .hljs-regexp,
+.dark .hljs-meta .hljs-string {
+  color: #a5d6ff;
+}
+.dark .hljs-number,
+.dark .hljs-variable,
+.dark .hljs-template-variable,
+.dark .hljs-attr,
+.dark .hljs-attribute,
+.dark .hljs-symbol,
+.dark .hljs-bullet,
+.dark .hljs-link {
+  color: #79c0ff;
+}
+.dark .hljs-title,
+.dark .hljs-title.function_,
+.dark .hljs-section,
+.dark .hljs-name {
+  color: #d2a8ff;
+}
+.dark .hljs-built_in,
+.dark .hljs-type,
+.dark .hljs-class .hljs-title,
+.dark .hljs-params {
+  color: #ffa657;
+}
+.dark .hljs-tag {
+  color: #7ee787;
+}
+.dark .hljs-meta {
+  color: #8b949e;
+}
+
+@keyframes rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+@keyframes scale-in {
+  from {
+    opacity: 0;
+    transform: scale(0.6);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+@utility animate-rise-in {
+  animation: rise-in var(--transition-duration-base) var(--ease-out-quart) both;
+}
+@utility animate-scale-in {
+  animation: scale-in var(--transition-duration-fast) var(--ease-out-quart) both;
+}
+
+@keyframes shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+/* Thinking chip: 4-point star twinkle */
+@keyframes thinking-sparkle {
+  0%,
+  100% {
+    transform: rotate(0deg) scale(1);
+    opacity: 0.65;
+  }
+  40% {
+    transform: rotate(14deg) scale(1.2);
+    opacity: 1;
+  }
+  70% {
+    transform: rotate(-8deg) scale(0.95);
+    opacity: 0.85;
+  }
+}
+
+/* Soft sweep across "Thinking" label while streaming */
+@keyframes thinking-shimmer {
+  0% {
+    background-position: 120% 50%;
+  }
+  100% {
+    background-position: -20% 50%;
+  }
+}
+
+@utility animate-thinking-sparkle {
+  animation: thinking-sparkle 1.35s ease-in-out infinite;
+  transform-origin: center;
+}
+
+@utility animate-thinking-shimmer {
+  background-image: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--color-muted-foreground) 55%, transparent) 0%,
+    var(--color-foreground) 45%,
+    color-mix(in srgb, var(--color-muted-foreground) 55%, transparent) 90%
+  );
+  background-size: 200% 100%;
+  background-clip: text;
+  -webkit-background-clip: text;
+  color: transparent;
+  animation: thinking-shimmer 1.8s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

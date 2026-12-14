@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, useRef, memo } from 'react'
+import { memo } from 'react'
 import { useTranslations } from 'next-intl'
 import type {
   AssistantMessage as AssistantMessageType,
@@ -17,7 +17,7 @@ import {
   useArtifactStore,
   useMessageStore,
 } from '@cubeplex/core'
-import { ChevronDown, ChevronRight, Sparkle } from 'lucide-react'
+import { AssistantMessageContainer, StreamingDots, ThinkingBlock } from '@cubeplex/ui'
 import { isMarkdownArtifact } from '@cubeplex/core'
 import { ArtifactCard } from './ArtifactCard'
 import { ImageArtifactCard } from './ImageArtifactCard'
@@ -42,9 +42,8 @@ import { WidgetView } from '@/components/chat/widget/WidgetView'
 import { MarkdownWithCitations } from '@/components/shared/MarkdownWithCitations'
 import { useNowSeconds } from '@/hooks/useNowSeconds'
 import { SkillSearchResults } from './tool-results/SkillSearchResults'
-import { ASSISTANT_CONTENT_MAX_CLASS } from '@/lib/chatLayout'
 import { foldToolActivity, type FoldPiece } from '@/lib/foldToolActivity'
-import { cn, proseClasses } from '@/lib/utils'
+import { proseClasses } from '@/lib/utils'
 
 interface ReasoningBlockProps {
   thinking: string
@@ -115,127 +114,20 @@ function useTurnRunChip(opts: {
   }
 }
 
-function formatDuration(ms: number): string {
-  if (ms < 0) return '0s'
-  if (ms < 1000) return `${(ms / 1000).toFixed(1)}s`
-  const seconds = Math.round(ms / 1000)
-  if (seconds < 60) return `${seconds}s`
-  const m = Math.floor(seconds / 60)
-  const s = seconds % 60
-  return s > 0 ? `${m}m${s}s` : `${m}m`
-}
-
-/**
- * Thinking row — same density as tool chips (no heavy pill/card):
- * - Collapsed: one muted line "Thought · 4s ›"
- * - Streaming: sparkle + shimmer label + 3-line scroll body
- * - Expanded: line + full body under a light left rule
- *
- * Icon is a 4-point star (Beautiful UI Thinking) rather than a brain.
- */
 function ReasoningBlock({ thinking, isStreaming, startedAt, durationMs }: ReasoningBlockProps) {
   const t = useTranslations('chat')
-  const [isExpanded, setIsExpanded] = useState(false)
-  const scrollRef = useRef<HTMLDivElement>(null)
-  const prevStreamingRef = useRef(isStreaming)
-
-  // Auto-collapse when streaming ends
-  useEffect(() => {
-    if (!isStreaming && prevStreamingRef.current) {
-      setIsExpanded(false)
-    }
-    prevStreamingRef.current = isStreaming
-  }, [isStreaming])
-
   const tickerActive = isStreaming && startedAt != null
   const nowMs = useNowSeconds(tickerActive)
-  const elapsed = tickerActive ? Math.max(0, nowMs - (startedAt ?? 0)) : 0
-
-  // Auto-scroll to bottom during streaming
-  useEffect(() => {
-    if (isStreaming && scrollRef.current) {
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight
-    }
-  }, [thinking, isStreaming])
-
-  const displayTime = durationMs ?? (isStreaming && startedAt != null ? elapsed : null)
-  const timeLabel = displayTime != null ? formatDuration(displayTime) : null
-  const title = isStreaming ? t('thinking') : t('thought')
 
   return (
-    <div className="min-w-0 max-w-full">
-      <button
-        type="button"
-        onClick={() => {
-          if (!isStreaming) setIsExpanded((prev) => !prev)
-        }}
-        aria-expanded={isStreaming ? true : isExpanded}
-        aria-label={timeLabel ? `${title} ${timeLabel}` : title}
-        className={cn(
-          '-mx-1.5 inline-flex max-w-full items-center gap-1 rounded-md px-1.5 py-0.5',
-          'text-[12.5px] leading-5 text-muted-foreground transition-colors',
-          isStreaming ? 'cursor-default' : 'cursor-pointer hover:bg-muted/70 hover:text-foreground',
-        )}
-      >
-        {!isStreaming &&
-          (isExpanded ? (
-            <ChevronDown className="size-3 shrink-0 opacity-70" />
-          ) : (
-            <ChevronRight className="size-3 shrink-0 opacity-70" />
-          ))}
-        <Sparkle
-          className={cn(
-            'size-3 shrink-0',
-            isStreaming
-              ? 'fill-primary text-primary animate-thinking-sparkle'
-              : 'fill-muted-foreground/40 text-muted-foreground/80',
-          )}
-          strokeWidth={1.75}
-        />
-        <span
-          className={cn(
-            'font-medium tabular-nums',
-            isStreaming ? 'animate-thinking-shimmer' : undefined,
-          )}
-        >
-          {title}
-          {timeLabel ? ` · ${timeLabel}` : ''}
-        </span>
-      </button>
-
-      {/* Streaming: 3-line scrolling viewport with gradient mask */}
-      {isStreaming && (
-        <div className="mt-1 relative">
-          <div
-            ref={scrollRef}
-            className="overflow-hidden text-[12px] leading-[1.55] whitespace-pre-wrap italic
-              pl-2.5 border-l border-border/80 text-muted-foreground/75"
-            style={{
-              maxHeight: 'calc(1.55em * 3)',
-              maskImage:
-                'linear-gradient(to bottom, transparent 0%, rgba(0,0,0,0.45) 15%,' +
-                ' rgba(0,0,0,1) 33%, rgba(0,0,0,1) 66%,' +
-                ' rgba(0,0,0,0.45) 85%, transparent 100%)',
-              WebkitMaskImage:
-                'linear-gradient(to bottom, transparent 0%, rgba(0,0,0,0.45) 15%,' +
-                ' rgba(0,0,0,1) 33%, rgba(0,0,0,1) 66%,' +
-                ' rgba(0,0,0,0.45) 85%, transparent 100%)',
-            }}
-          >
-            {thinking || t('thinking')}
-          </div>
-        </div>
-      )}
-
-      {/* Completed & expanded: full content */}
-      {!isStreaming && isExpanded && (
-        <div className="mt-1 max-h-48 overflow-y-auto pl-2.5 border-l border-border/80">
-          <p className="text-[12px] leading-relaxed whitespace-pre-wrap italic text-muted-foreground/80">
-            {thinking}
-          </p>
-        </div>
-      )}
-    </div>
+    <ThinkingBlock
+      thinking={thinking}
+      isStreaming={isStreaming}
+      startedAt={startedAt}
+      durationMs={durationMs}
+      nowMs={nowMs}
+      labels={{ thinking: t('thinking'), thought: t('thought') }}
+    />
   )
 }
 
@@ -784,83 +676,68 @@ export function AssistantMessage({
   }
 
   const showDetachedRunChip = !isStreaming && runChip.status !== 'completed'
+  const showContent = grouped.length > 0 || totalSubagents >= 2 || showDetachedRunChip
+
+  const metaEl =
+    message && conversationId && showForkAction ? (
+      <>
+        <CopyButton content={turnCopyText ?? ''} />
+        {turnUsage && (
+          <TokenUsageBar
+            turnUsage={turnUsage}
+            sessionUsage={isLastRun ? (sessionUsage ?? null) : null}
+            contextWindow={isLastRun ? (contextWindow ?? null) : null}
+            contextTokens={isLastRun ? (contextTokens ?? null) : null}
+            showSessionView={isLastRun ?? false}
+          />
+        )}
+        {isLastRun && workspaceId && (
+          <MemoryUpdateChip conversationId={conversationId} workspaceId={workspaceId} />
+        )}
+        {runChip.status === 'completed' && runChipEl}
+        <MessageActions
+          conversationId={conversationId}
+          workspaceId={workspaceId ?? null}
+          runId={message.run_id}
+          isGroupChat={isGroupChat ?? false}
+          activeRunId={activeRunId ?? null}
+          isStreaming={isStreamingTurn ?? false}
+        />
+        <TimeChip timestamp={message.timestamp ?? null} />
+      </>
+    ) : undefined
+
+  const streamingIndicator = isStreaming ? (
+    <div className="flex flex-wrap items-center gap-2">
+      <StreamingDots
+        statusText={
+          statusPhase === 'sandbox_creating'
+            ? t('sandboxPreparing')
+            : statusPhase === 'sandbox_failed'
+              ? t('sandboxFailed')
+              : null
+        }
+        variant={statusPhase === 'sandbox_failed' ? 'error' : 'default'}
+      />
+      {runChip.status !== 'completed' && runChipEl}
+    </div>
+  ) : undefined
 
   return (
-    <div data-role="assistant" className="group space-y-2">
-      {(grouped.length > 0 || totalSubagents >= 2 || showDetachedRunChip) && (
-        <div className={cn(ASSISTANT_CONTENT_MAX_CLASS, 'space-y-2')}>
-          {totalSubagents >= 2 && (
-            <SubAgentCluster
-              activeCount={isStreaming === true ? activeSubagentCount : 0}
-              totalCount={totalSubagents}
-            />
-          )}
-          {grouped.map((item, i) => renderItem(item, i))}
-          {showDetachedRunChip && runChipEl}
-          {message && conversationId && showForkAction && (
-            <div
-              className="flex flex-wrap items-center gap-1 opacity-0
-                  transition-opacity group-hover:opacity-100 focus-within:opacity-100"
-            >
-              <CopyButton content={turnCopyText ?? ''} />
-              {turnUsage && (
-                <TokenUsageBar
-                  turnUsage={turnUsage}
-                  sessionUsage={isLastRun ? (sessionUsage ?? null) : null}
-                  contextWindow={isLastRun ? (contextWindow ?? null) : null}
-                  contextTokens={isLastRun ? (contextTokens ?? null) : null}
-                  showSessionView={isLastRun ?? false}
-                />
-              )}
-              {isLastRun && workspaceId && (
-                <MemoryUpdateChip conversationId={conversationId} workspaceId={workspaceId} />
-              )}
-              {runChip.status === 'completed' && runChipEl}
-              <MessageActions
-                conversationId={conversationId}
-                workspaceId={workspaceId ?? null}
-                runId={message.run_id}
-                isGroupChat={isGroupChat ?? false}
-                activeRunId={activeRunId ?? null}
-                isStreaming={isStreamingTurn ?? false}
-              />
-              <TimeChip timestamp={message.timestamp ?? null} />
-            </div>
-          )}
-        </div>
+    <AssistantMessageContainer
+      showContent={showContent}
+      meta={metaEl}
+      streamingIndicator={streamingIndicator}
+    >
+      {totalSubagents >= 2 && (
+        <SubAgentCluster
+          activeCount={isStreaming === true ? activeSubagentCount : 0}
+          totalCount={totalSubagents}
+        />
       )}
-      {isStreaming && (
-        <div className={cn(ASSISTANT_CONTENT_MAX_CLASS, 'space-y-2')}>
-          <div className="flex flex-wrap items-center gap-2">
-            <div data-testid="loading-indicator" className="flex items-center gap-1 pl-1 h-6">
-              {statusPhase === 'sandbox_creating' ? (
-                <span className="text-xs text-muted-foreground animate-pulse">
-                  {t('sandboxPreparing')}
-                </span>
-              ) : statusPhase === 'sandbox_failed' ? (
-                <span className="text-xs text-destructive">{t('sandboxFailed')}</span>
-              ) : (
-                <>
-                  <span
-                    className="w-1.5 h-1.5 rounded-full bg-primary
-                  animate-bounce [animation-delay:0ms]"
-                  />
-                  <span
-                    className="w-1.5 h-1.5 rounded-full bg-primary
-                  animate-bounce [animation-delay:150ms]"
-                  />
-                  <span
-                    className="w-1.5 h-1.5 rounded-full bg-primary
-                  animate-bounce [animation-delay:300ms]"
-                  />
-                </>
-              )}
-            </div>
-            {runChip.status !== 'completed' && runChipEl}
-          </div>
-        </div>
-      )}
-    </div>
+      {grouped.map((item, i) => renderItem(item, i))}
+      {showDetachedRunChip && runChipEl}
+    </AssistantMessageContainer>
   )
 }
 

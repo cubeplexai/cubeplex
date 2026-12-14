@@ -22,6 +22,7 @@ install:
 
 build-core:
 	pnpm --filter @cubeplex/core build
+	pnpm --filter @cubeplex/ui build
 
 build:
 	pnpm build

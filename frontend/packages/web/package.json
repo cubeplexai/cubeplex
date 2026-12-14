@@ -15,6 +15,7 @@
   "dependencies": {
     "@base-ui/react": "^1.9.0",
     "@cubeplex/core": "workspace:*",
+    "@cubeplex/ui": "workspace:*",
     "@dicebear/core": "^10.7.0",
     "@dicebear/styles": "^10.6.0",
     "@tailwindcss/typography": "^0.5.19",

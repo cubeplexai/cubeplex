@@ -15,7 +15,8 @@ import {
   type Message,
   type SkillSummary,
 } from '@cubeplex/core'
-import { ArrowUp, Loader2, X } from 'lucide-react'
+import { X } from 'lucide-react'
+import { ComposerSendButton, ComposerShell, ComposerStopButton } from '@cubeplex/ui'
 import { cn } from '@/lib/utils'
 import { useWorkspaceContext } from '@/hooks/useWorkspaceContext'
 import { AttachmentChips } from '@/components/chat/AttachmentChips'
@@ -664,64 +665,44 @@ export function InputBar({
           ))}
         </div>
       )}
-      <div
-        className={cn(
-          // Keep radius at lg (pre-change). Visible border + asymmetric inset
-          // (more top, less bottom) sits the column lower in the frame.
-          'relative flex flex-col rounded-lg border border-border bg-raised pt-3 pb-1.5 shadow-sm transition duration-base',
-          'focus-within:border-border-strong focus-within:ring-2 focus-within:ring-ring/20',
-          'has-[[aria-expanded=true]]:border-border-strong has-[[aria-expanded=true]]:ring-2 has-[[aria-expanded=true]]:ring-ring/20',
-        )}
+      <ComposerShell
         onMouseDown={handleShellMouseDown}
-      >
-        <CommandPopover
-          open={slashOpen}
-          commands={slashCommands}
-          activeIndex={slashActiveIndex}
-          onActiveIndexChange={setSlashActiveIndex}
-          onSelect={(cmd) => void runSlashCommand(cmd, slashCtx)}
-          listboxId={slashListboxId}
-        />
-        {workspaceId && (
+        overlays={
           <>
-            <ComposerSkillsPicker
-              open={composerPanel === 'skills'}
-              workspaceId={workspaceId}
-              selectedIds={selectedSkillIds}
-              onToggle={selectSkillChip}
-              onClose={closeComposerPanels}
+            <CommandPopover
+              open={slashOpen}
+              commands={slashCommands}
+              activeIndex={slashActiveIndex}
+              onActiveIndexChange={setSlashActiveIndex}
+              onSelect={(cmd) => void runSlashCommand(cmd, slashCtx)}
+              listboxId={slashListboxId}
             />
-            <ComposerMcpPicker
-              open={composerPanel === 'mcp'}
-              workspaceId={workspaceId}
-              onClose={closeComposerPanels}
-            />
+            {workspaceId && (
+              <>
+                <ComposerSkillsPicker
+                  open={composerPanel === 'skills'}
+                  workspaceId={workspaceId}
+                  selectedIds={selectedSkillIds}
+                  onToggle={selectSkillChip}
+                  onClose={closeComposerPanels}
+                />
+                <ComposerMcpPicker
+                  open={composerPanel === 'mcp'}
+                  workspaceId={workspaceId}
+                  onClose={closeComposerPanels}
+                />
+              </>
+            )}
           </>
-        )}
-        <ComposerSkillChips
-          skills={skillChips}
-          onRemove={(id) => setSkillChips((prev) => prev.filter((s) => s.id !== id))}
-          className="px-2.5 pb-1"
-        />
-        <textarea
-          ref={textareaRef}
-          data-testid="chat-input"
-          value={content}
-          onChange={handleChange}
-          onKeyDown={handleKeyDown}
-          placeholder={
-            composerLockMessage ?? (hasPendingHitl ? t('pendingHitlSteerHint') : t('placeholder'))
-          }
-          title={composerLockMessage ?? undefined}
-          rows={1}
-          role="combobox"
-          aria-expanded={slashOpen}
-          aria-controls={slashOpen ? slashListboxId : undefined}
-          aria-autocomplete="list"
-          className="resize-none bg-transparent outline-none text-md text-foreground placeholder:text-muted-foreground/60 leading-relaxed min-h-7 max-h-[180px] overflow-y-auto px-3.5 py-1 disabled:cursor-not-allowed"
-          disabled={(isSubmitting && !shouldSteer) || composerLockMessage !== null}
-        />
-        <div className="flex items-end gap-1 px-2 pt-1 pb-0.5">
+        }
+        header={
+          <ComposerSkillChips
+            skills={skillChips}
+            onRemove={(id) => setSkillChips((prev) => prev.filter((s) => s.id !== id))}
+            className="px-2.5 pb-1"
+          />
+        }
+        leftActions={
           <ComposerAddMenu
             open={composerPanel === 'plus'}
             onOpenChange={(open) => {
@@ -743,7 +724,9 @@ export function InputBar({
             onSkills={openSkillsPicker}
             onMcp={openMcpPicker}
           />
-          <div className="ml-auto flex items-end gap-1">
+        }
+        rightActions={
+          <>
             {workspaceId && (
               <ModelPicker
                 wsId={workspaceId}
@@ -752,20 +735,12 @@ export function InputBar({
               />
             )}
             {showStop ? (
-              <button
-                data-testid="stop-button"
-                type="button"
+              <ComposerStopButton
                 onClick={() => void handleCancel()}
-                aria-label={tShell('inputBarStop')}
-                className="group relative flex size-7 shrink-0 items-center justify-center rounded-md bg-primary text-primary-foreground transition-all duration-fast hover:bg-primary/80 active:scale-[0.94]"
-              >
-                <Loader2 className="absolute inset-0 m-auto size-5 animate-spin opacity-90" />
-                <span className="relative size-2 rounded-xs bg-primary-foreground transition-transform group-hover:scale-110" />
-              </button>
+                ariaLabel={tShell('inputBarStop')}
+              />
             ) : (
-              <button
-                data-testid="send-button"
-                type="button"
+              <ComposerSendButton
                 onClick={() => void (shouldSteer ? handleSteer() : handleSubmit())}
                 disabled={
                   !canSendPayload ||
@@ -775,25 +750,33 @@ export function InputBar({
                   isCompacting ||
                   (!shouldSteer && (modelSyncPending || noUsablePresets))
                 }
+                active={canSendPayload && !isCancelling && !isCompacting}
+                loading={isSubmitting}
                 title={composerLockMessage ?? undefined}
-                className={cn(
-                  'flex size-7 shrink-0 items-center justify-center rounded-md transition-all duration-fast active:scale-[0.94]',
-                  canSendPayload && !isCancelling && !isCompacting
-                    ? 'bg-primary text-primary-foreground hover:bg-primary/80'
-                    : 'bg-muted text-muted-foreground',
-                  'disabled:cursor-not-allowed disabled:opacity-40 disabled:active:scale-100',
-                )}
-              >
-                {isSubmitting ? (
-                  <Loader2 className="size-3.5 animate-spin" />
-                ) : (
-                  <ArrowUp className="size-3.5" />
-                )}
-              </button>
+              />
             )}
-          </div>
-        </div>
-      </div>
+          </>
+        }
+      >
+        <textarea
+          ref={textareaRef}
+          data-testid="chat-input"
+          value={content}
+          onChange={handleChange}
+          onKeyDown={handleKeyDown}
+          placeholder={
+            composerLockMessage ?? (hasPendingHitl ? t('pendingHitlSteerHint') : t('placeholder'))
+          }
+          title={composerLockMessage ?? undefined}
+          rows={1}
+          role="combobox"
+          aria-expanded={slashOpen}
+          aria-controls={slashOpen ? slashListboxId : undefined}
+          aria-autocomplete="list"
+          className="resize-none bg-transparent outline-none text-md text-foreground placeholder:text-muted-foreground/60 leading-relaxed min-h-7 max-h-[180px] overflow-y-auto px-3.5 py-1 disabled:cursor-not-allowed"
+          disabled={(isSubmitting && !shouldSteer) || composerLockMessage !== null}
+        />
+      </ComposerShell>
       <p className="text-center mt-1 text-2xs text-faint">{t('hint')}</p>
     </div>
   )
