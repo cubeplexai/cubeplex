@@ -14,7 +14,7 @@ Your agent harness, conversation history, memory, skills, and approvals always s
 
 1. Launch **CubePlex Desktop** and select **CubePlex Cloud** or add your self-hosted server URL (`https://...`).
 2. Click **Sign in with Browser**. CubePlex opens your system browser to `/auth/desktop/authorize` using PKCE (`S256`).
-3. Approve the authorization request. Tokens are stored encrypted via macOS Keychain / Windows DPAPI (`safeStorage`) with automatic refresh token rotation.
+3. Approve the authorization request. Tokens are stored encrypted via macOS Keychain / Windows DPAPI (`safeStorage`) with automatic refresh token rotation and replay revocation protection.
 4. Manage or revoke paired devices anytime from **Settings** or `/api/v1/me/desktop/devices`.
 
 ## Local Access Policy & Safety

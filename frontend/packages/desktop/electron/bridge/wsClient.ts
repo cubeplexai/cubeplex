@@ -23,6 +23,7 @@ interface BridgeWsClientOptions {
   } | null>
   refreshAccessToken: () => Promise<boolean>
   onStatusChanged?: (status: BridgeConnectionStatus) => void
+  onCancel?: (all: boolean) => void
 }
 
 const INITIAL_BACKOFF_MS = 1_000
@@ -73,6 +74,7 @@ export class BridgeWsClient {
     this.opts.guiAdapter?.killAll()
     this.activeRunIds.clear()
     this.inFlightRequestIds.clear()
+    this.opts.onCancel?.(true)
     if (this.ws) {
       const old = this.ws
       this.ws = null
@@ -113,6 +115,7 @@ export class BridgeWsClient {
       })
     }
     this.activeRunIds.clear()
+    this.opts.onCancel?.(true)
   }
 
   private clearTimers(): void {
@@ -232,6 +235,7 @@ export class BridgeWsClient {
         this.opts.shellRunner.cancel(frame.request_id)
         this.opts.browserAdapter?.cancel(frame.request_id)
         this.opts.guiAdapter?.cancel(frame.request_id)
+        this.opts.onCancel?.(false)
         return
       }
       if (type === 'rpc.request') {
@@ -246,6 +250,7 @@ export class BridgeWsClient {
       this.opts.fsRunner.killAll()
       this.opts.shellRunner.killAll()
       this.opts.guiAdapter?.killAll()
+      this.opts.onCancel?.(true)
       this.activeRunIds.clear()
       this.inFlightRequestIds.clear()
       this.setStatus('disconnected')

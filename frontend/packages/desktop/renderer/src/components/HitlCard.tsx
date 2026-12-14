@@ -1,6 +1,8 @@
 import { useState } from 'react'
 import { AlertTriangle, Check, HelpCircle, Loader2, ShieldAlert, X } from 'lucide-react'
 import type { AskQuestion, PendingHitl } from '@cubeplex/core'
+import type { DesktopLocale } from '@shared/types'
+import { t } from '../lib/i18n'
 
 export function customInputKey(questionKey: string, optionValue: string): string {
   return `${questionKey}:${optionValue}`
@@ -84,6 +86,7 @@ export function buildAskUserPayload(
 
 interface HitlCardProps {
   hitl: PendingHitl
+  locale?: DesktopLocale
   onSubmitAskUser: (questionId: string, answers: Record<string, string | string[]>) => Promise<void>
   onSubmitSandboxConfirm: (
     questionId: string,
@@ -92,7 +95,12 @@ interface HitlCardProps {
   ) => Promise<void>
 }
 
-export function HitlCard({ hitl, onSubmitAskUser, onSubmitSandboxConfirm }: HitlCardProps) {
+export function HitlCard({
+  hitl,
+  locale = 'en',
+  onSubmitAskUser,
+  onSubmitSandboxConfirm,
+}: HitlCardProps) {
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [denyReason, setDenyReason] = useState('')
@@ -124,7 +132,7 @@ export function HitlCard({ hitl, onSubmitAskUser, onSubmitSandboxConfirm }: Hitl
       >
         <div className="flex items-center gap-2 font-semibold text-foreground">
           <ShieldAlert className="size-4 text-amber-500" />
-          <span>Command Approval Required</span>
+          <span>{t(locale, 'commandApproval')}</span>
         </div>
         <p className="mt-1 text-muted-foreground">
           The agent wants to execute a command that requires your confirmation:
@@ -153,7 +161,7 @@ export function HitlCard({ hitl, onSubmitAskUser, onSubmitSandboxConfirm }: Hitl
             className="inline-flex items-center gap-1 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-1.5 text-xs font-medium text-destructive hover:bg-destructive/20 disabled:opacity-50"
           >
             <X className="size-3.5" />
-            <span>Deny</span>
+            <span>{t(locale, 'deny')}</span>
           </button>
           <button
             type="button"
@@ -166,7 +174,7 @@ export function HitlCard({ hitl, onSubmitAskUser, onSubmitSandboxConfirm }: Hitl
             ) : (
               <Check className="size-3.5" />
             )}
-            <span>Approve</span>
+            <span>{t(locale, 'approve')}</span>
           </button>
         </div>
         {error && (
@@ -226,7 +234,7 @@ export function HitlCard({ hitl, onSubmitAskUser, onSubmitSandboxConfirm }: Hitl
     >
       <div className="flex items-center gap-2 font-semibold text-foreground">
         <HelpCircle className="size-4 text-primary" />
-        <span>Agent needs your input</span>
+        <span>{t(locale, 'agentNeedsInput')}</span>
       </div>
       <div className="mt-3 space-y-3">
         {hitl.questions.map((q) => {
@@ -316,7 +324,7 @@ export function HitlCard({ hitl, onSubmitAskUser, onSubmitSandboxConfirm }: Hitl
           className="inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-40"
         >
           {submitting && <Loader2 className="size-3 animate-spin" />}
-          <span>Submit Response</span>
+          <span>{t(locale, 'submitResponse')}</span>
         </button>
       </div>
       {error && (

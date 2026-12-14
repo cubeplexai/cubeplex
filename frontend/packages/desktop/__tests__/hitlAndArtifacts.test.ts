@@ -6,10 +6,13 @@ import {
   customInputKey,
 } from '../renderer/src/components/HitlCard'
 import {
+  artifactEntryFile,
   buildArtifactDownloadPath,
   buildArtifactPreviewPath,
   classifyArtifact,
+  extractDownloadFilename,
   isOfficeArtifact,
+  wrapSandboxedHtml,
 } from '../renderer/src/components/ArtifactsPanel'
 
 describe('HitlCard ask_user helpers', () => {
@@ -93,11 +96,36 @@ describe('ArtifactsPanel endpoint & classification helpers', () => {
       '/api/v1/conversations/conv-1/artifacts/art-1/download?version=2',
     )
 
-    const docx = makeArtifact({ name: 'proposal.docx', mime_type: 'application/octet-stream' })
+    const docx = makeArtifact({
+      name: 'proposal.docx',
+      path: '/workspace/proposal.docx',
+      mime_type: 'application/octet-stream',
+    })
     expect(isOfficeArtifact(docx)).toBe(true)
     expect(classifyArtifact(docx)).toBe('office')
 
     const img = makeArtifact({ name: 'chart.png', artifact_type: 'image', mime_type: 'image/png' })
     expect(classifyArtifact(img)).toBe('image')
+
+    // Extensionless display title with nested sandbox path
+    const titledDocx = makeArtifact({
+      name: 'Quarterly Proposal',
+      path: '/workspace/out/q4-proposal.docx',
+      mime_type: null,
+    })
+    expect(artifactEntryFile(titledDocx)).toBe('q4-proposal.docx')
+    expect(isOfficeArtifact(titledDocx)).toBe(true)
+    expect(classifyArtifact(titledDocx)).toBe('office')
+
+    expect(
+      extractDownloadFilename('attachment; filename="bundle.tar"', 'application/x-tar', titledDocx),
+    ).toBe('bundle.tar')
+    expect(extractDownloadFilename(null, 'application/x-tar', titledDocx)).toBe(
+      'q4-proposal.docx.tar',
+    )
+
+    // wrapSandboxedHtml preserves attributes on <head lang="en">
+    const wrapped = wrapSandboxedHtml('<html><head lang="en"><title>Hi</title></head></html>')
+    expect(wrapped).toMatch(/^<html><head lang="en"><meta http-equiv="Content-Security-Policy"/)
   })
 })

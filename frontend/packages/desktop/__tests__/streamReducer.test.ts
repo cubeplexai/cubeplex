@@ -178,4 +178,21 @@ describe('streamReducer', () => {
     expect(isActiveRunReconnectable('failed')).toBe(false)
     expect(parseTodosFromArgs({})).toBeNull()
   })
+
+  it('strips unclosed tool_call_streaming blocks on done and error', () => {
+    let msgs: Message[] = []
+    msgs = applyStreamEvent(
+      msgs,
+      'a1',
+      ev('tool_call_delta', {
+        tool_call_id: 'tc-partial',
+        name: 'bash',
+        args_delta: '{"c',
+        index: 0,
+      }),
+    ).messages
+    expect(msgs[0].content).toHaveLength(1)
+    msgs = applyStreamEvent(msgs, 'a1', ev('error', { message: 'boom' })).messages
+    expect(msgs[0].content).toHaveLength(0)
+  })
 })

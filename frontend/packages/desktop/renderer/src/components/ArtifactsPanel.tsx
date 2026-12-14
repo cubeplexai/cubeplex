@@ -37,14 +37,39 @@ export type ArtifactPreviewKind = 'image' | 'html' | 'markdown' | 'code' | 'offi
 const OFFICE_EXT_RE = /\.(docx|xlsx|pptx)$/i
 
 export function isOfficeArtifact(artifact: Artifact): boolean {
-  const name = artifact.entry_file || artifact.name || artifact.path || ''
+  const name = artifactEntryFile(artifact)
   return OFFICE_EXT_RE.test(name)
 }
 
 export function artifactEntryFile(artifact: Artifact): string {
-  if (artifact.entry_file) return artifact.entry_file
-  const raw = artifact.name || artifact.path || 'index.html'
-  return raw.replace(/^\/+/, '')
+  if (artifact.entry_file) return artifact.entry_file.replace(/^\/+/, '')
+  const fromPath = (artifact.path || '').split('/').filter(Boolean).pop()
+  if (fromPath) return fromPath
+  return (artifact.name || 'index.html').replace(/^\/+/, '')
+}
+
+export function extractDownloadFilename(
+  contentDisposition: string | null,
+  contentType: string | null,
+  artifact: Artifact,
+): string {
+  if (contentDisposition) {
+    const utf8Match = /filename\*=UTF-8''([^;\n]+)/i.exec(contentDisposition)
+    if (utf8Match?.[1]) {
+      try {
+        return decodeURIComponent(utf8Match[1])
+      } catch {
+        // fall through
+      }
+    }
+    const plainMatch = /filename="?([^";\n]+)"?/i.exec(contentDisposition)
+    if (plainMatch?.[1]) return plainMatch[1].trim()
+  }
+  const base = artifactEntryFile(artifact) || artifact.name || 'artifact'
+  if (contentType && contentType.toLowerCase().includes('tar') && !base.endsWith('.tar')) {
+    return `${base}.tar`
+  }
+  return base
 }
 
 export function buildArtifactPreviewPath(conversationId: string, artifact: Artifact): string {
@@ -61,7 +86,7 @@ export function buildArtifactDownloadPath(conversationId: string, artifact: Arti
 
 export function classifyArtifact(artifact: Artifact): ArtifactPreviewKind {
   const mime = (artifact.mime_type ?? '').toLowerCase()
-  const name = (artifact.entry_file || artifact.name || artifact.path || '').toLowerCase()
+  const name = artifactEntryFile(artifact).toLowerCase()
   if (isOfficeArtifact(artifact)) return 'office'
   if (artifact.artifact_type === 'image' || mime.startsWith('image/')) return 'image'
   if (
@@ -89,11 +114,11 @@ export function classifyArtifact(artifact: Artifact): ArtifactPreviewKind {
   return 'other'
 }
 
-function wrapSandboxedHtml(html: string): string {
+export function wrapSandboxedHtml(html: string): string {
   const cspMeta =
     "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:;\">"
-  if (/<head[\s>]/i.test(html)) {
-    return html.replace(/<head([\s>])/i, `<head$1${cspMeta}`)
+  if (/<head\b[^>]*>/i.test(html)) {
+    return html.replace(/<head\b[^>]*>/i, `$&${cspMeta}`)
   }
   return `${cspMeta}${html}`
 }
@@ -127,6 +152,7 @@ export function ArtifactsPanel({
   const [previewLoading, setPreviewLoading] = useState(false)
   const [previewError, setPreviewError] = useState<string | null>(null)
   const [previewText, setPreviewText] = useState<string | null>(null)
+  const [previewHtmlUrl, setPreviewHtmlUrl] = useState<string | null>(null)
   const [previewBlobUrl, setPreviewBlobUrl] = useState<string | null>(null)
   const [officeViewerUrl, setOfficeViewerUrl] = useState<string | null>(null)
   const [downloadError, setDownloadError] = useState<string | null>(null)
@@ -169,6 +195,7 @@ export function ArtifactsPanel({
   useEffect(() => {
     if (!apiClient || !conversationId || !selected || !previewKind) {
       setPreviewText(null)
+      setPreviewHtmlUrl(null)
       setPreviewBlobUrl(null)
       setOfficeViewerUrl(null)
       setPreviewError(null)
@@ -183,6 +210,7 @@ export function ArtifactsPanel({
     setPreviewError(null)
     setDownloadError(null)
     setPreviewText(null)
+    setPreviewHtmlUrl(null)
     setPreviewBlobUrl(null)
     setOfficeViewerUrl(null)
     setViewMode('preview')
@@ -222,6 +250,16 @@ export function ArtifactsPanel({
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
         if (cancelled) return
 
+        const contentType = (res.headers.get('content-type') ?? '').toLowerCase()
+        if (
+          previewKind !== 'image' &&
+          (contentType.includes('application/x-tar') ||
+            contentType.includes('application/zip') ||
+            contentType.includes('application/octet-stream'))
+        ) {
+          return
+        }
+
         if (previewKind === 'image') {
           const blob = await res.blob()
           if (cancelled) return
@@ -231,6 +269,10 @@ export function ArtifactsPanel({
           const text = await res.text()
           if (cancelled) return
           setPreviewText(text)
+          if (previewKind === 'html' && window.cubeplexDesktop?.preview?.registerHtml) {
+            const url = await window.cubeplexDesktop.preview.registerHtml(text)
+            if (!cancelled) setPreviewHtmlUrl(url)
+          }
         }
       } catch (err) {
         if (!cancelled && (err as Error).name !== 'AbortError') {
@@ -259,7 +301,11 @@ export function ArtifactsPanel({
       const objectUrl = URL.createObjectURL(blob)
       const link = document.createElement('a')
       link.href = objectUrl
-      link.download = selected.name || 'artifact'
+      link.download = extractDownloadFilename(
+        res.headers.get('content-disposition'),
+        res.headers.get('content-type'),
+        selected,
+      )
       document.body.appendChild(link)
       link.click()
       link.remove()
@@ -378,12 +424,21 @@ export function ArtifactsPanel({
               />
             </div>
           ) : previewKind === 'html' && previewText != null && viewMode === 'preview' ? (
-            <iframe
-              title={selected.name}
-              sandbox="allow-scripts"
-              srcDoc={wrapSandboxedHtml(previewText)}
-              className="h-[480px] w-full rounded-md border border-border bg-white"
-            />
+            previewHtmlUrl ? (
+              <iframe
+                title={selected.name}
+                sandbox="allow-scripts"
+                src={previewHtmlUrl}
+                className="h-[480px] w-full rounded-md border border-border bg-white"
+              />
+            ) : (
+              <iframe
+                title={selected.name}
+                sandbox="allow-scripts"
+                srcDoc={wrapSandboxedHtml(previewText)}
+                className="h-[480px] w-full rounded-md border border-border bg-white"
+              />
+            )
           ) : previewKind === 'markdown' && previewText != null && viewMode === 'preview' ? (
             <div className="rounded-md border border-border bg-card p-3">
               <MarkdownContent

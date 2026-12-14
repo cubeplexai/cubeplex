@@ -376,10 +376,13 @@ export function applyStreamEventToMessages(
     })
   }
 
-  if (event.type === 'done') {
+  if (event.type === 'done' || event.type === 'error') {
     return updateAssistant(messages, assistantId, now, runId, (msg) => ({
       ...msg,
-      content: finalizeOpenThinking(msg.content, now),
+      content: finalizeOpenThinking(
+        msg.content.filter((b) => b.type !== 'tool_call_streaming'),
+        now,
+      ),
     }))
   }
 

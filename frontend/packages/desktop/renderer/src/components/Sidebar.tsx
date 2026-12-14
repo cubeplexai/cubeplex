@@ -896,18 +896,27 @@ export function Sidebar({
                 <ExternalLink className="size-3 text-muted-foreground" />
               </button>
             )}
-            <button
-              type="button"
-              onClick={() => onChangeTheme(theme === 'dark' ? 'light' : 'dark')}
-              className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-foreground hover:bg-muted"
-            >
-              {theme === 'dark' ? (
-                <Sun className="size-3.5 text-muted-foreground" />
-              ) : (
-                <Moon className="size-3.5 text-muted-foreground" />
-              )}
-              <span>{theme === 'dark' ? t(locale, 'lightTheme') : t(locale, 'darkTheme')}</span>
-            </button>
+            {(() => {
+              const effectiveDark =
+                theme === 'dark' ||
+                (theme === 'system' &&
+                  typeof window !== 'undefined' &&
+                  window.matchMedia('(prefers-color-scheme: dark)').matches)
+              return (
+                <button
+                  type="button"
+                  onClick={() => onChangeTheme(effectiveDark ? 'light' : 'dark')}
+                  className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-foreground hover:bg-muted"
+                >
+                  {effectiveDark ? (
+                    <Sun className="size-3.5 text-muted-foreground" />
+                  ) : (
+                    <Moon className="size-3.5 text-muted-foreground" />
+                  )}
+                  <span>{effectiveDark ? t(locale, 'lightTheme') : t(locale, 'darkTheme')}</span>
+                </button>
+              )
+            })()}
             <div className="border-t border-border pt-1">
               <button
                 type="button"

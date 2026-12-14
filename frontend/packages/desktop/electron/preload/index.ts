@@ -62,9 +62,19 @@ const bridge: CubeplexDesktopBridge = {
         ipcRenderer.removeListener('cubeplex:bridge:approval-request', listener)
       }
     },
+    onLocalApprovalResolved: (cb: (requestId: string) => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, requestId: string) => cb(requestId)
+      ipcRenderer.on('cubeplex:bridge:approval-resolved', listener)
+      return () => {
+        ipcRenderer.removeListener('cubeplex:bridge:approval-resolved', listener)
+      }
+    },
     getPendingLocalApprovals: () => ipcRenderer.invoke('cubeplex:bridge:get-pending-approvals'),
     respondLocalApproval: (requestId: string, decision: LocalApprovalDecision) =>
       ipcRenderer.invoke('cubeplex:bridge:approval-respond', requestId, decision),
+  },
+  preview: {
+    registerHtml: (html: string) => ipcRenderer.invoke('cubeplex:preview:register-html', html),
   },
   settings: {
     get: () => ipcRenderer.invoke('cubeplex:settings:get'),

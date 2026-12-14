@@ -11,7 +11,7 @@ describe('buildContentSecurityPolicy', () => {
   it('allows https and localhost images in packaged mode', () => {
     const csp = buildContentSecurityPolicy(null)
     expect(csp).toContain("img-src 'self' data: blob: https: http://127.0.0.1:* http://localhost:*")
-    expect(csp).toContain("frame-src 'self' blob: data:")
+    expect(csp).toContain("frame-src 'self' blob: data: cubeplex-preview:")
   })
 
   it('includes dev server origin in dev mode', () => {

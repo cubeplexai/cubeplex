@@ -51,6 +51,7 @@ import type {
   ServerProfile,
 } from '@shared/types'
 import { createDesktopApiClient, getDesktopBridge } from './lib/desktopBridge'
+import { t } from './lib/i18n'
 import {
   buildSlashCommandItems,
   fetchWorkspacePresets,
@@ -156,6 +157,9 @@ export function App() {
   const abortRef = useRef<AbortController | null>(null)
   const activeRunIdRef = useRef<string | null>(null)
   const pausedRunIdRef = useRef<string | null>(null)
+  const lastEventIdRef = useRef<string | null>(null)
+  const syncInFlightRef = useRef(false)
+  const modalOpenRef = useRef(false)
   const streamTokenRef = useRef(0)
   const sendingRef = useRef(false)
   const skipBootstrapForConvRef = useRef<string | null>(null)
@@ -199,6 +203,7 @@ export function App() {
   const clearConversationTransientState = useCallback(() => {
     clearPendingAttachments()
     pausedRunIdRef.current = null
+    lastEventIdRef.current = null
     setTodos([])
     setUsageSummary(null)
     setPendingHitl(null)
@@ -241,6 +246,8 @@ export function App() {
     setThinkingLevel('default')
     setWorkspaceSkills([])
     setWorkspaceMcpConnectors([])
+    setUnreadConversationIds({})
+    setLocalApprovalQueue([])
   }, [abortActiveStream, clearConversationTransientState])
 
   const updateConversationTitleInState = useCallback((convId: string, newTitle: string) => {
@@ -272,6 +279,9 @@ export function App() {
         if (streamTokenRef.current !== myStreamToken) break
         if (ev.run_id && !activeRunIdRef.current) {
           activeRunIdRef.current = ev.run_id
+        }
+        if (ev.event_id) {
+          lastEventIdRef.current = ev.event_id
         }
         if (
           ev.type === 'text_delta' ||
@@ -379,13 +389,19 @@ export function App() {
       setApprovalMode(snap.approvalMode)
     })
     const unsubApproval = bridge.bridge.onLocalApprovalRequest((req) => {
-      setLocalApprovalQueue((prev) => [...prev, req])
+      setLocalApprovalQueue((prev) =>
+        prev.some((r) => r.requestId === req.requestId) ? prev : [...prev, req],
+      )
+    })
+    const unsubApprovalResolved = bridge.bridge.onLocalApprovalResolved((requestId) => {
+      setLocalApprovalQueue((prev) => prev.filter((r) => r.requestId !== requestId))
     })
     return () => {
       active = false
       unsubAuth()
       unsubBridge()
       unsubApproval()
+      unsubApprovalResolved()
     }
   }, [bridge, refreshProfiles, resetWorkbenchState])
 
@@ -570,6 +586,7 @@ export function App() {
         setTodos(bootstrap.todos ?? [])
         setPendingHitl(bootstrap.pending_hitl ?? null)
         pausedRunIdRef.current = bootstrap.pending_hitl?.run_id ?? null
+        lastEventIdRef.current = bootstrap.active_run?.last_event_id ?? null
         if (bootstrap.usage_summary) {
           setUsageSummary({
             turn: bootstrap.usage_summary.turn ?? {
@@ -703,12 +720,15 @@ export function App() {
   }, [apiClient, activeConversationId, oldestSeq, hasOlderMessages])
 
   const syncSidebarFromServer = useCallback(async () => {
-    if (!apiClient || !activeWorkspaceId) return
+    if (!apiClient || !activeWorkspaceId || syncInFlightRef.current) return
     const targetWsId = activeWorkspaceId
+    syncInFlightRef.current = true
     try {
-      const [freshConvs, freshTopics] = await Promise.all([
+      const [freshConvs, topicsResult] = await Promise.all([
         listConversations(apiClient),
-        listTopics(apiClient).catch(() => ({ items: [] as Topic[] })),
+        listTopics(apiClient)
+          .then((r) => ({ ok: true as const, items: r.items }))
+          .catch(() => ({ ok: false as const, items: [] as Topic[] })),
       ])
       if (activeWorkspaceIdRef.current !== targetWsId) return
       const prevById = new Map(conversationsRef.current.map((c) => [c.id, c]))
@@ -727,9 +747,13 @@ export function App() {
           return next
         })
       }
-      setTopics(freshTopics.items)
+      if (topicsResult.ok) {
+        setTopics(topicsResult.items)
+      }
     } catch {
       // Ignore transient background sync errors
+    } finally {
+      syncInFlightRef.current = false
     }
   }, [apiClient, activeWorkspaceId])
 
@@ -784,27 +808,34 @@ export function App() {
     isAuthedRef.current = Boolean(auth?.authenticated)
   }, [auth?.authenticated])
   useEffect(() => {
+    modalOpenRef.current = settingsOpen || searchOpen || onboardingOpen
+  }, [settingsOpen, searchOpen, onboardingOpen])
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!isAuthedRef.current) return
       if (!(e.metaKey || e.ctrlKey) || e.altKey) return
       const key = e.key.toLowerCase()
       if (key === 'n' && !e.shiftKey) {
+        if (modalOpenRef.current) return
         e.preventDefault()
         newChatRef.current()
       } else if (key === 'k' && !e.shiftKey) {
+        if (settingsOpen || onboardingOpen) return
         e.preventDefault()
         setSearchOpen((v) => !v)
       } else if (key === ',' && !e.shiftKey) {
+        if (searchOpen || onboardingOpen) return
         e.preventDefault()
         setSettingsOpen((v) => !v)
       } else if (key === 'b' && !e.shiftKey) {
+        if (modalOpenRef.current) return
         e.preventDefault()
         setSidebarCollapsed((v) => !v)
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [])
+  }, [settingsOpen, searchOpen, onboardingOpen])
 
   const handleRespondLocalApproval = useCallback(
     (requestId: string, decision: LocalApprovalDecision) => {
@@ -820,7 +851,7 @@ export function App() {
     clearConversationTransientState()
     const myToken = ++streamTokenRef.current
     try {
-      const created = await createConversation(apiClient, 'New conversation')
+      const created = await createConversation(apiClient, '')
       if (streamTokenRef.current !== myToken) return
       skipBootstrapForConvRef.current = created.id
       setConversations((prev) => [created, ...prev])
@@ -844,7 +875,7 @@ export function App() {
     clearConversationTransientState()
     const myToken = ++streamTokenRef.current
     try {
-      const res = await createTopicConversation(apiClient, topicId, 'New conversation')
+      const res = await createTopicConversation(apiClient, topicId, '')
       if (streamTokenRef.current !== myToken) return
       const nowIso = new Date().toISOString()
       const created: Conversation = {
@@ -887,7 +918,7 @@ export function App() {
       let convId = activeConvIdRef.current
       if (!convId) {
         try {
-          const created = await createConversation(apiClient, 'New conversation', { draft: true })
+          const created = await createConversation(apiClient, '', { draft: true })
           if (activeWorkspaceIdRef.current !== targetWsId) return
           skipBootstrapForConvRef.current = created.id
           activeConvIdRef.current = created.id
@@ -981,8 +1012,8 @@ export function App() {
     [apiClient],
   )
 
-  const handleCompactConversation = useCallback(async () => {
-    if (!apiClient || !activeConversationId || isStreaming) return
+  const handleCompactConversation = useCallback(async (): Promise<boolean> => {
+    if (!apiClient || !activeConversationId || isStreaming) return false
     setStreamError(null)
     try {
       const res = await compactConversation(apiClient, activeConversationId)
@@ -990,16 +1021,17 @@ export function App() {
         const marker = res.marker
         setMessages((prev) => [...prev, marker])
       }
+      return true
     } catch (err) {
       setStreamError(err instanceof Error ? err.message : 'Failed to compact conversation')
+      return false
     }
   }, [apiClient, activeConversationId, isStreaming])
 
   const handleSend = async (content: string): Promise<boolean> => {
     if (!apiClient || !activeWorkspaceId || sendingRef.current) return false
     if (content.trim() === '/compact') {
-      await handleCompactConversation()
-      return true
+      return handleCompactConversation()
     }
     const readyAttachmentIds = pendingAttachments
       .filter((a) => a.status === 'ready' && a.dto?.id)
@@ -1022,7 +1054,7 @@ export function App() {
     let convId = activeConversationId
     try {
       if (!convId) {
-        const created = await createConversation(apiClient, content.slice(0, 60))
+        const created = await createConversation(apiClient, '')
         if (streamTokenRef.current !== myStreamToken) {
           return false
         }
@@ -1054,8 +1086,7 @@ export function App() {
       content: [],
       timestamp: Math.floor(Date.now() / 1000),
     }
-    const shouldGenerateTitle =
-      messages.length === 0 || (activeConv?.title ?? 'New conversation') === 'New conversation'
+    const shouldGenerateTitle = !activeConv?.title || messages.length === 0
     setMessages((prev) => [...prev, userMsg, assistantPlaceholder])
     setIsStreaming(true)
     setPendingHitl(null)
@@ -1123,9 +1154,22 @@ export function App() {
   }
 
   const reattachResumedRun = useCallback(
-    (convId: string, runId: string | null) => {
-      if (!apiClient || !runId || isStreaming) return
+    async (convId: string, runId: string | null) => {
+      if (!apiClient || !runId) return
+      abortActiveStream()
       const myStreamToken = ++streamTokenRef.current
+      let cursor = lastEventIdRef.current
+      if (!cursor) {
+        try {
+          const { bootstrap } = await getConversationBootstrap(apiClient, convId)
+          if (streamTokenRef.current !== myStreamToken) return
+          cursor = bootstrap?.active_run?.last_event_id ?? null
+          if (cursor) lastEventIdRef.current = cursor
+        } catch {
+          // Proceed with streamRun even if bootstrap cursor fetch failed.
+        }
+      }
+      if (streamTokenRef.current !== myStreamToken) return
       const controller = new AbortController()
       abortRef.current = controller
       activeRunIdRef.current = runId
@@ -1135,7 +1179,7 @@ export function App() {
         convId,
         assistantId,
         myStreamToken,
-        streamRun(apiClient, convId, runId, undefined, controller.signal),
+        streamRun(apiClient, convId, runId, cursor ?? undefined, controller.signal),
       )
         .catch((err: unknown) => {
           if (streamTokenRef.current === myStreamToken && (err as Error).name !== 'AbortError') {
@@ -1152,7 +1196,7 @@ export function App() {
           }
         })
     },
-    [apiClient, isStreaming, consumeEventStream],
+    [apiClient, abortActiveStream, consumeEventStream],
   )
 
   const handleSubmitAskUser = useCallback(
@@ -1162,7 +1206,7 @@ export function App() {
       const resumeRunId = res.run_id ?? pausedRunIdRef.current ?? pendingHitl?.run_id ?? null
       setPendingHitl((prev) => (prev?.question_id === questionId ? null : prev))
       if (resumeRunId) {
-        reattachResumedRun(activeConversationId, resumeRunId)
+        void reattachResumedRun(activeConversationId, resumeRunId)
       }
     },
     [apiClient, activeConversationId, pendingHitl?.run_id, reattachResumedRun],
@@ -1181,7 +1225,7 @@ export function App() {
       const resumeRunId = res.run_id ?? pausedRunIdRef.current ?? pendingHitl?.run_id ?? null
       setPendingHitl((prev) => (prev?.question_id === questionId ? null : prev))
       if (resumeRunId) {
-        reattachResumedRun(activeConversationId, resumeRunId)
+        void reattachResumedRun(activeConversationId, resumeRunId)
       }
     },
     [apiClient, activeConversationId, pendingHitl?.run_id, reattachResumedRun],
@@ -1425,6 +1469,15 @@ export function App() {
           clearConversationTransientState()
           setActiveWorkspaceId(wsId)
           setActiveConversationId(null)
+          setConversations([])
+          setTopics([])
+          setTopicConversations({})
+          setModelPresets([])
+          setSelectedModelKey(null)
+          setThinkingLevel('default')
+          setWorkspaceSkills([])
+          setWorkspaceMcpConnectors([])
+          setUnreadConversationIds({})
           setMessages([])
           setOldestSeq(null)
           setHasOlderMessages(false)
@@ -1477,7 +1530,7 @@ export function App() {
 
       <ChatWorkbench
         conversationId={activeConversationId}
-        title={activeConv?.title ?? 'New conversation'}
+        title={activeConv?.title || t(settings.locale, 'newConversation')}
         messages={messages}
         loadingMessages={loadingMessages}
         hasOlderMessages={hasOlderMessages}

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -10,6 +11,7 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  protocol,
   safeStorage,
   session,
   shell,
@@ -18,6 +20,7 @@ import {
 } from 'electron'
 import { DesktopAuthManager, type TokenCipher } from './auth'
 import { buildContentSecurityPolicy } from './csp'
+import { LocalApprovalManager } from './localApprovalManager'
 import { ProfileStore } from './profiles'
 import { BrowserAdapter } from '../bridge/browserAdapter'
 import { FsRunner } from '../bridge/fsRunner'
@@ -32,8 +35,18 @@ import type {
   DesktopPlatform,
   DesktopSettings,
   LocalApprovalDecision,
-  LocalApprovalRequest,
 } from '../shared/types'
+
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: 'cubeplex-preview',
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: false,
+    },
+  },
+])
 
 const DEFAULT_SETTINGS: DesktopSettings = {
   hideToTrayOnClose: false,
@@ -163,37 +176,54 @@ async function bootstrap(): Promise<void> {
   await app.whenReady()
   app.setAsDefaultProtocolClient('cubeplex')
 
+  const previewHtmlStore = new Map<string, string>()
+  protocol.handle('cubeplex-preview', (request) => {
+    const parsed = new URL(request.url)
+    const id = parsed.pathname.replace(/^\/+/, '')
+    const html = previewHtmlStore.get(id)
+    if (!html) {
+      return new Response('Preview expired', { status: 404 })
+    }
+    return new Response(html, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Security-Policy':
+          "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:",
+      },
+    })
+  })
+  ipcMain.handle('cubeplex:preview:register-html', (_ev, html: string) => {
+    const id = crypto.randomUUID()
+    previewHtmlStore.set(id, typeof html === 'string' ? html : '')
+    if (previewHtmlStore.size > 30) {
+      const oldest = previewHtmlStore.keys().next().value
+      if (oldest) previewHtmlStore.delete(oldest)
+    }
+    return `cubeplex-preview://html/${id}`
+  })
+
   const dataDir = path.join(app.getPath('userData'), 'cubeplex-desktop')
   let settings = loadSettings(dataDir)
   const profiles = new ProfileStore(dataDir)
   const policy = new PolicyEngine({ dataDir })
 
   let emitBridgeState = () => {}
-  const pendingLocalApprovals = new Map<
-    string,
-    { payload: LocalApprovalRequest; resolve: (decision: LocalApprovalDecision) => void }
-  >()
-  let approvalSeq = 0
+  const approvalManager = new LocalApprovalManager({
+    onRequest: (payload) => sendToWindow('cubeplex:bridge:approval-request', payload),
+    onResolved: (requestId) => sendToWindow('cubeplex:bridge:approval-resolved', requestId),
+  })
 
   const resolveAllPendingApprovalsAsDeny = () => {
-    for (const [id, entry] of pendingLocalApprovals.entries()) {
-      pendingLocalApprovals.delete(id)
-      entry.resolve('deny')
-    }
+    approvalManager.cancelAll()
   }
 
-  ipcMain.handle('cubeplex:bridge:get-pending-approvals', () =>
-    Array.from(pendingLocalApprovals.values()).map((entry) => entry.payload),
-  )
+  ipcMain.handle('cubeplex:bridge:get-pending-approvals', () => approvalManager.listPending())
 
   ipcMain.handle(
     'cubeplex:bridge:approval-respond',
     (_ev, requestId: string, decision: LocalApprovalDecision) => {
-      const entry = pendingLocalApprovals.get(requestId)
-      if (entry) {
-        pendingLocalApprovals.delete(requestId)
-        entry.resolve(decision)
-      }
+      approvalManager.respond(requestId, decision)
     },
   )
 
@@ -213,25 +243,21 @@ async function bootstrap(): Promise<void> {
       !mainWindow.isDestroyed() &&
       (mainWindow.isVisible() || mainWindow.isMinimized())
     ) {
-      const requestId = `local-approval-${++approvalSeq}-${Date.now()}`
-      const payload: LocalApprovalRequest = {
-        requestId,
+      const pendingPromise = approvalManager.request({
         riskLevel: req.riskLevel,
         namespace: req.namespace,
         method: req.method,
         target: req.target,
         summary: req.summary,
         allowTrustL1,
-      }
-      decision = await new Promise<LocalApprovalDecision>((resolve) => {
-        pendingLocalApprovals.set(requestId, { payload, resolve })
-        sendToWindow('cubeplex:bridge:approval-request', payload)
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          if (mainWindow.isMinimized()) mainWindow.restore()
-          mainWindow.show()
-          mainWindow.focus()
-        }
+        isStale: req.isStale,
       })
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow.isMinimized()) mainWindow.restore()
+        mainWindow.show()
+        mainWindow.focus()
+      }
+      decision = await pendingPromise
     } else {
       const res = await dialog.showMessageBox({
         type: 'question',
@@ -356,6 +382,10 @@ async function bootstrap(): Promise<void> {
     },
     refreshAccessToken: () => auth.refreshAccessToken(profiles.getActive().id),
     onStatusChanged: () => emitBridgeState(),
+    onCancel: (all) => {
+      if (all) approvalManager.cancelAll()
+      else approvalManager.cancelStale()
+    },
   })
 
   let activeBridgeKey: string | null = null

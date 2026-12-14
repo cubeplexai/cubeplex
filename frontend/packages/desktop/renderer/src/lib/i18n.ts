@@ -42,6 +42,12 @@ export const MESSAGES = {
     deny: 'Deny',
     approveOnce: 'Approve Once',
     trustSession: 'Trust Session (L1)',
+    thinking: 'Thinking…',
+    startingSandbox: 'Starting sandbox environment…',
+    commandApproval: 'Command Approval Required',
+    agentNeedsInput: 'Agent needs your input',
+    approve: 'Approve',
+    submitResponse: 'Submit Response',
   },
   zh: {
     newChat: '新对话',
@@ -83,6 +89,12 @@ export const MESSAGES = {
     deny: '拒绝',
     approveOnce: '仅本次允许',
     trustSession: '本会话信任 (L1)',
+    thinking: '思考中…',
+    startingSandbox: '正在启动沙箱环境…',
+    commandApproval: '需要确认执行命令',
+    agentNeedsInput: 'Agent 需要你的输入',
+    approve: '允许',
+    submitResponse: '提交回复',
   },
 } as const
 

@@ -277,7 +277,7 @@ function AssistantBlocks({
               key={`tool-stream-${block.tool_call_id || idx}`}
               name={block.name}
               args={block.args_text}
-              running
+              running={isStreaming}
             />
           )
         }
@@ -513,6 +513,13 @@ export function ChatWorkbench({
     })
   }, [])
 
+  useEffect(() => {
+    setDraft('')
+    setSlashMenuOpen(false)
+    setSlashOpenedByTyping(false)
+    setSlashSelectedIdx(0)
+  }, [conversationId])
+
   const filteredSlashItems = useMemo(() => {
     if (!slashMenuOpen) return []
     const query = draft.startsWith('/') ? draft.split(/\s/)[0] : ''
@@ -520,8 +527,15 @@ export function ChatWorkbench({
   }, [slashMenuOpen, draft, slashCommands])
 
   const handleSelectSlashItem = useCallback((item: SlashCommandItem) => {
-    setDraft(item.insertText)
+    setDraft((prev) => {
+      if (prev.startsWith('/') && !/\s/.test(prev)) {
+        return item.insertText
+      }
+      if (!prev.trim()) return item.insertText
+      return `${prev}${prev.endsWith(' ') ? '' : ' '}${item.insertText}`
+    })
     setSlashMenuOpen(false)
+    setSlashOpenedByTyping(false)
     setSlashSelectedIdx(0)
     textareaRef.current?.focus()
   }, [])
@@ -545,7 +559,7 @@ export function ChatWorkbench({
       {/* Minimal header aligned with spec */}
       <header className="drag-region flex h-11 shrink-0 items-center justify-between border-b border-border px-4">
         <h2 className="truncate text-sm font-medium text-foreground">
-          {title || 'New conversation'}
+          {title || t(locale, 'newConversation')}
         </h2>
         <div className="no-drag flex items-center gap-1.5">
           <button
@@ -675,7 +689,7 @@ export function ChatWorkbench({
               {statusPhase === 'sandbox_creating' && (
                 <div className="flex items-center gap-2 rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
                   <Loader2 className="size-3.5 animate-spin text-primary" />
-                  <span>Starting sandbox environment…</span>
+                  <span>{t(locale, 'startingSandbox')}</span>
                 </div>
               )}
 
@@ -683,6 +697,7 @@ export function ChatWorkbench({
                 <HitlCard
                   key={pendingHitl.question_id}
                   hitl={pendingHitl}
+                  locale={locale}
                   onSubmitAskUser={onSubmitAskUser}
                   onSubmitSandboxConfirm={onSubmitSandboxConfirm}
                 />
@@ -802,7 +817,7 @@ export function ChatWorkbench({
                   return
                 }
               }
-              if (e.key === 'Enter' && !e.shiftKey) {
+              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault()
                 void submit()
               }
