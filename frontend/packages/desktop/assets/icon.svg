@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bgGrad" x1="140" y1="100" x2="884" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#13203b" />
+      <stop offset="55%" stop-color="#0b1220" />
+      <stop offset="100%" stop-color="#060a14" />
+    </linearGradient>
+    <radialGradient id="glow" cx="512" cy="360" r="380" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1f7aff" stop-opacity="0.28" />
+      <stop offset="60%" stop-color="#1268e8" stop-opacity="0.08" />
+      <stop offset="100%" stop-color="#1268e8" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="borderGrad" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.18" />
+      <stop offset="40%" stop-color="#ffffff" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.25" />
+    </linearGradient>
+    <linearGradient id="topStroke" x1="278" y1="262" x2="746" y2="528" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4da3ff" />
+      <stop offset="100%" stop-color="#1268e8" />
+    </linearGradient>
+    <linearGradient id="topFill" x1="512" y1="262" x2="512" y2="528" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3b93ff" stop-opacity="0.24" />
+      <stop offset="100%" stop-color="#1268e8" stop-opacity="0.08" />
+    </linearGradient>
+    <linearGradient id="lowerStroke" x1="288" y1="517" x2="736" y2="762" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#eef4fc" />
+      <stop offset="100%" stop-color="#b7c6de" />
+    </linearGradient>
+    <filter id="tileShadow" x="50" y="60" width="924" height="924" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="18" stdDeviation="24" flood-color="#000000" flood-opacity="0.35" />
+    </filter>
+  </defs>
+
+  <!-- macOS squircle tile -->
+  <g filter="url(#tileShadow)">
+    <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bgGrad)" />
+    <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#glow)" />
+    <rect x="102" y="102" width="820" height="820" rx="184" fill="none" stroke="url(#borderGrad)" stroke-width="4" />
+  </g>
+
+  <!-- CubePlex isometric stacked mark -->
+  <g transform="translate(185.6, 190.7) scale(10.2)" fill="none" stroke-width="4.1" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M32 7 55 20 32 33 9 20 32 7Z" fill="url(#topFill)" stroke="url(#topStroke)" />
+    <path d="m10 32 22 12.5L54 32M10 43.5 32 56l22-12.5" stroke="url(#lowerStroke)" />
+  </g>
+</svg>

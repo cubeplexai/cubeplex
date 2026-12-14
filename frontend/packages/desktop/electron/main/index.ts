@@ -4,6 +4,7 @@ import { pathToFileURL } from 'node:url'
 import {
   app,
   BrowserWindow,
+  desktopCapturer,
   dialog,
   globalShortcut,
   ipcMain,
@@ -35,6 +36,7 @@ const DEFAULT_SETTINGS: DesktopSettings = {
   hideToTrayOnClose: false,
   theme: 'system',
   locale: 'en',
+  onboardingCompleted: false,
 }
 
 function createSafeStorageCipher(): TokenCipher {
@@ -83,6 +85,10 @@ function sanitizeSettingsPatch(current: DesktopSettings, patch: unknown): Deskto
       typeof raw.locale === 'string' && VALID_LOCALES.has(raw.locale as DesktopSettings['locale'])
         ? (raw.locale as DesktopSettings['locale'])
         : current.locale,
+    onboardingCompleted:
+      typeof raw.onboardingCompleted === 'boolean'
+        ? raw.onboardingCompleted
+        : current.onboardingCompleted,
   }
 }
 
@@ -163,6 +169,7 @@ function loadSettings(dataDir: string): DesktopSettings {
       hideToTrayOnClose: parsed.hideToTrayOnClose ?? DEFAULT_SETTINGS.hideToTrayOnClose,
       theme: parsed.theme ?? DEFAULT_SETTINGS.theme,
       locale: parsed.locale ?? DEFAULT_SETTINGS.locale,
+      onboardingCompleted: parsed.onboardingCompleted ?? DEFAULT_SETTINGS.onboardingCompleted,
     }
   } catch {
     return { ...DEFAULT_SETTINGS }
@@ -390,11 +397,29 @@ async function bootstrap(): Promise<void> {
       if (pane !== 'accessibility' && pane !== 'screen') {
         throw new Error(`Unsupported privacy settings pane: ${String(pane)}`)
       }
+      // Trigger macOS TCC registration so CubePlex Desktop appears in the System Settings list.
+      if (pane === 'accessibility') {
+        try {
+          systemPreferences.isTrustedAccessibilityClient(true)
+        } catch {
+          // Best-effort registration; continue opening System Settings.
+        }
+      } else {
+        try {
+          await desktopCapturer.getSources({
+            types: ['screen'],
+            thumbnailSize: { width: 1, height: 1 },
+          })
+        } catch {
+          // Expected when Screen Recording is not yet granted; still registers the app in TCC.
+        }
+      }
       const target =
         pane === 'accessibility'
           ? 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility'
           : 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture'
       await shell.openExternal(target)
+      guiAdapter.refreshAvailability()
     },
   )
 
@@ -487,11 +512,18 @@ async function bootstrap(): Promise<void> {
   }
 
   const createWindow = () => {
+    const appIconPath = path.resolve(__dirname, '../../assets/icon.png')
+    const appIcon = fs.existsSync(appIconPath) ? nativeImage.createFromPath(appIconPath) : null
+    if (process.platform === 'darwin' && appIcon && !appIcon.isEmpty()) {
+      app.dock?.setIcon(appIcon)
+    }
+
     mainWindow = new BrowserWindow({
       width: 1280,
       height: 820,
       minWidth: 960,
       minHeight: 640,
+      ...(appIcon && !appIcon.isEmpty() ? { icon: appIcon } : {}),
       titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
       webPreferences: {
         preload: path.join(__dirname, '../preload/index.js'),
@@ -544,7 +576,11 @@ async function bootstrap(): Promise<void> {
     mainWindow.focus()
   }
 
-  tray = new Tray(nativeImage.createEmpty())
+  const trayIconPath = path.resolve(__dirname, '../../assets/icon.png')
+  const trayImage = fs.existsSync(trayIconPath)
+    ? nativeImage.createFromPath(trayIconPath).resize({ width: 18, height: 18 })
+    : nativeImage.createEmpty()
+  tray = new Tray(trayImage)
   tray.setToolTip('CubePlex Desktop')
   tray.setContextMenu(
     Menu.buildFromTemplate([

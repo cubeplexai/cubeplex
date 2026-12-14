@@ -63,3 +63,41 @@ body,
 .no-drag {
   -webkit-app-region: no-drag;
 }
+
+.scrollbar-none {
+  scrollbar-width: none;
+}
+
+.scrollbar-none::-webkit-scrollbar {
+  display: none;
+}
+
+@keyframes turn-nav-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(-50%) translateX(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(-50%) translateX(0);
+  }
+}
+
+@keyframes turn-nav-fade-out {
+  from {
+    opacity: 1;
+    transform: translateY(-50%) translateX(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-50%) translateX(-4px);
+  }
+}
+
+.turn-nav-preview {
+  animation: turn-nav-fade-in 0.16s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.turn-nav-preview-out {
+  animation: turn-nav-fade-out 0.16s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}

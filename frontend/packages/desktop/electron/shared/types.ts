@@ -24,6 +24,7 @@ export interface DesktopSettings {
   hideToTrayOnClose: boolean
   theme: DesktopTheme
   locale: DesktopLocale
+  onboardingCompleted: boolean
 }
 
 export type BridgeStatus = 'disconnected' | 'connecting' | 'connected'

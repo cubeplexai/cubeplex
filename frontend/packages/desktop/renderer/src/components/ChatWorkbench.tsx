@@ -1,13 +1,44 @@
-import { useState } from 'react'
-import { Cloud, Laptop, PanelRight, Send, Shield, Square } from 'lucide-react'
-import { getTextContent, type ExecutionTargetType, type Message } from '@cubeplex/core'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import {
+  Brain,
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
+  Cloud,
+  Laptop,
+  Loader2,
+  PanelRight,
+  Send,
+  Shield,
+  Square,
+  Wrench,
+} from 'lucide-react'
+import {
+  getTextContent,
+  type ContentBlock,
+  type ExecutionTargetType,
+  type Message,
+} from '@cubeplex/core'
 import type { DesktopPlatform } from '@shared/types'
+import {
+  buildTurnNavItems,
+  indexTurnMessages,
+  scrollDeltaForTurn,
+  type TurnNavItem,
+} from '../lib/turnNav'
+import { MarkdownContent } from './MarkdownContent'
+import { TurnNavRail } from './TurnNavRail'
 
 export type ApprovalMode = 'ask' | 'trust_session' | 'full_auto'
 
 interface ChatWorkbenchProps {
+  conversationId: string | null
   title: string
   messages: Message[]
+  loadingMessages: boolean
+  hasOlderMessages: boolean
+  loadingOlderMessages: boolean
+  onLoadEarlier: () => void
   isStreaming: boolean
   error: string | null
   executionTarget: ExecutionTargetType
@@ -20,11 +51,179 @@ interface ChatWorkbenchProps {
   onToggleRightPanel: () => void
   onSend: (content: string) => Promise<boolean>
   onStop: () => void
+  onOpenExternalUrl: (url: string) => void
+}
+
+function ThinkingBlock({ thinking, durationMs }: { thinking: string; durationMs?: number }) {
+  const [open, setOpen] = useState(false)
+  if (!thinking.trim()) return null
+  const seconds = durationMs != null && durationMs > 0 ? `${(durationMs / 1000).toFixed(1)}s` : null
+
+  return (
+    <div className="my-1.5 rounded-md border border-border/80 bg-muted/40 text-xs">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full items-center gap-1.5 px-2.5 py-1.5 text-left text-muted-foreground hover:text-foreground"
+      >
+        {open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+        <Brain className="size-3.5 text-primary/80" />
+        <span className="font-medium">Thought process</span>
+        {seconds && <span className="font-mono text-[10px] opacity-75">{seconds}</span>}
+      </button>
+      {open && (
+        <div className="border-t border-border/60 px-3 py-2 text-xs leading-relaxed text-muted-foreground whitespace-pre-wrap">
+          {thinking}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function ToolCallPill({ name, args }: { name: string; args: Record<string, unknown> | string }) {
+  const [open, setOpen] = useState(false)
+  const formattedArgs =
+    typeof args === 'string'
+      ? args
+      : Object.keys(args).length > 0
+        ? JSON.stringify(args, null, 2)
+        : ''
+
+  return (
+    <div className="my-1.5 rounded-md border border-border/80 bg-muted/30 text-xs">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full items-center gap-1.5 px-2.5 py-1.5 text-left text-muted-foreground hover:text-foreground"
+      >
+        {open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+        <Wrench className="size-3 text-muted-foreground" />
+        <span className="font-mono text-[11px] font-medium text-foreground/90">{name}</span>
+      </button>
+      {open && formattedArgs && (
+        <pre className="max-h-48 overflow-auto border-t border-border/60 px-3 py-2 font-mono text-[11px] text-muted-foreground">
+          {formattedArgs}
+        </pre>
+      )}
+    </div>
+  )
+}
+
+function AssistantBlocks({
+  blocks,
+  isStreaming,
+  onOpenExternalUrl,
+}: {
+  blocks: ContentBlock[]
+  isStreaming: boolean
+  onOpenExternalUrl: (url: string) => void
+}) {
+  const hasVisibleBlock = blocks.some(
+    (b) =>
+      (b.type === 'text' && b.text.trim().length > 0) ||
+      (b.type === 'thinking' && b.thinking.trim().length > 0) ||
+      b.type === 'tool_call' ||
+      b.type === 'tool_call_streaming',
+  )
+
+  if (!hasVisibleBlock) {
+    if (!isStreaming) return null
+    return (
+      <div className="flex items-center gap-1.5 py-1 text-xs text-muted-foreground">
+        <Loader2 className="size-3.5 animate-spin" />
+        <span>Thinking…</span>
+      </div>
+    )
+  }
+
+  return (
+    <div className="space-y-1.5">
+      {blocks.map((block, idx) => {
+        if (block.type === 'thinking') {
+          return (
+            <ThinkingBlock
+              key={`think-${idx}`}
+              thinking={block.thinking}
+              durationMs={block.duration_ms}
+            />
+          )
+        }
+        if (block.type === 'tool_call') {
+          return (
+            <ToolCallPill
+              key={`tool-${block.id || idx}`}
+              name={block.name}
+              args={block.arguments}
+            />
+          )
+        }
+        if (block.type === 'tool_call_streaming') {
+          return (
+            <ToolCallPill
+              key={`tool-stream-${block.tool_call_id || idx}`}
+              name={block.name}
+              args={block.args_text}
+            />
+          )
+        }
+        if (block.type === 'text' && block.text.trim().length > 0) {
+          return (
+            <MarkdownContent
+              key={`text-${idx}`}
+              content={block.text}
+              onOpenExternal={onOpenExternalUrl}
+            />
+          )
+        }
+        return null
+      })}
+    </div>
+  )
+}
+
+function ConversationSkeleton() {
+  return (
+    <div
+      data-testid="conversation-loading"
+      className="mx-auto max-w-3xl space-y-5 py-4"
+      aria-busy="true"
+      aria-label="Loading conversation"
+    >
+      <div className="flex items-center justify-center gap-2 pb-2 text-xs text-muted-foreground">
+        <Loader2 className="size-3.5 animate-spin text-primary" />
+        <span>Loading conversation…</span>
+      </div>
+      <div className="flex justify-end">
+        <div className="h-10 w-52 animate-pulse rounded-lg bg-muted" />
+      </div>
+      <div className="flex justify-start">
+        <div className="w-[72%] space-y-2 rounded-lg border border-border bg-card p-4">
+          <div className="h-3.5 w-3/4 animate-pulse rounded bg-muted" />
+          <div className="h-3.5 w-full animate-pulse rounded bg-muted" />
+          <div className="h-3.5 w-2/3 animate-pulse rounded bg-muted" />
+        </div>
+      </div>
+      <div className="flex justify-end">
+        <div className="h-9 w-40 animate-pulse rounded-lg bg-muted" />
+      </div>
+      <div className="flex justify-start">
+        <div className="w-[64%] space-y-2 rounded-lg border border-border bg-card p-4">
+          <div className="h-3.5 w-5/6 animate-pulse rounded bg-muted" />
+          <div className="h-3.5 w-1/2 animate-pulse rounded bg-muted" />
+        </div>
+      </div>
+    </div>
+  )
 }
 
 export function ChatWorkbench({
+  conversationId,
   title,
   messages,
+  loadingMessages,
+  hasOlderMessages,
+  loadingOlderMessages,
+  onLoadEarlier,
   isStreaming,
   error,
   executionTarget,
@@ -37,8 +236,126 @@ export function ChatWorkbench({
   onToggleRightPanel,
   onSend,
   onStop,
+  onOpenExternalUrl,
 }: ChatWorkbenchProps) {
   const [draft, setDraft] = useState('')
+  const scrollerRef = useRef<HTMLDivElement>(null)
+  const pendingAnchorRef = useRef<{ prevScrollHeight: number; prevScrollTop: number } | null>(null)
+  const lastScrolledConvRef = useRef<string | null>(null)
+  const prevMsgCountRef = useRef(0)
+
+  const turns = useMemo(() => buildTurnNavItems(messages), [messages])
+  const turnIdByMessage = useMemo(() => indexTurnMessages(turns), [turns])
+
+  const visibleMessages = useMemo(
+    () =>
+      messages.filter((msg) => {
+        if (msg.role === 'tool_result') return false
+        if (msg.metadata && Boolean((msg.metadata as { synthetic?: unknown }).synthetic)) {
+          return false
+        }
+        if (msg.role === 'user') {
+          return Boolean(getTextContent(msg).trim())
+        }
+        if (msg.role === 'assistant') {
+          if (isStreaming) return true
+          return msg.content.some(
+            (b) =>
+              (b.type === 'text' && b.text.trim().length > 0) ||
+              (b.type === 'thinking' && b.thinking.trim().length > 0) ||
+              b.type === 'tool_call' ||
+              b.type === 'tool_call_streaming',
+          )
+        }
+        return false
+      }),
+    [messages, isStreaming],
+  )
+
+  const triggerLoadEarlier = useCallback(() => {
+    if (!hasOlderMessages || loadingOlderMessages || loadingMessages) return
+    const scroller = scrollerRef.current
+    if (scroller) {
+      pendingAnchorRef.current = {
+        prevScrollHeight: scroller.scrollHeight,
+        prevScrollTop: scroller.scrollTop,
+      }
+    }
+    onLoadEarlier()
+  }, [hasOlderMessages, loadingOlderMessages, loadingMessages, onLoadEarlier])
+
+  // Preserve scroll position after prepending an older history window.
+  useLayoutEffect(() => {
+    const scroller = scrollerRef.current
+    const anchor = pendingAnchorRef.current
+    if (!scroller || !anchor) return
+    if (messages.length > prevMsgCountRef.current) {
+      const delta = scroller.scrollHeight - anchor.prevScrollHeight
+      scroller.scrollTop = anchor.prevScrollTop + delta
+      pendingAnchorRef.current = null
+    } else if (!loadingOlderMessages) {
+      pendingAnchorRef.current = null
+    }
+  }, [messages, loadingOlderMessages])
+
+  // Track message count for prepend detection.
+  useEffect(() => {
+    prevMsgCountRef.current = messages.length
+  }, [messages.length])
+
+  // Scroll to bottom when a newly selected conversation finishes loading.
+  useEffect(() => {
+    if (loadingMessages) {
+      lastScrolledConvRef.current = null
+      pendingAnchorRef.current = null
+      return
+    }
+    if (!conversationId || lastScrolledConvRef.current === conversationId) return
+    const scroller = scrollerRef.current
+    if (scroller) {
+      scroller.scrollTop = scroller.scrollHeight
+      lastScrolledConvRef.current = conversationId
+    }
+  }, [conversationId, loadingMessages, messages.length])
+
+  // Keep pinned to bottom while streaming if user is already near the bottom.
+  useEffect(() => {
+    if (!isStreaming) return
+    const scroller = scrollerRef.current
+    if (!scroller) return
+    const distanceFromBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight
+    if (distanceFromBottom < 140) {
+      scroller.scrollTop = scroller.scrollHeight
+    }
+  }, [messages, isStreaming])
+
+  const handleScroll = () => {
+    const scroller = scrollerRef.current
+    if (!scroller) return
+    if (scroller.scrollTop < 120 && hasOlderMessages && !loadingOlderMessages && !loadingMessages) {
+      triggerLoadEarlier()
+    }
+  }
+
+  const handleJumpToTurn = useCallback((turn: TurnNavItem) => {
+    const scroller = scrollerRef.current
+    if (!scroller) return
+    const nodes = scroller.querySelectorAll<HTMLElement>(`[data-turn-id="${turn.id}"]`)
+    if (nodes.length === 0) return
+    const firstRect = nodes[0].getBoundingClientRect()
+    const lastRect = nodes[nodes.length - 1].getBoundingClientRect()
+    const viewRect = scroller.getBoundingClientRect()
+    const delta = scrollDeltaForTurn({
+      firstTop: firstRect.top,
+      lastBottom: lastRect.bottom,
+      viewTop: viewRect.top,
+      viewHeight: viewRect.height,
+    })
+    scroller.scrollTo({
+      top: Math.max(0, scroller.scrollTop + delta),
+      behavior: 'smooth',
+    })
+  }, [])
 
   const submit = async () => {
     const trimmed = draft.trim()
@@ -73,59 +390,98 @@ export function ChatWorkbench({
         </div>
       </header>
 
-      {/* Message stream */}
-      <div className="flex-1 overflow-y-auto px-6 py-6">
-        <div className="mx-auto max-w-3xl space-y-5">
-          {messages.length === 0 ? (
-            <div className="py-20 text-center">
-              <p className="text-base font-medium text-foreground">Ready when you are</p>
-              <p className="mt-1 text-xs text-muted-foreground">
-                Choose {platform === 'windows' ? 'This PC' : 'This Mac'} or Cloud Sandbox per turn
-                in the composer bar below.
-              </p>
-            </div>
+      {/* Message stream + left-edge TurnNavRail */}
+      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+        {!loadingMessages && turns.length > 0 && (
+          <TurnNavRail
+            turns={turns}
+            onJump={handleJumpToTurn}
+            hasOlder={hasOlderMessages}
+            loadingOlder={loadingOlderMessages}
+            onLoadEarlier={triggerLoadEarlier}
+          />
+        )}
+
+        <div
+          ref={scrollerRef}
+          onScroll={handleScroll}
+          className="flex-1 overflow-y-auto px-6 py-6 md:pl-12"
+        >
+          {loadingMessages ? (
+            <ConversationSkeleton />
           ) : (
-            messages
-              .filter((msg) => {
-                if (msg.role === 'tool_result') return false
-                if (msg.metadata && Boolean((msg.metadata as { synthetic?: unknown }).synthetic)) {
-                  return false
-                }
-                const text = getTextContent(msg)
-                return Boolean(text) || (isStreaming && msg.role === 'assistant')
-              })
-              .map((msg, idx) => {
-                const text = getTextContent(msg)
-                const isUser = msg.role === 'user'
-                return (
-                  <div
-                    key={msg.id || `msg-${idx}`}
-                    className={`flex ${isUser ? 'justify-end' : 'justify-start'}`}
-                  >
-                    <div
-                      className={`max-w-[85%] rounded-lg px-3.5 py-2.5 text-sm leading-relaxed whitespace-pre-wrap ${
-                        isUser
-                          ? 'bg-muted text-foreground'
-                          : 'border border-border bg-card text-foreground'
-                      }`}
-                    >
-                      {text || (isStreaming && !isUser ? '…' : '')}
+            <div className="mx-auto max-w-3xl space-y-5">
+              {/* Earlier messages indicator / button */}
+              {(hasOlderMessages || loadingOlderMessages) && (
+                <div className="flex justify-center pb-1">
+                  {loadingOlderMessages ? (
+                    <div className="inline-flex items-center gap-1.5 rounded-full border border-border bg-muted/50 px-3 py-1 text-xs text-muted-foreground">
+                      <Loader2 className="size-3 animate-spin" />
+                      <span>Loading earlier messages…</span>
                     </div>
-                  </div>
-                )
-              })
-          )}
-          {error && (
-            <div className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">
-              {error}
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={triggerLoadEarlier}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                    >
+                      <ChevronUp className="size-3.5" />
+                      <span>Load earlier messages</span>
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {visibleMessages.length === 0 ? (
+                <div className="py-20 text-center">
+                  <p className="text-base font-medium text-foreground">Ready when you are</p>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    Choose {platform === 'windows' ? 'This PC' : 'This Mac'} or Cloud Sandbox per
+                    turn in the composer bar below.
+                  </p>
+                </div>
+              ) : (
+                visibleMessages.map((msg, idx) => {
+                  const isUser = msg.role === 'user'
+                  const turnId = turnIdByMessage.get(msg.id)
+                  const isLast = idx === visibleMessages.length - 1
+                  return (
+                    <div
+                      key={msg.id || `msg-${idx}`}
+                      data-turn-id={turnId}
+                      className={`flex ${isUser ? 'justify-end' : 'justify-start'}`}
+                    >
+                      {isUser ? (
+                        <div className="max-w-[82%] rounded-xl bg-muted px-3.5 py-2.5 text-sm leading-relaxed whitespace-pre-wrap break-words text-foreground">
+                          {getTextContent(msg)}
+                        </div>
+                      ) : (
+                        <div className="min-w-0 max-w-[92%] rounded-xl border border-border bg-card px-4 py-3 text-foreground">
+                          <AssistantBlocks
+                            blocks={msg.content}
+                            isStreaming={isStreaming && isLast}
+                            onOpenExternalUrl={onOpenExternalUrl}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )
+                })
+              )}
+
+              {error && (
+                <div className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">
+                  {error}
+                </div>
+              )}
             </div>
           )}
         </div>
       </div>
 
-      {/* Composer Command Bar */}
+      {/* Composer with per-turn execution target switcher */}
       <div className="shrink-0 border-t border-border bg-background px-6 py-3">
-        <div className="mx-auto max-w-3xl rounded-lg border border-border bg-card p-2.5">
+        <div className="mx-auto max-w-3xl rounded-lg border border-border bg-card p-2">
           <textarea
             rows={2}
             value={draft}
@@ -137,18 +493,34 @@ export function ChatWorkbench({
               }
             }}
             placeholder="Message CubePlex… (Enter to send, Shift+Enter for newline)"
-            className="w-full resize-none bg-transparent px-1 text-sm text-foreground outline-none placeholder:text-muted-foreground"
+            className="w-full resize-none bg-transparent px-2 py-1 text-sm text-foreground outline-none placeholder:text-muted-foreground"
           />
-
-          <div className="mt-2 flex items-center justify-between gap-2 border-t border-border pt-2">
-            <div className="flex flex-wrap items-center gap-1.5">
-              {/* Per-turn execution sandbox selector */}
-              <div className="inline-flex items-center rounded-md border border-border bg-muted/50 p-0.5 text-xs">
+          <div className="mt-1.5 flex items-center justify-between gap-2 border-t border-border/60 pt-1.5">
+            <div className="flex items-center gap-1.5">
+              {/* Per-turn Execution Target Switcher */}
+              <div className="inline-flex rounded-md border border-border bg-muted/50 p-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => onChangeExecutionTarget('cloud_sandbox')}
+                  className={`inline-flex items-center gap-1 rounded px-2 py-1 transition-colors ${
+                    executionTarget === 'cloud_sandbox'
+                      ? 'bg-background font-medium text-foreground shadow-xs'
+                      : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  <Cloud className="size-3" />
+                  <span>Cloud</span>
+                </button>
                 <button
                   type="button"
                   disabled={!hasLocalDevice}
                   onClick={() => onChangeExecutionTarget('desktop_device')}
-                  className={`inline-flex items-center gap-1 rounded px-2 py-0.5 transition-colors disabled:opacity-40 ${
+                  title={
+                    hasLocalDevice
+                      ? 'Run tools on this computer via Local Bridge'
+                      : 'Sign in and pair this device first'
+                  }
+                  className={`inline-flex items-center gap-1 rounded px-2 py-1 transition-colors disabled:opacity-40 ${
                     executionTarget === 'desktop_device'
                       ? 'bg-background font-medium text-foreground shadow-xs'
                       : 'text-muted-foreground hover:text-foreground'
@@ -157,41 +529,30 @@ export function ChatWorkbench({
                   <Laptop className="size-3" />
                   <span>{platform === 'windows' ? 'This PC' : 'This Mac'}</span>
                 </button>
-                <button
-                  type="button"
-                  onClick={() => onChangeExecutionTarget('cloud_sandbox')}
-                  className={`inline-flex items-center gap-1 rounded px-2 py-0.5 transition-colors ${
-                    executionTarget === 'cloud_sandbox'
-                      ? 'bg-background font-medium text-foreground shadow-xs'
-                      : 'text-muted-foreground hover:text-foreground'
-                  }`}
-                >
-                  <Cloud className="size-3" />
-                  <span>Cloud Sandbox</span>
-                </button>
               </div>
 
-              {/* Approval mode selector */}
-              <div className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-0.5 text-xs text-muted-foreground">
-                <Shield className="size-3" />
-                <select
-                  aria-label="Approval mode"
-                  value={approvalMode}
-                  onChange={(e) => onChangeApprovalMode(e.target.value as ApprovalMode)}
-                  className="bg-transparent text-xs text-foreground outline-none"
-                >
-                  <option value="ask">Ask</option>
-                  <option value="trust_session">Trust session</option>
-                  <option value="full_auto">Full auto</option>
-                </select>
-              </div>
+              {executionTarget === 'desktop_device' && (
+                <div className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2 py-1 text-xs text-muted-foreground">
+                  <Shield className="size-3" />
+                  <select
+                    aria-label="Approval mode"
+                    value={approvalMode}
+                    onChange={(e) => onChangeApprovalMode(e.target.value as ApprovalMode)}
+                    className="bg-transparent text-xs text-foreground outline-none"
+                  >
+                    <option value="ask">Ask</option>
+                    <option value="trust_session">Trust Session</option>
+                    <option value="full_auto">Full Auto</option>
+                  </select>
+                </div>
+              )}
             </div>
 
             {isStreaming ? (
               <button
                 type="button"
                 onClick={onStop}
-                className="inline-flex items-center gap-1.5 rounded-md border border-border bg-muted px-3 py-1 text-xs font-medium text-foreground hover:bg-muted/80"
+                className="inline-flex items-center gap-1 rounded-md bg-destructive px-2.5 py-1 text-xs font-medium text-white hover:opacity-90"
               >
                 <Square className="size-3 fill-current" />
                 <span>Stop</span>
@@ -201,7 +562,7 @@ export function ChatWorkbench({
                 type="button"
                 disabled={!draft.trim()}
                 onClick={() => void submit()}
-                className="inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-40"
+                className="inline-flex items-center gap-1 rounded-md bg-primary px-2.5 py-1 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-40"
               >
                 <Send className="size-3" />
                 <span>Send</span>
