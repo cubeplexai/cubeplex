@@ -9,11 +9,13 @@ console.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 import secrets
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import lark_oapi as lark
 from lark_oapi.scene.registration.errors import (
@@ -25,6 +27,10 @@ from loguru import logger
 
 from cubeplex.api.schemas.im_connector import IMAccountOut
 from cubeplex.utils.time import utc_isoformat
+
+if TYPE_CHECKING:
+    from redis.asyncio import Redis
+    from redis.asyncio.client import PubSub
 
 FeishuDomain = Literal["feishu", "lark"]
 QrAttemptState = Literal[
@@ -139,17 +145,141 @@ def _default_register_app(**kwargs: Any) -> Awaitable[dict[str, Any]]:
 
 
 class FeishuQrRegistrationManager:
-    """In-process registry for active and recently finished Feishu QR onboarding attempts."""
+    """Registry for active and recently finished Feishu QR onboarding attempts.
+
+    When ``redis`` is provided, attempt snapshots and cancel signals are shared
+    across all backend instances so polling and cancellation work without sticky
+    sessions.
+    """
 
     def __init__(
         self,
         *,
         register_app: RegisterAppFn | None = None,
         qr_ready_timeout: float = _QR_READY_TIMEOUT_SECONDS,
+        redis: Redis | None = None,
+        key_prefix: str = "cubeplex",
     ) -> None:
         self._register_app: RegisterAppFn = register_app or _default_register_app
         self._qr_ready_timeout = qr_ready_timeout
+        self._redis = redis
+        self._key_prefix = key_prefix
+        self._cancel_channel = f"{key_prefix}:feishu_qr_cancel"
         self._attempts: dict[str, _AttemptRecord] = {}
+        self._cancel_listener_task: asyncio.Task[None] | None = None
+        self._cancel_pubsub: PubSub | None = None
+
+    def _attempt_key(self, attempt_id: str) -> str:
+        return f"{self._key_prefix}:feishu_qr:{attempt_id}"
+
+    def _active_key(self, org_id: str, workspace_id: str, user_id: str) -> str:
+        return f"{self._key_prefix}:feishu_qr_active:{org_id}:{workspace_id}:{user_id}"
+
+    def _serialize_record(self, rec: _AttemptRecord) -> str:
+        snap = rec.snapshot()
+        return json.dumps(
+            {
+                "attempt_id": snap.attempt_id,
+                "org_id": rec.org_id,
+                "workspace_id": rec.workspace_id,
+                "user_id": rec.user_id,
+                "domain": snap.domain,
+                "state": snap.state,
+                "qr_url": snap.qr_url,
+                "expires_at": snap.expires_at,
+                "account": snap.account.model_dump(mode="json") if snap.account else None,
+                "error_code": snap.error_code,
+                "error_message": snap.error_message,
+                "updated_at": utc_isoformat(rec.updated_at),
+            }
+        )
+
+    def _snapshot_from_dict(self, data: dict[str, Any]) -> FeishuQrSnapshot:
+        account_raw = data.get("account")
+        account = IMAccountOut.model_validate(account_raw) if account_raw is not None else None
+        state: QrAttemptState = data["state"]
+        show_qr = state in _ACTIVE_STATES and data.get("qr_url") is not None
+        return FeishuQrSnapshot(
+            attempt_id=str(data["attempt_id"]),
+            state=state,
+            domain=data["domain"],
+            qr_url=data.get("qr_url") if show_qr else None,
+            expires_at=data.get("expires_at") if show_qr else None,
+            account=account,
+            error_code=data.get("error_code"),
+            error_message=data.get("error_message"),
+        )
+
+    async def _persist_record(self, rec: _AttemptRecord) -> None:
+        if self._redis is None:
+            return
+        ttl = (
+            1200
+            if rec.state in _ACTIVE_STATES
+            else max(60, int(_TERMINAL_RETENTION.total_seconds()))
+        )
+        try:
+            await self._redis.set(
+                self._attempt_key(rec.attempt_id),
+                self._serialize_record(rec),
+                ex=ttl,
+            )
+            active_key = self._active_key(rec.org_id, rec.workspace_id, rec.user_id)
+            if rec.state in _ACTIVE_STATES:
+                await self._redis.set(active_key, rec.attempt_id, ex=ttl)
+            else:
+                cur = await self._redis.get(active_key)
+                if cur is not None:
+                    cur_str = cur.decode() if isinstance(cur, bytes) else str(cur)
+                    if cur_str == rec.attempt_id:
+                        await self._redis.delete(active_key)
+        except Exception:
+            logger.opt(exception=True).warning(
+                "[FeishuQR] failed to persist attempt {} to Redis", rec.attempt_id
+            )
+
+    def _persist_bg(self, rec: _AttemptRecord) -> None:
+        if self._redis is None:
+            return
+        with contextlib.suppress(RuntimeError):
+            asyncio.create_task(self._persist_record(rec))
+
+    def _ensure_cancel_listener(self) -> None:
+        if self._redis is None:
+            return
+        if self._cancel_listener_task is not None and not self._cancel_listener_task.done():
+            return
+        with contextlib.suppress(RuntimeError):
+            self._cancel_listener_task = asyncio.create_task(
+                self._listen_cancellations(), name="feishu-qr-cancel-listener"
+            )
+
+    async def _listen_cancellations(self) -> None:
+        assert self._redis is not None
+        pubsub = self._redis.pubsub()
+        await pubsub.subscribe(self._cancel_channel)
+        self._cancel_pubsub = pubsub
+        try:
+            async for msg in pubsub.listen():
+                if msg.get("type") != "message":
+                    continue
+                data = msg.get("data")
+                if not data:
+                    continue
+                attempt_id = data.decode() if isinstance(data, bytes) else str(data)
+                rec = self._attempts.get(attempt_id)
+                if rec is not None and rec.state in _ACTIVE_STATES and rec.state != "connecting":
+                    self._cancel_record(rec, datetime.now(UTC))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.opt(exception=True).warning("[FeishuQR] cancel pubsub listener stopped")
+        finally:
+            with contextlib.suppress(Exception):
+                await pubsub.unsubscribe(self._cancel_channel)
+            with contextlib.suppress(Exception):
+                await pubsub.aclose()  # type: ignore[no-untyped-call]
+            self._cancel_pubsub = None
 
     def _prune(self, now: datetime) -> None:
         cutoff = now - _TERMINAL_RETENTION
@@ -174,6 +304,7 @@ class FeishuQrRegistrationManager:
             rec.updated_at = now
             if rec.task is not None and not rec.task.done():
                 rec.task.cancel()
+            self._persist_bg(rec)
 
     def _get_scoped(
         self,
@@ -191,6 +322,44 @@ class FeishuQrRegistrationManager:
         self._check_expiry(rec, datetime.now(UTC))
         return rec
 
+    async def _load_redis_scoped(
+        self,
+        attempt_id: str,
+        *,
+        org_id: str,
+        workspace_id: str,
+        user_id: str,
+    ) -> dict[str, Any] | None:
+        if self._redis is None:
+            return None
+        raw = await self._redis.get(self._attempt_key(attempt_id))
+        if raw is None:
+            return None
+        data: dict[str, Any] = json.loads(raw)
+        if (
+            data.get("org_id") != org_id
+            or data.get("workspace_id") != workspace_id
+            or data.get("user_id") != user_id
+        ):
+            return None
+        expires_at_raw = data.get("expires_at")
+        if (
+            data.get("state") in _ACTIVE_STATES
+            and data.get("state") != "connecting"
+            and isinstance(expires_at_raw, str)
+            and datetime.now(UTC) >= datetime.fromisoformat(expires_at_raw)
+        ):
+            data["state"] = "expired"
+            data["error_code"] = "expired_token"
+            data["error_message"] = "The registration QR code expired."
+            data["updated_at"] = utc_isoformat(datetime.now(UTC))
+            await self._redis.set(
+                self._attempt_key(attempt_id),
+                json.dumps(data),
+                ex=max(60, int(_TERMINAL_RETENTION.total_seconds())),
+            )
+        return data
+
     async def start(
         self,
         *,
@@ -203,8 +372,9 @@ class FeishuQrRegistrationManager:
         """Start a new QR registration attempt and wait briefly for the QR URL."""
         now = datetime.now(UTC)
         self._prune(now)
+        self._ensure_cancel_listener()
 
-        # Cancel any prior active attempt by the same user in this workspace.
+        # Cancel any prior active attempt by the same user in this workspace (local or remote).
         for existing in list(self._attempts.values()):
             if (
                 existing.org_id == org_id
@@ -214,6 +384,19 @@ class FeishuQrRegistrationManager:
                 and existing.state != "connecting"
             ):
                 self._cancel_record(existing, now)
+                await self._persist_record(existing)
+
+        if self._redis is not None:
+            prior_raw = await self._redis.get(self._active_key(org_id, workspace_id, user_id))
+            if prior_raw is not None:
+                prior_id = prior_raw.decode() if isinstance(prior_raw, bytes) else str(prior_raw)
+                if prior_id not in self._attempts:
+                    await self.cancel(
+                        prior_id,
+                        org_id=org_id,
+                        workspace_id=workspace_id,
+                        user_id=user_id,
+                    )
 
         attempt_id = f"fqr_{secrets.token_urlsafe(12)}"
         rec = _AttemptRecord(
@@ -226,6 +409,7 @@ class FeishuQrRegistrationManager:
             updated_at=now,
         )
         self._attempts[attempt_id] = rec
+        await self._persist_record(rec)
         rec.task = asyncio.create_task(self._run_attempt(rec))
 
         try:
@@ -236,9 +420,10 @@ class FeishuQrRegistrationManager:
                 rec.state = "error"
                 rec.error_code = "qr_timeout"
                 rec.error_message = "Timed out waiting for Feishu QR code."
+        await self._persist_record(rec)
         return rec.snapshot()
 
-    def get_status(
+    async def get_status(
         self,
         attempt_id: str,
         *,
@@ -253,9 +438,17 @@ class FeishuQrRegistrationManager:
             workspace_id=workspace_id,
             user_id=user_id,
         )
-        return rec.snapshot() if rec is not None else None
+        if rec is not None:
+            return rec.snapshot()
+        data = await self._load_redis_scoped(
+            attempt_id,
+            org_id=org_id,
+            workspace_id=workspace_id,
+            user_id=user_id,
+        )
+        return self._snapshot_from_dict(data) if data is not None else None
 
-    def cancel(
+    async def cancel(
         self,
         attempt_id: str,
         *,
@@ -270,11 +463,34 @@ class FeishuQrRegistrationManager:
             workspace_id=workspace_id,
             user_id=user_id,
         )
-        if rec is None:
+        if rec is not None:
+            if rec.state in _ACTIVE_STATES and rec.state != "connecting":
+                self._cancel_record(rec, datetime.now(UTC))
+                await self._persist_record(rec)
+            return rec.snapshot()
+
+        data = await self._load_redis_scoped(
+            attempt_id,
+            org_id=org_id,
+            workspace_id=workspace_id,
+            user_id=user_id,
+        )
+        if data is None:
             return None
-        if rec.state in _ACTIVE_STATES and rec.state != "connecting":
-            self._cancel_record(rec, datetime.now(UTC))
-        return rec.snapshot()
+        if data.get("state") in _ACTIVE_STATES and data.get("state") != "connecting":
+            assert self._redis is not None
+            data["state"] = "cancelled"
+            data["error_code"] = "abort"
+            data["error_message"] = "Registration was cancelled."
+            data["updated_at"] = utc_isoformat(datetime.now(UTC))
+            await self._redis.set(
+                self._attempt_key(attempt_id),
+                json.dumps(data),
+                ex=max(60, int(_TERMINAL_RETENTION.total_seconds())),
+            )
+            await self._redis.delete(self._active_key(org_id, workspace_id, user_id))
+            await self._redis.publish(self._cancel_channel, attempt_id)
+        return self._snapshot_from_dict(data)
 
     async def shutdown(self) -> None:
         """Cancel all in-flight QR registration tasks during app shutdown."""
@@ -286,6 +502,12 @@ class FeishuQrRegistrationManager:
                 tasks.append(rec.task)
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        listener = self._cancel_listener_task
+        self._cancel_listener_task = None
+        if listener is not None and not listener.done():
+            listener.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await listener
 
     def _cancel_record(self, rec: _AttemptRecord, now: datetime) -> None:
         rec.state = "cancelled"
@@ -308,6 +530,7 @@ class FeishuQrRegistrationManager:
             rec.state = "qr_ready"
             rec.updated_at = now
             rec.qr_ready_event.set()
+            self._persist_bg(rec)
 
         def on_status_change(info: dict[str, Any]) -> None:
             if rec.state not in _ACTIVE_STATES or rec.state == "connecting":
@@ -319,9 +542,11 @@ class FeishuQrRegistrationManager:
                 rec.domain = "lark"
                 rec.state = "domain_switched"
                 rec.updated_at = now
+                self._persist_bg(rec)
             elif status_val in ("polling", "slow_down"):
                 rec.state = status_val
                 rec.updated_at = now
+                self._persist_bg(rec)
 
         try:
             result = await self._register_app(
@@ -341,6 +566,7 @@ class FeishuQrRegistrationManager:
                 rec.error_message = "Registration was cancelled."
                 rec.updated_at = datetime.now(UTC)
             rec.qr_ready_event.set()
+            await self._persist_record(rec)
             return
         except AppAccessDeniedError:
             rec.state = "error"
@@ -348,6 +574,7 @@ class FeishuQrRegistrationManager:
             rec.error_message = "Authorization was denied in Feishu/Lark."
             rec.updated_at = datetime.now(UTC)
             rec.qr_ready_event.set()
+            await self._persist_record(rec)
             return
         except AppExpiredError:
             rec.state = "expired"
@@ -355,6 +582,7 @@ class FeishuQrRegistrationManager:
             rec.error_message = "The registration QR code expired."
             rec.updated_at = datetime.now(UTC)
             rec.qr_ready_event.set()
+            await self._persist_record(rec)
             return
         except RegisterAppError as exc:
             logger.warning("[FeishuQR] register_app failed: {}", exc.code)
@@ -363,6 +591,7 @@ class FeishuQrRegistrationManager:
             rec.error_message = "Unable to complete Feishu app registration."
             rec.updated_at = datetime.now(UTC)
             rec.qr_ready_event.set()
+            await self._persist_record(rec)
             return
         except Exception:
             logger.opt(exception=True).warning("[FeishuQR] unexpected error during register_app")
@@ -371,6 +600,7 @@ class FeishuQrRegistrationManager:
             rec.error_message = "Unable to complete Feishu app registration."
             rec.updated_at = datetime.now(UTC)
             rec.qr_ready_event.set()
+            await self._persist_record(rec)
             return
 
         if rec.state in ("cancelled", "expired"):
@@ -388,6 +618,7 @@ class FeishuQrRegistrationManager:
             rec.error_code = "invalid_credentials"
             rec.error_message = "Feishu registration returned invalid credentials."
             rec.updated_at = datetime.now(UTC)
+            await self._persist_record(rec)
             return
 
         user_info = result.get("user_info") or {}
@@ -398,14 +629,17 @@ class FeishuQrRegistrationManager:
 
         rec.state = "connecting"
         rec.updated_at = datetime.now(UTC)
+        await self._persist_record(rec)
 
         try:
             account = await rec.connect_bot(client_id, client_secret, rec.domain)
         except ValueError as exc:
+            msg = str(exc)
             rec.state = "error"
-            rec.error_code = "connect_conflict"
-            rec.error_message = str(exc)
+            rec.error_code = "connect_conflict" if "already exists" in msg else "connect_failed"
+            rec.error_message = msg
             rec.updated_at = datetime.now(UTC)
+            await self._persist_record(rec)
             return
         except Exception:
             logger.opt(exception=True).warning("[FeishuQR] failed to connect registered bot")
@@ -413,8 +647,10 @@ class FeishuQrRegistrationManager:
             rec.error_code = "connect_failed"
             rec.error_message = "Bot was created, but CubePlex could not connect to it."
             rec.updated_at = datetime.now(UTC)
+            await self._persist_record(rec)
             return
 
         rec.account = account
         rec.state = "succeeded"
         rec.updated_at = datetime.now(UTC)
+        await self._persist_record(rec)

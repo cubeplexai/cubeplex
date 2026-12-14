@@ -1,17 +1,21 @@
-"""In-process pub/sub for user-scoped async events.
-
-Single-instance only — when cubeplex scales horizontally, swap the body for
-Redis pub/sub keeping the same publish_local / subscribe interface.
-"""
+"""User-scoped async event pub/sub (in-process or Redis-backed for multi-instance)."""
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+from loguru import logger
 
 from cubeplex.models.user_event import UserEventType
+
+if TYPE_CHECKING:
+    from redis.asyncio import Redis
+    from redis.asyncio.client import PubSub
 
 
 @dataclass(frozen=True)
@@ -23,16 +27,136 @@ class UserEventDTO:
     payload: dict[str, Any]
     created_at_iso: str
 
+    def to_json(self) -> str:
+        return json.dumps(
+            {
+                "id": self.id,
+                "user_id": self.user_id,
+                "workspace_id": self.workspace_id,
+                "type": self.type.value,
+                "payload": self.payload,
+                "created_at_iso": self.created_at_iso,
+            }
+        )
+
+    @classmethod
+    def from_json(cls, raw: str | bytes) -> UserEventDTO:
+        data = json.loads(raw)
+        return cls(
+            id=str(data["id"]),
+            user_id=str(data["user_id"]),
+            workspace_id=data.get("workspace_id"),
+            type=UserEventType(data["type"]),
+            payload=data.get("payload") or {},
+            created_at_iso=str(data["created_at_iso"]),
+        )
+
 
 class UserEventBus:
-    def __init__(self) -> None:
-        self._subscribers: dict[str, set[asyncio.Queue[UserEventDTO]]] = {}
+    """User-scoped event bus supporting both in-process and Redis pub/sub fan-out."""
 
-    async def publish_local(self, event: UserEventDTO) -> None:
-        """Fan out to live subscribers. Caller is responsible for DB persist."""
+    def __init__(self, *, redis: Redis | None = None, key_prefix: str = "cubeplex") -> None:
+        self._redis = redis
+        self._channel = f"{key_prefix}:user_events"
+        self._subscribers: dict[str, set[asyncio.Queue[UserEventDTO]]] = {}
+        self._listener_task: asyncio.Task[None] | None = None
+        self._pubsub: PubSub | None = None
+
+    async def start(self) -> None:
+        """Start the Redis pub/sub listener if Redis is configured."""
+        if self._redis is None or (
+            self._listener_task is not None and not self._listener_task.done()
+        ):
+            return
+        pubsub = self._redis.pubsub()
+        await pubsub.subscribe(self._channel)
+        self._pubsub = pubsub
+        self._listener_task = asyncio.create_task(
+            self._listen_loop(pubsub), name="user-event-bus-listener"
+        )
+
+    async def stop(self) -> None:
+        """Stop the Redis pub/sub listener and close its subscription."""
+        task = self._listener_task
+        self._listener_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        pubsub = self._pubsub
+        self._pubsub = None
+        if pubsub is not None:
+            with contextlib.suppress(Exception):
+                await pubsub.unsubscribe(self._channel)
+            with contextlib.suppress(Exception):
+                await pubsub.aclose()  # type: ignore[no-untyped-call]
+
+    def _ensure_listener(self) -> None:
+        if self._redis is None:
+            return
+        if self._listener_task is not None and not self._listener_task.done():
+            return
+        with contextlib.suppress(RuntimeError):
+            self._listener_task = asyncio.create_task(
+                self._lazy_listen(), name="user-event-bus-listener"
+            )
+
+    async def _lazy_listen(self) -> None:
+        assert self._redis is not None
+        pubsub = self._redis.pubsub()
+        await pubsub.subscribe(self._channel)
+        self._pubsub = pubsub
+        await self._listen_loop(pubsub)
+
+    async def _listen_loop(self, pubsub: PubSub) -> None:
+        while True:
+            try:
+                async for msg in pubsub.listen():
+                    if msg.get("type") != "message":
+                        continue
+                    data = msg.get("data")
+                    if not data:
+                        continue
+                    try:
+                        event = UserEventDTO.from_json(data)
+                    except Exception:
+                        logger.opt(exception=True).warning(
+                            "[UserEventBus] failed to decode pubsub payload"
+                        )
+                        continue
+                    self._deliver_local(event)
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.opt(exception=True).warning(
+                    "[UserEventBus] pubsub listener error; reconnecting in 1s"
+                )
+                with contextlib.suppress(Exception):
+                    await pubsub.aclose()  # type: ignore[no-untyped-call]
+                await asyncio.sleep(1.0)
+                if self._redis is None:
+                    return
+                pubsub = self._redis.pubsub()
+                await pubsub.subscribe(self._channel)
+                self._pubsub = pubsub
+
+    def _deliver_local(self, event: UserEventDTO) -> None:
         queues = list(self._subscribers.get(event.user_id, ()))
         for q in queues:
             q.put_nowait(event)
+
+    async def publish_local(self, event: UserEventDTO) -> None:
+        """Fan out to live subscribers across all instances (via Redis if configured)."""
+        if self._redis is not None:
+            try:
+                await self._redis.publish(self._channel, event.to_json())
+                return
+            except Exception:
+                logger.opt(exception=True).warning(
+                    "[UserEventBus] Redis publish failed; falling back to local delivery"
+                )
+        self._deliver_local(event)
 
     def subscribe(self, user_id: str) -> tuple[asyncio.Queue[UserEventDTO], Callable[[], None]]:
         """Return a (queue, unsubscribe) pair.
@@ -43,6 +167,7 @@ class UserEventBus:
         Queue.get() is a plain coroutine that works safely with
         asyncio.wait_for, unlike async_generator.__anext__ on Python 3.13+.
         """
+        self._ensure_listener()
         q: asyncio.Queue[UserEventDTO] = asyncio.Queue()
         self._subscribers.setdefault(user_id, set()).add(q)
 

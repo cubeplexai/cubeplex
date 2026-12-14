@@ -152,3 +152,53 @@ async def test_multiple_subscribers_same_user() -> None:
     await asyncio.wait_for(task_b, timeout=1.0)
     assert received_a[0].id == "uev_4"
     assert received_b[0].id == "uev_4"
+
+
+@pytest.mark.asyncio
+async def test_cross_instance_redis_pubsub() -> None:
+    """An event published on instance A is delivered to a subscriber on instance B."""
+    import fakeredis.aioredis
+
+    server = fakeredis.aioredis.FakeServer()
+    redis_a = fakeredis.aioredis.FakeRedis(server=server)
+    redis_b = fakeredis.aioredis.FakeRedis(server=server)
+
+    bus_a = UserEventBus(redis=redis_a, key_prefix="test")
+    bus_b = UserEventBus(redis=redis_b, key_prefix="test")
+    await bus_a.start()
+    await bus_b.start()
+
+    received: list[UserEventDTO] = []
+
+    async def consume_on_b() -> None:
+        q, unsubscribe = bus_b.subscribe("usr_cross")
+        try:
+            ev = await q.get()
+            received.append(ev)
+        finally:
+            unsubscribe()
+
+    consumer = asyncio.create_task(consume_on_b())
+    await asyncio.sleep(0)
+
+    try:
+        await bus_a.publish_local(
+            UserEventDTO(
+                id="uev_cross_1",
+                user_id="usr_cross",
+                workspace_id="ws_1",
+                type=UserEventType.MEMORY_UPDATED,
+                payload={"source": "instance_a"},
+                created_at_iso="2026-12-14T00:00:00+00:00",
+            )
+        )
+        await asyncio.wait_for(consumer, timeout=1.0)
+        assert len(received) == 1
+        assert received[0].id == "uev_cross_1"
+        assert received[0].workspace_id == "ws_1"
+        assert received[0].payload == {"source": "instance_a"}
+    finally:
+        await bus_a.stop()
+        await bus_b.stop()
+        await redis_a.aclose()
+        await redis_b.aclose()

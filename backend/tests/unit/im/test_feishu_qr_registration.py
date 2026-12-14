@@ -78,7 +78,7 @@ async def test_qr_registration_success_and_domain_switch() -> None:
     proceed.set()
     for _ in range(20):
         await asyncio.sleep(0.01)
-        cur = mgr.get_status(
+        cur = await mgr.get_status(
             snap.attempt_id,
             org_id="org-1",
             workspace_id="ws-1",
@@ -118,18 +118,21 @@ async def test_qr_registration_scope_isolation_and_cancel() -> None:
     )
 
     assert (
-        mgr.get_status(snap.attempt_id, org_id="org-1", workspace_id="ws-1", user_id="user-2")
+        await mgr.get_status(snap.attempt_id, org_id="org-1", workspace_id="ws-1", user_id="user-2")
         is None
     )
     assert (
-        mgr.get_status(snap.attempt_id, org_id="org-1", workspace_id="ws-2", user_id="user-1")
+        await mgr.get_status(snap.attempt_id, org_id="org-1", workspace_id="ws-2", user_id="user-1")
         is None
     )
     assert (
-        mgr.cancel(snap.attempt_id, org_id="org-1", workspace_id="ws-1", user_id="user-2") is None
+        await mgr.cancel(snap.attempt_id, org_id="org-1", workspace_id="ws-1", user_id="user-2")
+        is None
     )
 
-    cancelled = mgr.cancel(snap.attempt_id, org_id="org-1", workspace_id="ws-1", user_id="user-1")
+    cancelled = await mgr.cancel(
+        snap.attempt_id, org_id="org-1", workspace_id="ws-1", user_id="user-1"
+    )
     assert cancelled is not None
     assert cancelled.state == "cancelled"
     assert cancelled.error_code == "abort"
@@ -153,7 +156,7 @@ async def test_qr_registration_denied_and_expired() -> None:
         org_id="org-1", workspace_id="ws-1", user_id="user-1", connect_bot=fake_connect
     )
     await asyncio.sleep(0.02)
-    res1 = mgr_denied.get_status(
+    res1 = await mgr_denied.get_status(
         s1.attempt_id, org_id="org-1", workspace_id="ws-1", user_id="user-1"
     )
     assert res1 is not None
@@ -165,7 +168,7 @@ async def test_qr_registration_denied_and_expired() -> None:
         org_id="org-1", workspace_id="ws-1", user_id="user-1", connect_bot=fake_connect
     )
     await asyncio.sleep(0.02)
-    res2 = mgr_expired.get_status(
+    res2 = await mgr_expired.get_status(
         s2.attempt_id, org_id="org-1", workspace_id="ws-1", user_id="user-1"
     )
     assert res2 is not None
@@ -210,7 +213,7 @@ async def test_qr_registration_supersede_timeout_prune_and_shutdown() -> None:
     second = await mgr.start(
         org_id="org-1", workspace_id="ws-1", user_id="user-1", connect_bot=fake_connect
     )
-    first_after = mgr.get_status(
+    first_after = await mgr.get_status(
         first.attempt_id, org_id="org-1", workspace_id="ws-1", user_id="user-1"
     )
     assert first_after is not None
@@ -219,7 +222,7 @@ async def test_qr_registration_supersede_timeout_prune_and_shutdown() -> None:
     # Force expiry check on second attempt via expires_at
     rec = mgr._attempts[second.attempt_id]
     rec.expires_at = datetime.now(UTC) - timedelta(seconds=1)
-    expired = mgr.get_status(
+    expired = await mgr.get_status(
         second.attempt_id, org_id="org-1", workspace_id="ws-1", user_id="user-1"
     )
     assert expired is not None
@@ -234,7 +237,7 @@ async def test_qr_registration_supersede_timeout_prune_and_shutdown() -> None:
     assert third.attempt_id in mgr._attempts
 
     await mgr.shutdown()
-    third_after = mgr.get_status(
+    third_after = await mgr.get_status(
         third.attempt_id, org_id="org-1", workspace_id="ws-1", user_id="user-1"
     )
     assert third_after is not None
@@ -263,7 +266,10 @@ async def test_qr_registration_sdk_and_connect_errors() -> None:
         return {"client_id": "cli_ok", "client_secret": "sec_ok"}
 
     async def conflict_connect(aid: str, sec: str, dom: FeishuDomain) -> IMAccountOut:
-        raise ValueError("already connected")
+        raise ValueError(f"feishu account already exists for app_id={aid}")
+
+    async def hydrate_fail_connect(aid: str, sec: str, dom: FeishuDomain) -> IMAccountOut:
+        raise ValueError(f"could not hydrate bot_open_id for app_id={aid}")
 
     async def crash_connect(aid: str, sec: str, dom: FeishuDomain) -> IMAccountOut:
         raise RuntimeError("db down")
@@ -278,13 +284,16 @@ async def test_qr_registration_sdk_and_connect_errors() -> None:
             org_id="org-1", workspace_id="ws-1", user_id="user-1", connect_bot=fake_connect
         )
         await asyncio.sleep(0.02)
-        res = mgr.get_status(s.attempt_id, org_id="org-1", workspace_id="ws-1", user_id="user-1")
+        res = await mgr.get_status(
+            s.attempt_id, org_id="org-1", workspace_id="ws-1", user_id="user-1"
+        )
         assert res is not None
         assert res.state == "error"
         assert res.error_code == expected_code
 
     for conn_fn, expected_code in [
         (conflict_connect, "connect_conflict"),
+        (hydrate_fail_connect, "connect_failed"),
         (crash_connect, "connect_failed"),
     ]:
         mgr = FeishuQrRegistrationManager(register_app=valid_creds)
@@ -292,7 +301,71 @@ async def test_qr_registration_sdk_and_connect_errors() -> None:
             org_id="org-1", workspace_id="ws-1", user_id="user-1", connect_bot=conn_fn
         )
         await asyncio.sleep(0.02)
-        res = mgr.get_status(s.attempt_id, org_id="org-1", workspace_id="ws-1", user_id="user-1")
+        res = await mgr.get_status(
+            s.attempt_id, org_id="org-1", workspace_id="ws-1", user_id="user-1"
+        )
         assert res is not None
         assert res.state == "error"
         assert res.error_code == expected_code
+
+
+@pytest.mark.asyncio
+async def test_qr_registration_cross_instance_poll_and_cancel() -> None:
+    import fakeredis.aioredis
+
+    server = fakeredis.aioredis.FakeServer()
+    redis_a = fakeredis.aioredis.FakeRedis(server=server)
+    redis_b = fakeredis.aioredis.FakeRedis(server=server)
+    gate = asyncio.Event()
+
+    async def fake_register_app(**kwargs: Any) -> dict[str, Any]:
+        kwargs["on_qr_code"]({"url": "https://open.feishu.cn/qr", "expire_in": 300})
+        await gate.wait()
+        return {"client_id": "cli_multi", "client_secret": "sec_multi"}
+
+    async def fake_connect(app_id: str, app_secret: str, domain: FeishuDomain) -> IMAccountOut:
+        return _dummy_account(app_id, domain)
+
+    mgr_a = FeishuQrRegistrationManager(register_app=fake_register_app, redis=redis_a)
+    mgr_b = FeishuQrRegistrationManager(register_app=fake_register_app, redis=redis_b)
+
+    try:
+        started = await mgr_a.start(
+            org_id="org-1", workspace_id="ws-1", user_id="user-1", connect_bot=fake_connect
+        )
+        assert started.state == "qr_ready"
+
+        # Poll from instance B (which did not start the attempt)
+        polled = await mgr_b.get_status(
+            started.attempt_id, org_id="org-1", workspace_id="ws-1", user_id="user-1"
+        )
+        assert polled is not None
+        assert polled.state == "qr_ready"
+        assert polled.qr_url == "https://open.feishu.cn/qr"
+
+        # Wrong scope returns None even via Redis
+        assert (
+            await mgr_b.get_status(
+                started.attempt_id, org_id="org-1", workspace_id="ws-1", user_id="other"
+            )
+            is None
+        )
+
+        # Cancel from instance B cancels the background task on instance A
+        cancelled = await mgr_b.cancel(
+            started.attempt_id, org_id="org-1", workspace_id="ws-1", user_id="user-1"
+        )
+        assert cancelled is not None
+        assert cancelled.state == "cancelled"
+
+        await asyncio.sleep(0.05)
+        on_a = await mgr_a.get_status(
+            started.attempt_id, org_id="org-1", workspace_id="ws-1", user_id="user-1"
+        )
+        assert on_a is not None
+        assert on_a.state == "cancelled"
+    finally:
+        await mgr_a.shutdown()
+        await mgr_b.shutdown()
+        await redis_a.aclose()
+        await redis_b.aclose()
