@@ -264,7 +264,11 @@ async def lifespan(_app: FastAPI):  # type: ignore
         from cubeplex.desktop.registry import DesktopDeviceRouter
         from cubeplex.services.user_event_bus import UserEventBus
 
-        _app.state.user_event_bus = UserEventBus()
+        _app.state.user_event_bus = UserEventBus(
+            redis=redis_client,
+            key_prefix=_app.state.redis_key_prefix,
+        )
+        await _app.state.user_event_bus.start()
         _app.state.desktop_device_router = DesktopDeviceRouter(
             redis=redis_client,
             key_prefix=_app.state.redis_key_prefix,
@@ -583,6 +587,9 @@ async def lifespan(_app: FastAPI):  # type: ignore
     logger.info("Shutdown phase 2/5: stopping background services and connectors")
     if run_manager is not None:
         await run_manager.stop_stop_recovery()
+    _user_event_bus = getattr(_app.state, "user_event_bus", None)
+    if _user_event_bus is not None:
+        await _user_event_bus.stop()
     await _stop_sandbox_background_tasks(
         background_task_coordinator,
         delivery_task,

@@ -635,7 +635,10 @@ async def list_identity_links(
 def _get_qr_manager(request: Request) -> FeishuQrRegistrationManager:
     mgr = getattr(request.app.state, "feishu_qr_manager", None)
     if mgr is None:
-        mgr = FeishuQrRegistrationManager()
+        mgr = FeishuQrRegistrationManager(
+            redis=getattr(request.app.state, "redis", None),
+            key_prefix=getattr(request.app.state, "redis_key_prefix", "cubeplex"),
+        )
         request.app.state.feishu_qr_manager = mgr
     return mgr
 
@@ -720,7 +723,7 @@ async def get_feishu_qr_status(
     if workspace_id != ctx.workspace_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="workspace mismatch")
     mgr = _get_qr_manager(request)
-    snap = mgr.get_status(
+    snap = await mgr.get_status(
         attempt_id,
         org_id=ctx.org_id,
         workspace_id=ctx.workspace_id,
@@ -742,7 +745,7 @@ async def cancel_feishu_qr(
     if workspace_id != ctx.workspace_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="workspace mismatch")
     mgr = _get_qr_manager(request)
-    snap = mgr.cancel(
+    snap = await mgr.cancel(
         attempt_id,
         org_id=ctx.org_id,
         workspace_id=ctx.workspace_id,
