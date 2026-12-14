@@ -1,6 +1,23 @@
-import { useEffect, useState, type ReactNode } from 'react'
-import { ExternalLink, FileText, Image as ImageIcon, Scissors } from 'lucide-react'
-import type { ApiClient, CitationData, MessageAttachment } from '@cubeplex/core'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
+import {
+  ArrowUpRight,
+  Check,
+  Copy,
+  ExternalLink,
+  FileText,
+  GitBranch,
+  Image as ImageIcon,
+  Info,
+  Scissors,
+  Sparkle,
+} from 'lucide-react'
+import {
+  listMemory,
+  type ApiClient,
+  type CitationData,
+  type MemoryItem,
+  type MessageAttachment,
+} from '@cubeplex/core'
 import { MetaCopyButton, MetaModelChip, MetaTimeChip } from '@cubeplex/ui'
 import type { DesktopLocale } from '@shared/types'
 import { t } from '../lib/i18n'
@@ -205,26 +222,275 @@ export function CitationsBar({
   )
 }
 
+function formatRelativeTime(
+  timestamp: number | null | undefined,
+  locale: DesktopLocale,
+): { relative: string; absolute: string } | null {
+  if (timestamp == null || timestamp <= 0) return null
+  const ms = timestamp > 1e12 ? timestamp : timestamp * 1000
+  const date = new Date(ms)
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000))
+  const absolute = date.toLocaleString(locale === 'zh' ? 'zh-CN' : 'en-US')
+
+  let relative: string
+  if (diffSec < 60) {
+    relative = t(locale, 'justNow')
+  } else if (diffSec < 3600) {
+    const mins = Math.floor(diffSec / 60)
+    relative = locale === 'zh' ? `${mins} 分钟前` : `${mins}m ago`
+  } else if (diffSec < 86400) {
+    const hrs = Math.floor(diffSec / 3600)
+    relative = locale === 'zh' ? `${hrs} 小时前` : `${hrs}h ago`
+  } else if (diffSec < 86400 * 7) {
+    const days = Math.floor(diffSec / 86400)
+    relative = locale === 'zh' ? `${days} 天前` : `${days}d ago`
+  } else {
+    relative = date.toLocaleDateString(locale === 'zh' ? 'zh-CN' : 'en-US', {
+      month: 'short',
+      day: 'numeric',
+    })
+  }
+  return { relative, absolute }
+}
+
+function DesktopMemoryChip({
+  workspaceId,
+  conversationId,
+  apiClient,
+  baseUrl,
+  onOpenExternalUrl,
+  locale = 'en',
+}: {
+  workspaceId?: string | null
+  conversationId: string
+  apiClient: ApiClient
+  baseUrl?: string
+  onOpenExternalUrl?: (url: string) => void
+  locale?: DesktopLocale
+}) {
+  const [items, setItems] = useState<MemoryItem[]>([])
+  const [open, setOpen] = useState(false)
+  const containerRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    let cancelled = false
+    void listMemory(apiClient, {
+      source_conversation_id: conversationId,
+      status: 'active',
+    })
+      .then((list) => {
+        if (!cancelled) setItems(list)
+      })
+      .catch(() => {
+        if (!cancelled) setItems([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [apiClient, conversationId])
+
+  useEffect(() => {
+    if (!open) return
+    const onDocClick = (e: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+        setOpen(false)
+      }
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false)
+    }
+    document.addEventListener('mousedown', onDocClick)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', onDocClick)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [open])
+
+  if (items.length === 0) return null
+
+  const memoryPageUrl =
+    baseUrl && workspaceId
+      ? `${baseUrl}/w/${workspaceId}/memory?conversation=${conversationId}`
+      : null
+
+  return (
+    <div ref={containerRef} className="relative inline-flex">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        aria-label={t(locale, 'memory')}
+        className="group/chip inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+      >
+        <Sparkle aria-hidden className="size-3.5" />
+        <span className="font-mono tabular-nums">{items.length}</span>
+        <span className="hidden group-hover/chip:inline">{t(locale, 'memory')}</span>
+      </button>
+
+      {open && (
+        <div className="absolute bottom-full left-0 z-40 mb-1.5 w-80 rounded-lg border border-border bg-popover p-0 text-xs shadow-lg">
+          <div className="flex items-center justify-between border-b border-border/50 px-3 py-2">
+            <span className="font-medium text-foreground/70">
+              {t(locale, 'memoryPopoverTitle')}
+            </span>
+            {memoryPageUrl && onOpenExternalUrl && (
+              <button
+                type="button"
+                onClick={() => onOpenExternalUrl(memoryPageUrl)}
+                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+              >
+                {t(locale, 'openInWeb')}
+                <ArrowUpRight className="size-3" />
+              </button>
+            )}
+          </div>
+          <div className="max-h-64 space-y-2 overflow-y-auto px-3 py-2">
+            {items.map((m) => (
+              <div
+                key={m.id}
+                className="rounded-md border border-border/60 bg-muted/30 px-2.5 py-1.5 text-foreground/90"
+              >
+                {m.content}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function DesktopRunInfoChip({ runId, locale = 'en' }: { runId: string; locale?: DesktopLocale }) {
+  const [open, setOpen] = useState(false)
+  const [copied, setCopied] = useState(false)
+  const containerRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!open) return
+    const onDocClick = (e: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+        setOpen(false)
+      }
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false)
+    }
+    document.addEventListener('mousedown', onDocClick)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', onDocClick)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [open])
+
+  return (
+    <div ref={containerRef} className="relative inline-flex">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        aria-label={t(locale, 'runInfo')}
+        className="group/chip inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+      >
+        <Info aria-hidden className="size-3.5" />
+        <span className="hidden group-hover/chip:inline">{t(locale, 'runInfo')}</span>
+      </button>
+
+      {open && (
+        <div className="absolute bottom-full left-0 z-40 mb-1.5 w-64 rounded-lg border border-border bg-popover px-3 py-2 text-xs shadow-lg">
+          <div className="mb-1 text-[11px] font-medium text-muted-foreground">
+            {t(locale, 'runId')}
+          </div>
+          <div className="flex items-center gap-1.5">
+            <code className="min-w-0 flex-1 truncate rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground">
+              {runId}
+            </code>
+            <button
+              type="button"
+              onClick={() => {
+                void navigator.clipboard
+                  ?.writeText(runId)
+                  .then(() => {
+                    setCopied(true)
+                    window.setTimeout(() => setCopied(false), 1500)
+                  })
+                  .catch(() => {})
+              }}
+              aria-label={t(locale, 'copy')}
+              className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
+            >
+              {copied ? (
+                <Check className="size-3.5 text-success-fg" />
+              ) : (
+                <Copy className="size-3.5" />
+              )}
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function DesktopForkButton({
+  runId,
+  onFork,
+  locale = 'en',
+}: {
+  runId: string
+  onFork: (runId: string) => Promise<void>
+  locale?: DesktopLocale
+}) {
+  const [busy, setBusy] = useState(false)
+  return (
+    <button
+      type="button"
+      disabled={busy}
+      onClick={() => {
+        if (busy) return
+        setBusy(true)
+        void onFork(runId).finally(() => setBusy(false))
+      }}
+      aria-label={t(locale, 'fork')}
+      className="group/chip inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-60"
+    >
+      <GitBranch aria-hidden className="size-3.5" />
+      <span className="hidden group-hover/chip:inline">{t(locale, 'fork')}</span>
+    </button>
+  )
+}
+
 export function MessageActionBar({
   text,
   timestamp,
   modelId,
+  runId,
+  workspaceId,
+  conversationId,
+  apiClient,
+  baseUrl,
+  showMemory = false,
+  onForkRun,
+  onOpenExternalUrl,
   locale = 'en',
   extra,
 }: {
   text: string
   timestamp?: number | null
   modelId?: string
+  runId?: string | null
+  workspaceId?: string | null
+  conversationId?: string | null
+  apiClient?: ApiClient | null
+  baseUrl?: string
+  showMemory?: boolean
+  onForkRun?: (runId: string) => Promise<void>
+  onOpenExternalUrl?: (url: string) => void
   locale?: DesktopLocale
   extra?: ReactNode
 }) {
-  const formattedTime =
-    timestamp != null && timestamp > 0
-      ? new Date(timestamp > 1e12 ? timestamp : timestamp * 1000).toLocaleTimeString([], {
-          hour: '2-digit',
-          minute: '2-digit',
-        })
-      : null
+  const time = formatRelativeTime(timestamp, locale)
 
   return (
     <>
@@ -233,8 +499,20 @@ export function MessageActionBar({
         labels={{ copy: t(locale, 'copy'), copied: t(locale, 'copied') }}
       />
       {extra}
+      {showMemory && conversationId && apiClient && (
+        <DesktopMemoryChip
+          workspaceId={workspaceId}
+          conversationId={conversationId}
+          apiClient={apiClient}
+          baseUrl={baseUrl}
+          onOpenExternalUrl={onOpenExternalUrl}
+          locale={locale}
+        />
+      )}
+      {runId && <DesktopRunInfoChip runId={runId} locale={locale} />}
+      {runId && onForkRun && <DesktopForkButton runId={runId} onFork={onForkRun} locale={locale} />}
       <MetaModelChip modelId={modelId} />
-      {formattedTime && <MetaTimeChip label={formattedTime} />}
+      {time && <MetaTimeChip label={time.relative} title={time.absolute} />}
     </>
   )
 }

@@ -76,6 +76,7 @@ import { TurnNavRail } from './TurnNavRail'
 export type ApprovalMode = 'ask' | 'trust_session' | 'full_auto'
 
 interface ChatWorkbenchProps {
+  workspaceId?: string | null
   conversationId: string | null
   title: string
   messages: Message[]
@@ -120,6 +121,7 @@ interface ChatWorkbenchProps {
   onToggleRightPanel: () => void
   onSend: (content: string) => Promise<boolean>
   onStop: () => void
+  onForkRun?: (runId: string) => Promise<void>
   onOpenExternalUrl: (url: string) => void
 }
 
@@ -371,6 +373,7 @@ function ConversationSkeleton({ locale = 'en' }: { locale?: DesktopLocale }) {
 }
 
 export function ChatWorkbench({
+  workspaceId,
   conversationId,
   title,
   messages,
@@ -408,6 +411,7 @@ export function ChatWorkbench({
   onToggleRightPanel,
   onSend,
   onStop,
+  onForkRun,
   onOpenExternalUrl,
 }: ChatWorkbenchProps) {
   const [draft, setDraft] = useState('')
@@ -792,8 +796,20 @@ export function ChatWorkbench({
                             text={row.copyText}
                             timestamp={msg.timestamp}
                             modelId={msg.model_id}
+                            runId={msg.run_id}
+                            workspaceId={workspaceId}
+                            conversationId={conversationId}
+                            apiClient={apiClient}
+                            baseUrl={baseUrl}
+                            showMemory={isLast}
+                            onForkRun={onForkRun}
+                            onOpenExternalUrl={onOpenExternalUrl}
                             locale={locale}
-                            extra={isLast ? <TokenUsageBar usage={usageSummary} /> : undefined}
+                            extra={
+                              isLast ? (
+                                <TokenUsageBar usage={usageSummary} locale={locale} />
+                              ) : undefined
+                            }
                           />
                         ) : undefined
                       }
