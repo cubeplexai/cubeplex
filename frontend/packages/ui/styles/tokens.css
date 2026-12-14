@@ -22,11 +22,11 @@
    Shared source of truth for @cubeplex/web and @cubeplex/desktop.
    Light mode is the default @theme; .dark overrides below. */
 @theme {
-  /* fonts: Geist + CJK fallback chain */
+  /* fonts: Geist + CJK fallback chain (fallbacks inside var() so non-Next hosts stay valid) */
   --font-sans:
-    var(--font-geist-sans), 'Geist', -apple-system, BlinkMacSystemFont, 'PingFang SC',
+    var(--font-geist-sans, 'Geist'), -apple-system, BlinkMacSystemFont, 'PingFang SC',
     'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
-  --font-mono: var(--font-geist-mono), ui-monospace, 'SFMono-Regular', monospace;
+  --font-mono: var(--font-geist-mono, ui-monospace), 'SFMono-Regular', monospace;
 
   --color-background: #ffffff;
   --color-foreground: #171717;
@@ -146,8 +146,8 @@
   }
 
   .operator-light {
-    --font-sans: var(--font-inter-tight), system-ui, -apple-system, sans-serif;
-    --font-mono: var(--font-jetbrains-mono), ui-monospace, 'SFMono-Regular', monospace;
+    --font-sans: var(--font-inter-tight, system-ui), -apple-system, sans-serif;
+    --font-mono: var(--font-jetbrains-mono, ui-monospace), 'SFMono-Regular', monospace;
 
     --color-background: #fafafa;
     --color-foreground: #0a0a0b;
@@ -195,8 +195,8 @@
   }
 
   .operator-dark {
-    --font-sans: var(--font-inter-tight), system-ui, -apple-system, sans-serif;
-    --font-mono: var(--font-jetbrains-mono), ui-monospace, 'SFMono-Regular', monospace;
+    --font-sans: var(--font-inter-tight, system-ui), -apple-system, sans-serif;
+    --font-mono: var(--font-jetbrains-mono, ui-monospace), 'SFMono-Regular', monospace;
 
     --color-background: #18181b;
     --color-foreground: #f4f4f5;
