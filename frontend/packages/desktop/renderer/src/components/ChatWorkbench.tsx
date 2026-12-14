@@ -796,6 +796,16 @@ export function ChatWorkbench({
                             text={row.copyText}
                             timestamp={msg.timestamp}
                             modelId={msg.model_id}
+                            contextTokens={
+                              isLast
+                                ? (usageSummary?.context_tokens ??
+                                  (usageSummary?.turn
+                                    ? usageSummary.turn.input_tokens +
+                                      usageSummary.turn.output_tokens
+                                    : null))
+                                : null
+                            }
+                            contextWindow={isLast ? (usageSummary?.context_window ?? null) : null}
                             runId={msg.run_id}
                             workspaceId={workspaceId}
                             conversationId={conversationId}

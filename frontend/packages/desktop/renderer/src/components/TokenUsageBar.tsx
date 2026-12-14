@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { BarChart3 } from 'lucide-react'
 import type { UsageSummary } from '@cubeplex/core'
-import { MetaContextUsageMeter } from '@cubeplex/ui'
 import type { DesktopLocale } from '@shared/types'
 import { t } from '../lib/i18n'
 
@@ -60,83 +59,74 @@ export function TokenUsageBar({ usage, locale = 'en' }: TokenUsageBarProps) {
       ? (ctxTokens / ctxWindow) * 100
       : null
 
-  if (!turn && !session && ctxPct === null) return null
+  if (!turn && !session) return null
 
   return (
-    <>
-      {(turn || session) && (
-        <div ref={containerRef} className="relative inline-flex">
-          <button
-            type="button"
-            onClick={() => setOpen((v) => !v)}
-            aria-expanded={open}
-            aria-label={t(locale, 'tokenUsage')}
-            className="group/chip inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
-          >
-            <BarChart3 aria-hidden className="size-3.5" />
-            <span className="hidden group-hover/chip:inline">{t(locale, 'tokenUsage')}</span>
-          </button>
+    <div ref={containerRef} className="relative inline-flex">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        aria-label={t(locale, 'tokenUsage')}
+        className="group/chip inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+      >
+        <BarChart3 aria-hidden className="size-3.5" />
+        <span className="hidden group-hover/chip:inline">{t(locale, 'tokenUsage')}</span>
+      </button>
 
-          {open && (
-            <div className="absolute bottom-full left-0 z-40 mb-1.5 w-72 space-y-3 rounded-lg border border-border bg-popover px-3 py-2.5 text-xs text-muted-foreground shadow-lg">
-              {turn && (
-                <div>
-                  <div className="mb-1 font-medium text-foreground/70">
-                    {t(locale, 'turnLabel')}
-                  </div>
-                  <div className="grid grid-cols-2 gap-x-4 gap-y-0.5">
-                    <span>{t(locale, 'inputTokens')}</span>
-                    <span className="text-right font-mono tabular-nums">
-                      {formatTokenCount(turn.input_tokens)}
-                    </span>
-                    <span>{t(locale, 'outputTokens')}</span>
-                    <span className="text-right font-mono tabular-nums">
-                      {formatTokenCount(turn.output_tokens)}
-                    </span>
-                    <span>{t(locale, 'cacheHitRate')}</span>
-                    <span className="text-right font-mono tabular-nums">
-                      {cacheHitRate(turn.input_tokens, turn.cache_read_tokens)}
-                    </span>
-                  </div>
-                </div>
-              )}
+      {open && (
+        <div className="absolute bottom-full left-0 z-40 mb-1.5 w-72 space-y-3 rounded-lg border border-border bg-popover px-3 py-2.5 text-xs text-muted-foreground shadow-lg">
+          {turn && (
+            <div>
+              <div className="mb-1 font-medium text-foreground/70">{t(locale, 'turnLabel')}</div>
+              <div className="grid grid-cols-2 gap-x-4 gap-y-0.5">
+                <span>{t(locale, 'inputTokens')}</span>
+                <span className="text-right font-mono tabular-nums">
+                  {formatTokenCount(turn.input_tokens)}
+                </span>
+                <span>{t(locale, 'outputTokens')}</span>
+                <span className="text-right font-mono tabular-nums">
+                  {formatTokenCount(turn.output_tokens)}
+                </span>
+                <span>{t(locale, 'cacheHitRate')}</span>
+                <span className="text-right font-mono tabular-nums">
+                  {cacheHitRate(turn.input_tokens, turn.cache_read_tokens)}
+                </span>
+              </div>
+            </div>
+          )}
 
-              {session && (
-                <div>
-                  <div className="mb-1 font-medium text-foreground/70">
-                    {t(locale, 'sessionLabel')}
+          {session && (
+            <div>
+              <div className="mb-1 font-medium text-foreground/70">{t(locale, 'sessionLabel')}</div>
+              <div className="grid grid-cols-2 gap-x-4 gap-y-0.5">
+                <span>{t(locale, 'totalTokens')}</span>
+                <span className="text-right font-mono tabular-nums">
+                  {formatTokenCount(session.total_input_tokens + session.total_output_tokens)}
+                </span>
+                <span>{t(locale, 'cacheHitRate')}</span>
+                <span className="text-right font-mono tabular-nums">
+                  {cacheHitRate(session.total_input_tokens, session.total_cache_read_tokens)}
+                </span>
+              </div>
+              {ctxPct !== null && (
+                <div className="mt-1.5">
+                  <div className="mb-0.5 flex items-center justify-between">
+                    <span>{t(locale, 'contextWindow')}</span>
+                    <span className="font-mono tabular-nums">{ctxPct.toFixed(1)}%</span>
                   </div>
-                  <div className="grid grid-cols-2 gap-x-4 gap-y-0.5">
-                    <span>{t(locale, 'totalTokens')}</span>
-                    <span className="text-right font-mono tabular-nums">
-                      {formatTokenCount(session.total_input_tokens + session.total_output_tokens)}
-                    </span>
-                    <span>{t(locale, 'cacheHitRate')}</span>
-                    <span className="text-right font-mono tabular-nums">
-                      {cacheHitRate(session.total_input_tokens, session.total_cache_read_tokens)}
-                    </span>
+                  <div className="h-1.5 overflow-hidden rounded-full bg-muted">
+                    <div
+                      className={`h-full rounded-full transition-all ${progressColor(ctxPct)}`}
+                      style={{ width: `${Math.min(ctxPct, 100)}%` }}
+                    />
                   </div>
-                  {ctxPct !== null && (
-                    <div className="mt-1.5">
-                      <div className="mb-0.5 flex items-center justify-between">
-                        <span>{t(locale, 'contextWindow')}</span>
-                        <span className="font-mono tabular-nums">{ctxPct.toFixed(1)}%</span>
-                      </div>
-                      <div className="h-1.5 overflow-hidden rounded-full bg-muted">
-                        <div
-                          className={`h-full rounded-full transition-all ${progressColor(ctxPct)}`}
-                          style={{ width: `${Math.min(ctxPct, 100)}%` }}
-                        />
-                      </div>
-                    </div>
-                  )}
                 </div>
               )}
             </div>
           )}
         </div>
       )}
-      <MetaContextUsageMeter used={ctxTokens} window={ctxWindow} />
-    </>
+    </div>
   )
 }

@@ -18,7 +18,7 @@ import {
   type MemoryItem,
   type MessageAttachment,
 } from '@cubeplex/core'
-import { MetaCopyButton, MetaModelChip, MetaTimeChip } from '@cubeplex/ui'
+import { MetaContextUsageMeter, MetaCopyButton, MetaTimeChip } from '@cubeplex/ui'
 import type { DesktopLocale } from '@shared/types'
 import { t } from '../lib/i18n'
 import {
@@ -361,7 +361,19 @@ function DesktopMemoryChip({
   )
 }
 
-function DesktopRunInfoChip({ runId, locale = 'en' }: { runId: string; locale?: DesktopLocale }) {
+function DesktopRunInfoChip({
+  runId,
+  modelId,
+  contextTokens,
+  contextWindow,
+  locale = 'en',
+}: {
+  runId?: string | null
+  modelId?: string | null
+  contextTokens?: number | null
+  contextWindow?: number | null
+  locale?: DesktopLocale
+}) {
   const [open, setOpen] = useState(false)
   const [copied, setCopied] = useState(false)
   const containerRef = useRef<HTMLDivElement>(null)
@@ -384,6 +396,10 @@ function DesktopRunInfoChip({ runId, locale = 'en' }: { runId: string; locale?: 
     }
   }, [open])
 
+  const hasContextUsage =
+    contextTokens != null && contextTokens > 0 && contextWindow != null && contextWindow > 0
+  if (!runId && !modelId && !hasContextUsage) return null
+
   return (
     <div ref={containerRef} className="relative inline-flex">
       <button
@@ -398,35 +414,57 @@ function DesktopRunInfoChip({ runId, locale = 'en' }: { runId: string; locale?: 
       </button>
 
       {open && (
-        <div className="absolute bottom-full left-0 z-40 mb-1.5 w-64 rounded-lg border border-border bg-popover px-3 py-2 text-xs shadow-lg">
-          <div className="mb-1 text-[11px] font-medium text-muted-foreground">
-            {t(locale, 'runId')}
-          </div>
-          <div className="flex items-center gap-1.5">
-            <code className="min-w-0 flex-1 truncate rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground">
-              {runId}
-            </code>
-            <button
-              type="button"
-              onClick={() => {
-                void navigator.clipboard
-                  ?.writeText(runId)
-                  .then(() => {
-                    setCopied(true)
-                    window.setTimeout(() => setCopied(false), 1500)
-                  })
-                  .catch(() => {})
-              }}
-              aria-label={t(locale, 'copy')}
-              className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
-            >
-              {copied ? (
-                <Check className="size-3.5 text-success-fg" />
-              ) : (
-                <Copy className="size-3.5" />
-              )}
-            </button>
-          </div>
+        <div className="absolute bottom-full left-0 z-40 mb-1.5 w-64 space-y-2 rounded-lg border border-border bg-popover px-3 py-2.5 text-xs shadow-lg">
+          {runId && (
+            <div className="space-y-1">
+              <div className="text-[11px] font-medium text-foreground/70">{t(locale, 'runId')}</div>
+              <div className="flex items-center gap-1.5">
+                <code className="min-w-0 flex-1 truncate rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground">
+                  {runId}
+                </code>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard
+                      ?.writeText(runId)
+                      .then(() => {
+                        setCopied(true)
+                        window.setTimeout(() => setCopied(false), 1500)
+                      })
+                      .catch(() => {})
+                  }}
+                  aria-label={t(locale, 'copy')}
+                  className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
+                >
+                  {copied ? (
+                    <Check className="size-3.5 text-success-fg" />
+                  ) : (
+                    <Copy className="size-3.5" />
+                  )}
+                </button>
+              </div>
+            </div>
+          )}
+          {modelId && (
+            <div className="space-y-1">
+              <div className="text-[11px] font-medium text-foreground/70">
+                {t(locale, 'modelLabel')}
+              </div>
+              <div className="font-mono text-[11px] text-foreground/90">{modelId}</div>
+            </div>
+          )}
+          {hasContextUsage && (
+            <div className="space-y-1">
+              <div className="text-[11px] font-medium text-foreground/70">
+                {t(locale, 'contextWindow')}
+              </div>
+              <MetaContextUsageMeter
+                used={contextTokens}
+                window={contextWindow}
+                className="px-0 py-0 text-[11px]"
+              />
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -465,6 +503,8 @@ export function MessageActionBar({
   text,
   timestamp,
   modelId,
+  contextTokens,
+  contextWindow,
   runId,
   workspaceId,
   conversationId,
@@ -479,6 +519,8 @@ export function MessageActionBar({
   text: string
   timestamp?: number | null
   modelId?: string
+  contextTokens?: number | null
+  contextWindow?: number | null
   runId?: string | null
   workspaceId?: string | null
   conversationId?: string | null
@@ -509,9 +551,14 @@ export function MessageActionBar({
           locale={locale}
         />
       )}
-      {runId && <DesktopRunInfoChip runId={runId} locale={locale} />}
+      <DesktopRunInfoChip
+        runId={runId}
+        modelId={modelId}
+        contextTokens={contextTokens}
+        contextWindow={contextWindow}
+        locale={locale}
+      />
       {runId && onForkRun && <DesktopForkButton runId={runId} onFork={onForkRun} locale={locale} />}
-      <MetaModelChip modelId={modelId} />
       {time && <MetaTimeChip label={time.relative} title={time.absolute} />}
     </>
   )

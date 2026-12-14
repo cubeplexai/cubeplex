@@ -17,13 +17,7 @@ import {
   useArtifactStore,
   useMessageStore,
 } from '@cubeplex/core'
-import {
-  AssistantMessageContainer,
-  MetaContextUsageMeter,
-  MetaModelChip,
-  StreamingDots,
-  ThinkingBlock,
-} from '@cubeplex/ui'
+import { AssistantMessageContainer, StreamingDots, ThinkingBlock } from '@cubeplex/ui'
 import { isMarkdownArtifact } from '@cubeplex/core'
 import { ArtifactCard } from './ArtifactCard'
 import { ImageArtifactCard } from './ImageArtifactCard'
@@ -611,6 +605,9 @@ export function AssistantMessage({
   const runChipEl = (
     <RunInfoChip
       runId={runChip.runId}
+      modelId={message?.model_id}
+      contextTokens={isLastRun ? (contextTokens ?? null) : null}
+      contextWindow={isLastRun ? (contextWindow ?? null) : null}
       status={runChip.status}
       error={runChipError}
       onRetry={runChip.onRetry}
@@ -697,7 +694,6 @@ export function AssistantMessage({
             showSessionView={isLastRun ?? false}
           />
         )}
-        {isLastRun && <MetaContextUsageMeter used={contextTokens} window={contextWindow} />}
         {isLastRun && workspaceId && (
           <MemoryUpdateChip conversationId={conversationId} workspaceId={workspaceId} />
         )}
@@ -710,7 +706,6 @@ export function AssistantMessage({
           activeRunId={activeRunId ?? null}
           isStreaming={isStreamingTurn ?? false}
         />
-        <MetaModelChip modelId={message.model_id} />
         <TimeChip timestamp={message.timestamp ?? null} />
       </>
     ) : undefined
