@@ -1,35 +1,9 @@
 'use client'
 
-import { useState } from 'react'
 import { useLocale, useTranslations } from 'next-intl'
-import { Check, Copy } from 'lucide-react'
+import { MetaCopyButton } from '@cubeplex/ui'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { bucketRelativeTime, formatAbsoluteTime } from '@/lib/formatTime'
-
-function copyText(text: string): Promise<void> {
-  if (navigator.clipboard?.writeText) {
-    return navigator.clipboard.writeText(text)
-  }
-  return new Promise((resolve, reject) => {
-    try {
-      const el = document.createElement('textarea')
-      el.value = text
-      el.style.cssText = 'position:fixed;opacity:0;top:0;left:0'
-      document.body.appendChild(el)
-      el.focus()
-      el.select()
-      const ok = document.execCommand('copy')
-      document.body.removeChild(el)
-      if (ok) {
-        resolve()
-      } else {
-        reject(new Error('execCommand failed'))
-      }
-    } catch (e) {
-      reject(e)
-    }
-  })
-}
 
 interface CopyButtonProps {
   // The text to copy. Empty string disables the button.
@@ -38,35 +12,7 @@ interface CopyButtonProps {
 
 export function CopyButton({ content }: CopyButtonProps) {
   const t = useTranslations('chat')
-  const [copied, setCopied] = useState(false)
-
-  const handleCopy = async () => {
-    if (!content) return
-    try {
-      await copyText(content)
-      setCopied(true)
-      window.setTimeout(() => setCopied(false), 1500)
-    } catch {
-      // Silent — clipboard failure is rare and the tooltip itself isn't actionable.
-    }
-  }
-
-  const label = copied ? t('copied') : t('copy')
-  return (
-    <button
-      type="button"
-      onClick={handleCopy}
-      disabled={!content}
-      aria-label={label}
-      className="group/chip inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs
-        text-muted-foreground hover:text-foreground hover:bg-muted/60
-        disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-transparent
-        disabled:hover:text-muted-foreground transition-colors"
-    >
-      {copied ? <Check className="size-3.5 text-success" /> : <Copy className="size-3.5" />}
-      <span className="hidden group-hover/chip:inline">{label}</span>
-    </button>
-  )
+  return <MetaCopyButton content={content} labels={{ copy: t('copy'), copied: t('copied') }} />
 }
 
 interface TimeChipProps {

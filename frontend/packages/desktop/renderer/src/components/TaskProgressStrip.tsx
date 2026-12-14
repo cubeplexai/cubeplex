@@ -9,6 +9,7 @@ import {
   Loader2,
 } from 'lucide-react'
 import type { TodoItem } from '@cubeplex/core'
+import { CHAT_COLUMN_CLASS } from '@cubeplex/ui'
 
 interface TaskProgressStripProps {
   todos: TodoItem[]
@@ -49,7 +50,7 @@ export function TaskProgressStrip({ todos, isRunning = false }: TaskProgressStri
   const pct = Math.round((completed / todos.length) * 100)
 
   return (
-    <div ref={containerRef} className="relative mx-auto mb-1.5 max-w-3xl text-xs">
+    <div ref={containerRef} className={`relative mb-1.5 text-xs ${CHAT_COLUMN_CLASS}`}>
       <button
         type="button"
         aria-expanded={expanded}

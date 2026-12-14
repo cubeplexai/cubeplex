@@ -37,6 +37,7 @@ RUN corepack enable && corepack prepare pnpm@10.23.0 --activate \
 
 COPY frontend/package.json frontend/pnpm-lock.yaml frontend/pnpm-workspace.yaml ./
 COPY frontend/packages/core/package.json ./packages/core/
+COPY frontend/packages/ui/package.json ./packages/ui/
 COPY frontend/packages/web/package.json ./packages/web/
 
 RUN pnpm install --frozen-lockfile
@@ -45,6 +46,7 @@ COPY frontend/packages ./packages
 COPY frontend/scripts ./scripts
 
 RUN pnpm --filter @cubeplex/core build || true
+RUN pnpm --filter @cubeplex/ui build || true
 RUN pnpm --filter web build
 
 

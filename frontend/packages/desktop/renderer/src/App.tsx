@@ -9,6 +9,7 @@ import {
   deleteAttachment,
   deleteConversation,
   deleteTopic,
+  forkConversation,
   generateConversationTitle,
   getConversationBootstrap,
   getHistoryWindow,
@@ -1387,6 +1388,25 @@ export function App() {
     [apiClient, activeConversationId, abortActiveStream, clearConversationTransientState],
   )
 
+  const handleForkRun = useCallback(
+    async (runId: string) => {
+      if (!apiClient || !activeConversationId) return
+      try {
+        const forked = await forkConversation(apiClient, activeConversationId, runId)
+        abortActiveStream()
+        clearConversationTransientState()
+        setMessages([])
+        setOldestSeq(null)
+        setHasOlderMessages(false)
+        setConversations((prev) => [forked, ...prev.filter((c) => c.id !== forked.id)])
+        setActiveConversationId(forked.id)
+      } catch (err) {
+        setStreamError(err instanceof Error ? err.message : 'Failed to fork conversation')
+      }
+    },
+    [apiClient, activeConversationId, abortActiveStream, clearConversationTransientState],
+  )
+
   const handleRenameTopic = useCallback(
     async (topicId: string, title: string) => {
       if (!apiClient) return
@@ -1624,6 +1644,7 @@ export function App() {
       />
 
       <ChatWorkbench
+        workspaceId={activeWorkspaceId}
         conversationId={activeConversationId}
         title={activeConv?.title || t(settings.locale, 'newConversation')}
         messages={messages}
@@ -1664,6 +1685,7 @@ export function App() {
         onToggleRightPanel={() => setRightPanelOpen((v) => !v)}
         onSend={handleSend}
         onStop={handleStop}
+        onForkRun={activeConv?.is_group_chat ? undefined : handleForkRun}
         onOpenExternalUrl={(url) => {
           void bridge.shell.openExternal(url).catch(() => {})
         }}

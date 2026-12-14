@@ -6,7 +6,9 @@ import {
   FileText,
   Image as ImageIcon,
   Loader2,
+  Paperclip,
   Plug,
+  Plus,
   Sparkles,
   Terminal,
   X,
@@ -90,20 +92,23 @@ export function ModelEffortPicker({
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="inline-flex max-w-[200px] items-center gap-1 rounded-md border border-border bg-background px-2 py-1 text-xs text-foreground transition-colors hover:bg-muted"
+        aria-expanded={open}
+        className="inline-flex h-7 max-w-[200px] items-center gap-1 rounded-md px-2 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
       >
-        <Cpu className="size-3 shrink-0 text-muted-foreground" />
-        <span className="truncate font-medium">{presetDisplayLabel(activePreset)}</span>
+        <Cpu className="size-3 shrink-0 opacity-75" />
+        <span className="truncate font-medium text-foreground/90">
+          {presetDisplayLabel(activePreset)}
+        </span>
         {showEffort && thinkingLevel !== 'default' && (
           <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-[10px] text-muted-foreground">
             {THINKING_LABELS[thinkingLevel]}
           </span>
         )}
-        <ChevronDown className="size-3 shrink-0 text-muted-foreground" />
+        <ChevronDown className="size-3 shrink-0 opacity-70" />
       </button>
 
       {open && (
-        <div className="absolute bottom-9 left-0 z-40 w-72 rounded-lg border border-border bg-card p-2 text-xs shadow-lg">
+        <div className="absolute bottom-9 right-0 z-40 w-72 rounded-lg border border-border bg-popover p-2 text-xs shadow-lg">
           <div className="mb-1 px-1.5 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
             Model
           </div>
@@ -245,6 +250,91 @@ export function SlashCommandMenu({
 interface AttachmentChipsProps {
   items: PendingAttachmentItem[]
   onRemove: (localId: string) => void
+}
+
+export function DesktopComposerAddMenu({
+  canAttach,
+  canSkills,
+  attachLabel,
+  skillsLabel,
+  onAttach,
+  onSkills,
+}: {
+  canAttach: boolean
+  canSkills: boolean
+  attachLabel: string
+  skillsLabel: string
+  onAttach: () => void
+  onSkills: () => void
+}) {
+  const [open, setOpen] = useState(false)
+  const containerRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!open) return
+    const onDocClick = (e: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+        setOpen(false)
+      }
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false)
+    }
+    document.addEventListener('mousedown', onDocClick)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', onDocClick)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [open])
+
+  if (!canAttach && !canSkills) return null
+
+  return (
+    <div ref={containerRef} className="relative">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        aria-label={`${attachLabel} / ${skillsLabel}`}
+        className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+      >
+        <Plus className={`size-4 transition-transform duration-fast ${open ? 'rotate-45' : ''}`} />
+      </button>
+
+      {open && (
+        <div className="absolute bottom-9 left-0 z-40 w-48 rounded-lg border border-border bg-popover p-1 text-xs shadow-lg">
+          {canAttach && (
+            <button
+              type="button"
+              onClick={() => {
+                setOpen(false)
+                onAttach()
+              }}
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
+            >
+              <Paperclip className="size-3.5 text-muted-foreground" />
+              <span>{attachLabel}</span>
+            </button>
+          )}
+          {canSkills && (
+            <button
+              type="button"
+              onClick={() => {
+                setOpen(false)
+                onSkills()
+              }}
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
+            >
+              <Sparkles className="size-3.5 text-muted-foreground" />
+              <span>{skillsLabel}</span>
+              <span className="ml-auto font-mono text-[10px] text-faint">/</span>
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  )
 }
 
 export function AttachmentChips({ items, onRemove }: AttachmentChipsProps) {

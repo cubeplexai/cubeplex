@@ -4,6 +4,7 @@ import { useState } from 'react'
 import { useTranslations } from 'next-intl'
 import { AlertCircle, Check, Copy, Info, Loader2 } from 'lucide-react'
 import type { ErrorEventData } from '@cubeplex/core'
+import { MetaContextUsageMeter } from '@cubeplex/ui'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { cn } from '@/lib/utils'
 import type { RunChipStatus } from '@/lib/runChipStatus'
@@ -63,6 +64,9 @@ const STATUS_DETAIL = {
 
 interface RunInfoChipProps {
   runId: string | null | undefined
+  modelId?: string | null
+  contextTokens?: number | null
+  contextWindow?: number | null
   status?: RunChipStatus
   error?: ErrorEventData | null
   onRetry?: () => void
@@ -74,6 +78,9 @@ interface RunInfoChipProps {
  */
 export function RunInfoChip({
   runId,
+  modelId = null,
+  contextTokens = null,
+  contextWindow = null,
   status = 'completed',
   error = null,
   onRetry,
@@ -82,7 +89,9 @@ export function RunInfoChip({
   const [open, setOpen] = useState(false)
   const [copied, setCopied] = useState(false)
 
-  if (!runId && status === 'completed') return null
+  const hasContextUsage =
+    contextTokens != null && contextTokens > 0 && contextWindow != null && contextWindow > 0
+  if (!runId && !modelId && !hasContextUsage && status === 'completed') return null
 
   const handleCopy = async () => {
     if (!runId) return
@@ -170,6 +179,23 @@ export function RunInfoChip({
                 )}
               </button>
             </div>
+          </div>
+        )}
+        {modelId && (
+          <div className="space-y-1">
+            <div className="font-medium text-foreground/70">{t('modelLabel')}</div>
+            <div className="font-mono text-[11px] leading-snug text-foreground/90">{modelId}</div>
+          </div>
+        )}
+        {hasContextUsage && (
+          <div className="space-y-1">
+            <div className="font-medium text-foreground/70">{t('contextWindowLabel')}</div>
+            <MetaContextUsageMeter
+              used={contextTokens}
+              window={contextWindow}
+              label={t('contextWindowLabel')}
+              className="px-0 py-0 text-[11px]"
+            />
           </div>
         )}
         {showRetry && (

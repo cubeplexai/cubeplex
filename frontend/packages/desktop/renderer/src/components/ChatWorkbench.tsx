@@ -1,27 +1,39 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
-  AlertCircle,
-  Brain,
-  CheckCircle2,
-  ChevronDown,
-  ChevronRight,
   ChevronUp,
   Cloud,
+  FileText,
   Laptop,
   Loader2,
   PanelRight,
-  Paperclip,
-  Send,
   Shield,
-  Sparkles,
-  Square,
-  Wrench,
+  Table2,
+  Workflow,
 } from 'lucide-react'
+import {
+  AssistantMessageContainer,
+  BackgroundTaskNoticeRow,
+  CHAT_COLUMN_CLASS,
+  ComposerSendButton,
+  ComposerShell,
+  ComposerStopButton,
+  PromptCardGrid,
+  StreamingDots,
+  ThinkingBlock,
+  ToolCallGroupShell,
+  ToolCallRow,
+  UserMessageBubble,
+  getStreamingToolParamSummary,
+  getToolIcon,
+  getToolParamSummary,
+  type PromptCardItem,
+} from '@cubeplex/ui'
 import {
   getTextContent,
   getToolResultPreviewContent,
   humanizeToolName,
   type ApiClient,
+  type BackgroundTaskEvent,
   type ContentBlock,
   type ExecutionTargetType,
   type Message,
@@ -39,6 +51,11 @@ import {
   type WorkspacePresetSummary,
 } from '../lib/composerHelpers'
 import {
+  foldDesktopToolActivity,
+  groupDesktopMessages,
+  type DesktopActivityBlock,
+} from '../lib/messageDisplay'
+import {
   buildTurnNavItems,
   indexTurnMessages,
   scrollDeltaForTurn,
@@ -46,6 +63,7 @@ import {
 } from '../lib/turnNav'
 import {
   AttachmentChips,
+  DesktopComposerAddMenu,
   ModelEffortPicker,
   SlashCommandMenu,
   type PendingAttachmentItem,
@@ -65,6 +83,7 @@ import { TurnNavRail } from './TurnNavRail'
 export type ApprovalMode = 'ask' | 'trust_session' | 'full_auto'
 
 interface ChatWorkbenchProps {
+  workspaceId?: string | null
   conversationId: string | null
   title: string
   messages: Message[]
@@ -109,44 +128,74 @@ interface ChatWorkbenchProps {
   onToggleRightPanel: () => void
   onSend: (content: string) => Promise<boolean>
   onStop: () => void
+  onForkRun?: (runId: string) => Promise<void>
   onOpenExternalUrl: (url: string) => void
 }
 
-function ThinkingBlock({
-  thinking,
-  durationMs,
+function DesktopBackgroundTaskNotice({
+  event,
   locale = 'en',
 }: {
-  thinking: string
-  durationMs?: number
+  event: BackgroundTaskEvent
   locale?: DesktopLocale
 }) {
   const [open, setOpen] = useState(false)
-  if (!thinking.trim()) return null
-  const seconds = durationMs != null && durationMs > 0 ? `${(durationMs / 1000).toFixed(1)}s` : null
+  const description = event.summary || event.reason || event.task_id || null
+  const hasDetails = Boolean(event.summary || event.reason || event.result_ref || event.task_id)
 
   return (
-    <div className="my-1.5 rounded-md border border-border/80 bg-muted/40 text-xs">
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        className="flex w-full items-center gap-1.5 px-2.5 py-1.5 text-left text-muted-foreground hover:text-foreground"
-      >
-        {open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
-        <Brain className="size-3.5 text-primary/80" />
-        <span className="font-medium">{t(locale, 'thoughtProcess')}</span>
-        {seconds && <span className="font-mono text-[10px] opacity-75">{seconds}</span>}
-      </button>
-      {open && (
-        <div className="border-t border-border/60 px-3 py-2 text-xs leading-relaxed text-muted-foreground whitespace-pre-wrap">
-          {thinking}
+    <BackgroundTaskNoticeRow
+      label={t(locale, 'backgroundTaskResult')}
+      description={description}
+      stateLabel={t(locale, 'backgroundTaskDelivered')}
+      expanded={hasDetails ? open : undefined}
+      onClick={hasDetails ? () => setOpen((v) => !v) : undefined}
+    >
+      {open && hasDetails && (
+        <div className="mb-1.5 ml-6 mt-1 space-y-1.5 rounded-md border border-border/70 bg-sunken p-2.5 text-xs">
+          {event.task_id && (
+            <div className="font-mono text-[11px] text-muted-foreground">
+              {event.task_kind ? `${event.task_kind} · ` : ''}
+              {event.task_id}
+            </div>
+          )}
+          {event.summary && (
+            <div className="whitespace-pre-wrap break-words text-foreground">{event.summary}</div>
+          )}
+          {event.reason && event.reason !== event.summary && (
+            <div className="text-[11px] text-muted-foreground">{event.reason}</div>
+          )}
+          {event.result_ref && (
+            <div className="truncate font-mono text-[11px] text-muted-foreground">
+              {event.result_ref}
+            </div>
+          )}
         </div>
       )}
-    </div>
+    </BackgroundTaskNoticeRow>
   )
 }
 
-function ToolCallPill({
+function formatToolGroupSummary(
+  locale: DesktopLocale,
+  total: number,
+  completed: number,
+  pending: number,
+): string {
+  const base =
+    locale === 'zh' ? `${total} 次工具调用` : `${total} ${total === 1 ? 'tool call' : 'tool calls'}`
+  if (pending > 0) {
+    return locale === 'zh'
+      ? `${base} · 执行中 ${completed}/${total}`
+      : `${base} · ${completed}/${total} running`
+  }
+  if (completed > 0) {
+    return locale === 'zh' ? `${base} · 已完成 ${completed}` : `${base} · ${completed} done`
+  }
+  return base
+}
+
+function DesktopToolCallItem({
   name,
   args,
   result,
@@ -166,40 +215,34 @@ function ToolCallPill({
         : ''
   const resultText = result ? getToolResultPreviewContent(result) : ''
   const isError = Boolean(result?.is_error)
+  const hasDetails = Boolean(formattedArgs || resultText)
+  const displayName = humanizeToolName(name) || name
+  const summary =
+    typeof args === 'string'
+      ? getStreamingToolParamSummary(name, args) || null
+      : getToolParamSummary(name, args) || null
+  const status = running ? 'pending' : isError ? 'error' : result ? 'success' : 'idle'
+  const ToolIcon = getToolIcon(name)
 
   return (
-    <div
-      className={`my-1.5 rounded-md border text-xs ${
-        isError ? 'border-destructive/40 bg-destructive/5' : 'border-border/80 bg-muted/30'
-      }`}
+    <ToolCallRow
+      icon={<ToolIcon className="size-3.5 shrink-0 opacity-70" />}
+      displayName={displayName}
+      summary={summary}
+      status={status}
+      tooltip={summary ? `${displayName} — ${summary}` : displayName}
+      interactive={hasDetails}
+      expanded={hasDetails ? open : undefined}
+      onClick={hasDetails ? () => setOpen((v) => !v) : undefined}
     >
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        className="flex w-full items-center gap-1.5 px-2.5 py-1.5 text-left text-muted-foreground hover:text-foreground"
-      >
-        {open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
-        {running ? (
-          <Loader2 className="size-3 animate-spin text-primary" />
-        ) : isError ? (
-          <AlertCircle className="size-3 text-destructive" />
-        ) : result ? (
-          <CheckCircle2 className="size-3 text-emerald-500" />
-        ) : (
-          <Wrench className="size-3 text-muted-foreground" />
-        )}
-        <span className="truncate font-mono text-[11px] font-medium text-foreground/90">
-          {humanizeToolName(name) || name}
-        </span>
-      </button>
-      {open && (formattedArgs || resultText) && (
-        <div className="space-y-2 border-t border-border/60 px-3 py-2">
+      {open && hasDetails && (
+        <div className="mb-1.5 ml-6 mt-1 space-y-2 rounded-md border border-border/70 bg-sunken p-2.5">
           {formattedArgs && (
             <div>
               <div className="mb-1 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
                 Input
               </div>
-              <pre className="max-h-40 overflow-auto rounded bg-background/60 p-2 font-mono text-[11px] text-muted-foreground">
+              <pre className="max-h-40 overflow-auto rounded bg-background/70 p-2 font-mono text-[11px] text-muted-foreground">
                 {formattedArgs}
               </pre>
             </div>
@@ -209,7 +252,7 @@ function ToolCallPill({
               <div className="mb-1 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
                 {isError ? 'Error' : 'Output'}
               </div>
-              <pre className="max-h-56 overflow-auto rounded bg-background/60 p-2 font-mono text-[11px] text-foreground whitespace-pre-wrap break-words">
+              <pre className="max-h-56 overflow-auto rounded bg-background/70 p-2 font-mono text-[11px] text-foreground whitespace-pre-wrap break-words">
                 {resultText.length > 6000
                   ? `${resultText.slice(0, 6000)}\n…(truncated)`
                   : resultText}
@@ -218,7 +261,90 @@ function ToolCallPill({
           )}
         </div>
       )}
-    </div>
+    </ToolCallRow>
+  )
+}
+
+function DesktopToolCallGroup({
+  blocks,
+  toolResultsById,
+  isStreaming,
+  locale = 'en',
+}: {
+  blocks: DesktopActivityBlock[]
+  toolResultsById: Map<string, ToolResultMessage>
+  isStreaming: boolean
+  locale?: DesktopLocale
+}) {
+  const visibleToolCount = blocks.filter(
+    (b) => b.type === 'tool_call' || b.type === 'tool_call_streaming',
+  ).length
+  const hasThinking = blocks.some(
+    (b) => b.type === 'thinking' && (b.thinking.trim() || isStreaming),
+  )
+  const completedCount = blocks.filter(
+    (b) => b.type === 'tool_call' && toolResultsById.has(b.id),
+  ).length
+  const pendingCount = isStreaming
+    ? blocks.filter((b) => {
+        if (b.type === 'tool_call_streaming') return true
+        if (b.type === 'tool_call') return !toolResultsById.has(b.id)
+        return false
+      }).length
+    : 0
+
+  const collapsible = visibleToolCount >= 2 || (visibleToolCount >= 1 && hasThinking)
+  const summaryLabel = formatToolGroupSummary(
+    locale,
+    visibleToolCount,
+    completedCount,
+    pendingCount,
+  )
+
+  return (
+    <ToolCallGroupShell
+      collapsible={collapsible}
+      isStreaming={isStreaming}
+      summaryLabel={summaryLabel}
+    >
+      {blocks.map((block, idx) => {
+        if (block.type === 'thinking') {
+          if (!block.thinking.trim() && !isStreaming) return null
+          return (
+            <ThinkingBlock
+              key={`think-${idx}`}
+              thinking={block.thinking}
+              isStreaming={isStreaming && idx === blocks.length - 1}
+              durationMs={block.duration_ms}
+              labels={{
+                thinking: t(locale, 'thinking'),
+                thought: t(locale, 'thought'),
+              }}
+            />
+          )
+        }
+        if (block.type === 'tool_call') {
+          const result = toolResultsById.get(block.id)
+          return (
+            <DesktopToolCallItem
+              key={`tool-${block.id || idx}`}
+              name={block.name}
+              args={block.arguments}
+              result={result}
+              running={isStreaming && !result}
+            />
+          )
+        }
+        return (
+          <DesktopToolCallItem
+            key={`tool-stream-${block.tool_call_id || idx}`}
+            name={block.name}
+            args={block.args_text}
+            running={isStreaming}
+          />
+        )
+      })}
+    </ToolCallGroupShell>
   )
 }
 
@@ -239,56 +365,37 @@ function AssistantBlocks({
   apiClient?: ApiClient | null
   locale?: DesktopLocale
 }) {
-  const hasVisibleBlock = blocks.some(
-    (b) =>
-      (b.type === 'text' && b.text.trim().length > 0) ||
-      (b.type === 'thinking' && b.thinking.trim().length > 0) ||
-      b.type === 'tool_call' ||
-      b.type === 'tool_call_streaming',
-  )
-
-  if (!hasVisibleBlock) {
-    if (!isStreaming) return null
-    return (
-      <div className="flex items-center gap-1.5 py-1 text-xs text-muted-foreground">
-        <Loader2 className="size-3.5 animate-spin" />
-        <span>{t(locale, 'thinking')}</span>
-      </div>
-    )
-  }
+  const pieces = useMemo(() => foldDesktopToolActivity(blocks), [blocks])
+  if (pieces.length === 0) return null
 
   return (
-    <div className="space-y-1.5">
-      {blocks.map((block, idx) => {
-        if (block.type === 'thinking') {
+    <div className="space-y-2">
+      {pieces.map((piece, idx) => {
+        const isLastPiece = idx === pieces.length - 1
+        if (piece.kind === 'activity') {
           return (
-            <ThinkingBlock
-              key={`think-${idx}`}
-              thinking={block.thinking}
-              durationMs={block.duration_ms}
+            <DesktopToolCallGroup
+              key={`activity-${idx}`}
+              blocks={piece.blocks}
+              toolResultsById={toolResultsById}
+              isStreaming={isStreaming && isLastPiece}
               locale={locale}
             />
           )
         }
-        if (block.type === 'tool_call') {
-          const result = toolResultsById.get(block.id)
+        const block = piece.block
+        if (block.type === 'thinking') {
+          if (!block.thinking.trim() && !isStreaming) return null
           return (
-            <ToolCallPill
-              key={`tool-${block.id || idx}`}
-              name={block.name}
-              args={block.arguments}
-              result={result}
-              running={isStreaming && !result}
-            />
-          )
-        }
-        if (block.type === 'tool_call_streaming') {
-          return (
-            <ToolCallPill
-              key={`tool-stream-${block.tool_call_id || idx}`}
-              name={block.name}
-              args={block.args_text}
-              running={isStreaming}
+            <ThinkingBlock
+              key={`think-${idx}`}
+              thinking={block.thinking}
+              isStreaming={isStreaming && isLastPiece}
+              durationMs={block.duration_ms}
+              labels={{
+                thinking: t(locale, 'thinking'),
+                thought: t(locale, 'thought'),
+              }}
             />
           )
         }
@@ -313,7 +420,7 @@ function ConversationSkeleton({ locale = 'en' }: { locale?: DesktopLocale }) {
   return (
     <div
       data-testid="conversation-loading"
-      className="mx-auto max-w-3xl space-y-5 py-4"
+      className={`${CHAT_COLUMN_CLASS} space-y-5 py-4`}
       aria-busy="true"
       aria-label="Loading conversation"
     >
@@ -345,6 +452,7 @@ function ConversationSkeleton({ locale = 'en' }: { locale?: DesktopLocale }) {
 }
 
 export function ChatWorkbench({
+  workspaceId,
   conversationId,
   title,
   messages,
@@ -382,6 +490,7 @@ export function ChatWorkbench({
   onToggleRightPanel,
   onSend,
   onStop,
+  onForkRun,
   onOpenExternalUrl,
 }: ChatWorkbenchProps) {
   const [draft, setDraft] = useState('')
@@ -408,36 +517,38 @@ export function ChatWorkbench({
     return map
   }, [messages])
 
-  const visibleMessages = useMemo(
+  const displayRows = useMemo(
     () =>
-      messages.filter((msg) => {
-        if (msg.role === 'tool_result') return false
-        const isCompaction =
-          msg.metadata?.synthetic_source === 'compaction' || msg.metadata?.kind === 'compaction'
-        if (isCompaction) return true
-        if (msg.metadata && Boolean((msg.metadata as { synthetic?: unknown }).synthetic)) {
-          return false
-        }
-        if (msg.role === 'user') {
+      groupDesktopMessages(messages).filter((row) => {
+        if (row.kind === 'compaction' || row.kind === 'background-task') return true
+        if (row.kind === 'user') {
           return (
-            Boolean(getTextContent(msg).trim()) ||
-            Boolean(msg.metadata?.attachments && msg.metadata.attachments.length > 0)
+            Boolean(getTextContent(row.message).trim()) ||
+            Boolean(
+              row.message.metadata?.attachments && row.message.metadata.attachments.length > 0,
+            )
           )
         }
-        if (msg.role === 'assistant') {
-          if (isStreaming) return true
-          return msg.content.some(
+        if (isStreaming) return true
+        return (
+          row.merged.content.some(
             (b) =>
               (b.type === 'text' && b.text.trim().length > 0) ||
               (b.type === 'thinking' && b.thinking.trim().length > 0) ||
               b.type === 'tool_call' ||
               b.type === 'tool_call_streaming',
-          )
-        }
-        return false
+          ) || row.citations.length > 0
+        )
       }),
     [messages, isStreaming],
   )
+
+  const lastAssistantIdx = useMemo(() => {
+    for (let i = displayRows.length - 1; i >= 0; i--) {
+      if (displayRows[i].kind === 'assistant-turn') return i
+    }
+    return -1
+  }, [displayRows])
 
   const triggerLoadEarlier = useCallback(() => {
     if (!hasOlderMessages || loadingOlderMessages || loadingMessages) return
@@ -531,6 +642,40 @@ export function ChatWorkbench({
     setSlashSelectedIdx(0)
   }, [conversationId])
 
+  useEffect(() => {
+    const el = textareaRef.current
+    if (!el) return
+    el.style.height = 'auto'
+    el.style.height = `${Math.min(el.scrollHeight, 180)}px`
+  }, [draft])
+
+  const promptCards: PromptCardItem[] = useMemo(
+    () => [
+      {
+        id: 'document',
+        icon: <FileText className="size-4" strokeWidth={1.75} />,
+        title: t(locale, 'promptDocTitle'),
+        description: t(locale, 'promptDocDesc'),
+        prompt: t(locale, 'promptDocText'),
+      },
+      {
+        id: 'analyze',
+        icon: <Table2 className="size-4" strokeWidth={1.75} />,
+        title: t(locale, 'promptAnalyzeTitle'),
+        description: t(locale, 'promptAnalyzeDesc'),
+        prompt: t(locale, 'promptAnalyzeText'),
+      },
+      {
+        id: 'automate',
+        icon: <Workflow className="size-4" strokeWidth={1.75} />,
+        title: t(locale, 'promptAutomateTitle'),
+        description: t(locale, 'promptAutomateDesc'),
+        prompt: t(locale, 'promptAutomateText'),
+      },
+    ],
+    [locale],
+  )
+
   const filteredSlashItems = useMemo(() => {
     if (!slashMenuOpen) return []
     const query = draft.startsWith('/') ? draft.split(/\s/)[0] : ''
@@ -622,7 +767,7 @@ export function ChatWorkbench({
           {loadingMessages ? (
             <ConversationSkeleton locale={locale} />
           ) : (
-            <div className="mx-auto max-w-3xl space-y-5">
+            <div className={`${CHAT_COLUMN_CLASS} space-y-6`}>
               {/* Earlier messages indicator / button */}
               {(hasOlderMessages || loadingOlderMessages) && (
                 <div className="flex justify-center pb-1">
@@ -644,80 +789,167 @@ export function ChatWorkbench({
                 </div>
               )}
 
-              {visibleMessages.length === 0 ? (
-                <div className="py-20 text-center">
-                  <p className="text-base font-medium text-foreground">
+              {displayRows.length === 0 ? (
+                <div className="flex flex-col items-center py-16 text-center">
+                  <p className="text-xl font-medium tracking-tight text-foreground">
                     {t(locale, 'readyPrompt')}
                   </p>
-                  <p className="mt-1 text-xs text-muted-foreground">
-                    Choose {platform === 'windows' ? 'This PC' : 'This Mac'} or Cloud Sandbox per
-                    turn in the composer bar below.
+                  <p className="mt-1.5 mb-6 text-xs text-muted-foreground">
+                    {t(locale, platform === 'windows' ? 'readySubtitleWin' : 'readySubtitleMac')}
                   </p>
+                  <PromptCardGrid
+                    items={promptCards}
+                    onSelect={(prompt) => {
+                      setDraft(prompt)
+                      textareaRef.current?.focus()
+                    }}
+                  />
                 </div>
               ) : (
-                visibleMessages.map((msg, idx) => {
-                  const isCompaction =
-                    msg.metadata?.synthetic_source === 'compaction' ||
-                    msg.metadata?.kind === 'compaction'
-                  if (isCompaction) {
-                    return <CompactionMarker key={msg.id || `compact-${idx}`} />
+                displayRows.map((row, idx) => {
+                  const isLast = idx === displayRows.length - 1
+                  if (row.kind === 'compaction') {
+                    return (
+                      <CompactionMarker key={row.message.id || `compact-${idx}`} locale={locale} />
+                    )
                   }
-                  const isUser = msg.role === 'user'
-                  const turnId = turnIdByMessage.get(msg.id)
-                  const isLast = idx === visibleMessages.length - 1
-                  const msgText = getTextContent(msg)
-                  return (
-                    <div
-                      key={msg.id || `msg-${idx}`}
-                      data-turn-id={turnId}
-                      className={`group/msg flex flex-col ${isUser ? 'items-end' : 'items-start'}`}
-                    >
-                      {isUser ? (
-                        <div className="max-w-[82%] rounded-xl bg-muted px-3.5 py-2.5 text-sm leading-relaxed whitespace-pre-wrap break-words text-foreground">
+                  if (row.kind === 'background-task') {
+                    return (
+                      <DesktopBackgroundTaskNotice
+                        key={row.message.id || `bg-${idx}`}
+                        event={row.event}
+                        locale={locale}
+                      />
+                    )
+                  }
+                  if (row.kind === 'user') {
+                    const msg = row.message
+                    const msgText = getTextContent(msg)
+                    return (
+                      <UserMessageBubble
+                        key={msg.id || `msg-${idx}`}
+                        dataTurnId={turnIdByMessage.get(msg.id)}
+                        attachments={
                           <MessageAttachments
                             attachments={msg.metadata?.attachments}
                             baseUrl={baseUrl}
                             apiClient={apiClient}
                             onOpenExternalUrl={onOpenExternalUrl}
                           />
-                          {msgText}
-                        </div>
-                      ) : (
-                        <div className="min-w-0 max-w-[92%] rounded-xl border border-border bg-card px-4 py-3 text-foreground">
-                          <AssistantBlocks
-                            blocks={msg.content}
-                            toolResultsById={toolResultsById}
-                            isStreaming={isStreaming && isLast}
-                            onOpenExternalUrl={onOpenExternalUrl}
-                            baseUrl={baseUrl}
-                            apiClient={apiClient}
+                        }
+                        meta={
+                          <MessageActionBar
+                            text={msgText}
+                            timestamp={msg.timestamp}
                             locale={locale}
                           />
-                          <CitationsBar
-                            citations={msg.metadata?.citations}
-                            onOpenExternalUrl={onOpenExternalUrl}
+                        }
+                      >
+                        {msgText && (
+                          <MarkdownContent
+                            content={msgText}
+                            onOpenExternal={onOpenExternalUrl}
+                            baseUrl={baseUrl}
+                            apiClient={apiClient}
                           />
-                        </div>
-                      )}
-                      {!(isStreaming && isLast && !isUser) && (
-                        <MessageActionBar
-                          text={msgText}
-                          timestamp={msg.timestamp}
-                          modelId={msg.role === 'assistant' ? msg.model_id : undefined}
-                          align={isUser ? 'right' : 'left'}
-                        />
-                      )}
-                    </div>
+                        )}
+                      </UserMessageBubble>
+                    )
+                  }
+
+                  const msg = row.merged
+                  const turnId =
+                    row.messages
+                      .map((m) => turnIdByMessage.get(m.id))
+                      .find((id): id is string => Boolean(id)) ?? undefined
+                  const isLastAssistant = idx === lastAssistantIdx
+                  const isAssistantStreaming = isStreaming && isLast
+                  const hasVisibleAssistantBlock =
+                    msg.content.some(
+                      (b) =>
+                        (b.type === 'text' && b.text.trim().length > 0) ||
+                        (b.type === 'thinking' && b.thinking.trim().length > 0) ||
+                        b.type === 'tool_call' ||
+                        b.type === 'tool_call_streaming',
+                    ) || row.citations.length > 0
+
+                  return (
+                    <AssistantMessageContainer
+                      key={row.id || `turn-${idx}`}
+                      dataTurnId={turnId}
+                      showContent={hasVisibleAssistantBlock}
+                      meta={
+                        !isAssistantStreaming ? (
+                          <MessageActionBar
+                            text={row.copyText}
+                            timestamp={msg.timestamp}
+                            modelId={msg.model_id}
+                            contextTokens={
+                              isLastAssistant
+                                ? (usageSummary?.context_tokens ??
+                                  (usageSummary?.turn
+                                    ? usageSummary.turn.input_tokens +
+                                      usageSummary.turn.output_tokens
+                                    : null))
+                                : null
+                            }
+                            contextWindow={
+                              isLastAssistant ? (usageSummary?.context_window ?? null) : null
+                            }
+                            runId={msg.run_id}
+                            workspaceId={workspaceId}
+                            conversationId={conversationId}
+                            apiClient={apiClient}
+                            baseUrl={baseUrl}
+                            showMemory={isLastAssistant}
+                            onForkRun={onForkRun}
+                            onOpenExternalUrl={onOpenExternalUrl}
+                            locale={locale}
+                            extra={
+                              isLastAssistant ? (
+                                <TokenUsageBar usage={usageSummary} locale={locale} />
+                              ) : undefined
+                            }
+                          />
+                        ) : undefined
+                      }
+                      streamingIndicator={
+                        isAssistantStreaming ? (
+                          <StreamingDots
+                            statusText={
+                              statusPhase === 'sandbox_creating'
+                                ? t(locale, 'startingSandbox')
+                                : statusPhase === 'sandbox_failed'
+                                  ? t(locale, 'sandboxFailed')
+                                  : null
+                            }
+                            variant={statusPhase === 'sandbox_failed' ? 'error' : 'default'}
+                          />
+                        ) : undefined
+                      }
+                    >
+                      <AssistantBlocks
+                        blocks={msg.content}
+                        toolResultsById={toolResultsById}
+                        isStreaming={isAssistantStreaming}
+                        onOpenExternalUrl={onOpenExternalUrl}
+                        baseUrl={baseUrl}
+                        apiClient={apiClient}
+                        locale={locale}
+                      />
+                      <CitationsBar
+                        citations={row.citations}
+                        onOpenExternalUrl={onOpenExternalUrl}
+                      />
+                    </AssistantMessageContainer>
                   )
                 })
               )}
 
-              {statusPhase === 'sandbox_creating' && (
-                <div className="flex items-center gap-2 rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
-                  <Loader2 className="size-3.5 animate-spin text-primary" />
-                  <span>{t(locale, 'startingSandbox')}</span>
-                </div>
-              )}
+              {statusPhase === 'sandbox_creating' &&
+                !(
+                  isStreaming && displayRows[displayRows.length - 1]?.kind === 'assistant-turn'
+                ) && <StreamingDots statusText={t(locale, 'startingSandbox')} />}
 
               {pendingHitl && onSubmitAskUser && onSubmitSandboxConfirm && (
                 <HitlCard
@@ -742,7 +974,22 @@ export function ChatWorkbench({
       {/* Composer with per-turn execution target switcher */}
       <div className="shrink-0 bg-background px-6 pb-3 pt-1">
         <TaskProgressStrip todos={todos} isRunning={isStreaming} />
-        <div
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            const files = Array.from(e.target.files ?? [])
+            if (files.length > 0 && onAttachFiles) {
+              onAttachFiles(files)
+            }
+            e.target.value = ''
+          }}
+        />
+        <ComposerShell
+          className={CHAT_COLUMN_CLASS}
+          isDragging={isDraggingFiles}
           onDragOver={(e) => {
             if (e.dataTransfer?.types?.includes('Files')) {
               e.preventDefault()
@@ -762,40 +1009,122 @@ export function ChatWorkbench({
               onAttachFiles(files)
             }
           }}
-          className={`relative mx-auto max-w-3xl rounded-lg border bg-card p-2 transition-colors ${
-            isDraggingFiles ? 'border-primary ring-1 ring-primary/40' : 'border-border'
-          }`}
+          overlays={
+            slashMenuOpen && filteredSlashItems.length > 0 ? (
+              <SlashCommandMenu
+                items={filteredSlashItems}
+                selectedIndex={Math.min(slashSelectedIdx, filteredSlashItems.length - 1)}
+                onSelect={handleSelectSlashItem}
+                onClose={() => setSlashMenuOpen(false)}
+              />
+            ) : undefined
+          }
+          header={
+            onRemoveAttachment ? (
+              <AttachmentChips items={pendingAttachments} onRemove={onRemoveAttachment} />
+            ) : undefined
+          }
+          leftActions={
+            <div className="flex flex-wrap items-center gap-1.5">
+              <DesktopComposerAddMenu
+                canAttach={Boolean(onAttachFiles)}
+                canSkills={slashCommands.length > 0}
+                attachLabel={t(locale, 'attachFiles')}
+                skillsLabel={t(locale, 'skillsAndTools')}
+                onAttach={() => fileInputRef.current?.click()}
+                onSkills={() => {
+                  setSlashMenuOpen((v) => !v)
+                  setSlashOpenedByTyping(false)
+                  setSlashSelectedIdx(0)
+                }}
+              />
+
+              {/* Per-turn Execution Target Switcher (Desktop-specific) */}
+              <div className="inline-flex rounded-md border border-border bg-background/60 p-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => onChangeExecutionTarget('cloud_sandbox')}
+                  className={`inline-flex items-center gap-1 rounded px-2 py-0.5 transition-colors ${
+                    executionTarget === 'cloud_sandbox'
+                      ? 'bg-card font-medium text-foreground shadow-xs'
+                      : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  <Cloud className="size-3" />
+                  <span>Cloud</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!hasLocalDevice}
+                  onClick={() => onChangeExecutionTarget('desktop_device')}
+                  title={
+                    hasLocalDevice
+                      ? 'Run tools on this computer via Local Bridge'
+                      : 'Sign in and pair this device first'
+                  }
+                  className={`inline-flex items-center gap-1 rounded px-2 py-0.5 transition-colors disabled:opacity-40 ${
+                    executionTarget === 'desktop_device'
+                      ? 'bg-card font-medium text-foreground shadow-xs'
+                      : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  <Laptop className="size-3" />
+                  <span>{platform === 'windows' ? 'This PC' : 'This Mac'}</span>
+                </button>
+              </div>
+
+              {executionTarget === 'desktop_device' && (
+                <div className="inline-flex items-center gap-1 rounded-md border border-border bg-background/60 px-2 py-0.5 text-xs text-muted-foreground">
+                  <Shield className="size-3" />
+                  <select
+                    aria-label="Approval mode"
+                    value={approvalMode}
+                    onChange={(e) => onChangeApprovalMode(e.target.value as ApprovalMode)}
+                    className="bg-transparent text-xs text-foreground outline-none"
+                  >
+                    <option value="ask">Ask</option>
+                    <option value="trust_session">Trust Session</option>
+                    <option value="full_auto">Full Auto</option>
+                  </select>
+                </div>
+              )}
+            </div>
+          }
+          rightActions={
+            <>
+              {onSelectModelKey && onChangeThinkingLevel && (
+                <ModelEffortPicker
+                  presets={modelPresets}
+                  selectedModelKey={selectedModelKey}
+                  onSelectModelKey={onSelectModelKey}
+                  thinkingLevel={thinkingLevel}
+                  onChangeThinkingLevel={onChangeThinkingLevel}
+                />
+              )}
+              {isStreaming ? (
+                <ComposerStopButton onClick={onStop} ariaLabel={t(locale, 'stop')} />
+              ) : (
+                <ComposerSendButton
+                  onClick={() => void submit()}
+                  disabled={
+                    (!draft.trim() && !hasReadyAttachments) ||
+                    hasUploadingAttachments ||
+                    hitlBlocked
+                  }
+                  active={
+                    (Boolean(draft.trim()) || hasReadyAttachments) &&
+                    !hasUploadingAttachments &&
+                    !hitlBlocked
+                  }
+                  ariaLabel={t(locale, 'send')}
+                />
+              )}
+            </>
+          }
         >
-          {slashMenuOpen && filteredSlashItems.length > 0 && (
-            <SlashCommandMenu
-              items={filteredSlashItems}
-              selectedIndex={Math.min(slashSelectedIdx, filteredSlashItems.length - 1)}
-              onSelect={handleSelectSlashItem}
-              onClose={() => setSlashMenuOpen(false)}
-            />
-          )}
-
-          {onRemoveAttachment && (
-            <AttachmentChips items={pendingAttachments} onRemove={onRemoveAttachment} />
-          )}
-
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            className="hidden"
-            onChange={(e) => {
-              const files = Array.from(e.target.files ?? [])
-              if (files.length > 0 && onAttachFiles) {
-                onAttachFiles(files)
-              }
-              e.target.value = ''
-            }}
-          />
-
           <textarea
             ref={textareaRef}
-            rows={2}
+            rows={1}
             value={draft}
             onChange={(e) => {
               const val = e.target.value
@@ -849,132 +1178,9 @@ export function ChatWorkbench({
               }
             }}
             placeholder={t(locale, 'composerPlaceholder')}
-            className="w-full resize-none bg-transparent px-2 py-1 text-sm text-foreground outline-none placeholder:text-muted-foreground"
+            className="min-h-7 max-h-[180px] w-full resize-none overflow-y-auto bg-transparent px-3.5 py-1 text-md leading-relaxed text-foreground outline-none placeholder:text-muted-foreground/60"
           />
-          <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-1.5">
-            <div className="flex flex-wrap items-center gap-1.5">
-              {onAttachFiles && (
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  title="Attach files or images"
-                  aria-label="Attach files"
-                  className="grid size-7 place-items-center rounded-md border border-border bg-background text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-                >
-                  <Paperclip className="size-3.5" />
-                </button>
-              )}
-
-              {slashCommands.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSlashMenuOpen((v) => !v)
-                    setSlashOpenedByTyping(false)
-                    setSlashSelectedIdx(0)
-                  }}
-                  title="Skills & MCP tools (/)"
-                  aria-label="Skills and tools"
-                  className={`grid size-7 place-items-center rounded-md border transition-colors ${
-                    slashMenuOpen
-                      ? 'border-primary bg-primary/10 text-primary'
-                      : 'border-border bg-background text-muted-foreground hover:bg-muted hover:text-foreground'
-                  }`}
-                >
-                  <Sparkles className="size-3.5" />
-                </button>
-              )}
-
-              {onSelectModelKey && onChangeThinkingLevel && (
-                <ModelEffortPicker
-                  presets={modelPresets}
-                  selectedModelKey={selectedModelKey}
-                  onSelectModelKey={onSelectModelKey}
-                  thinkingLevel={thinkingLevel}
-                  onChangeThinkingLevel={onChangeThinkingLevel}
-                />
-              )}
-
-              {/* Per-turn Execution Target Switcher */}
-              <div className="inline-flex rounded-md border border-border bg-muted/50 p-0.5 text-xs">
-                <button
-                  type="button"
-                  onClick={() => onChangeExecutionTarget('cloud_sandbox')}
-                  className={`inline-flex items-center gap-1 rounded px-2 py-1 transition-colors ${
-                    executionTarget === 'cloud_sandbox'
-                      ? 'bg-background font-medium text-foreground shadow-xs'
-                      : 'text-muted-foreground hover:text-foreground'
-                  }`}
-                >
-                  <Cloud className="size-3" />
-                  <span>Cloud</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={!hasLocalDevice}
-                  onClick={() => onChangeExecutionTarget('desktop_device')}
-                  title={
-                    hasLocalDevice
-                      ? 'Run tools on this computer via Local Bridge'
-                      : 'Sign in and pair this device first'
-                  }
-                  className={`inline-flex items-center gap-1 rounded px-2 py-1 transition-colors disabled:opacity-40 ${
-                    executionTarget === 'desktop_device'
-                      ? 'bg-background font-medium text-foreground shadow-xs'
-                      : 'text-muted-foreground hover:text-foreground'
-                  }`}
-                >
-                  <Laptop className="size-3" />
-                  <span>{platform === 'windows' ? 'This PC' : 'This Mac'}</span>
-                </button>
-              </div>
-
-              {executionTarget === 'desktop_device' && (
-                <div className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2 py-1 text-xs text-muted-foreground">
-                  <Shield className="size-3" />
-                  <select
-                    aria-label="Approval mode"
-                    value={approvalMode}
-                    onChange={(e) => onChangeApprovalMode(e.target.value as ApprovalMode)}
-                    className="bg-transparent text-xs text-foreground outline-none"
-                  >
-                    <option value="ask">Ask</option>
-                    <option value="trust_session">Trust Session</option>
-                    <option value="full_auto">Full Auto</option>
-                  </select>
-                </div>
-              )}
-            </div>
-
-            <div className="flex items-center gap-1.5">
-              <TokenUsageBar usage={usageSummary} />
-              {isStreaming ? (
-                <button
-                  type="button"
-                  onClick={onStop}
-                  className="inline-flex items-center gap-1 rounded-md bg-destructive px-2.5 py-1 text-xs font-medium text-white hover:opacity-90"
-                >
-                  <Square className="size-3 fill-current" />
-                  <span>{t(locale, 'stop')}</span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  disabled={
-                    (!draft.trim() && !hasReadyAttachments) ||
-                    hasUploadingAttachments ||
-                    hitlBlocked
-                  }
-                  onClick={() => void submit()}
-                  className="inline-flex items-center gap-1 rounded-md bg-primary px-2.5 py-1 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-40"
-                >
-                  <Send className="size-3" />
-                  <span>{t(locale, 'send')}</span>
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
+        </ComposerShell>
       </div>
     </main>
   )

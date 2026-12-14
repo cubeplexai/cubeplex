@@ -586,6 +586,8 @@
       "label": "Info",
       "ariaLabel": "Run info",
       "runIdLabel": "Run ID",
+      "modelLabel": "Model",
+      "contextWindowLabel": "Context window",
       "copy": "Copy run ID",
       "copied": "Copied",
       "retry": "Retry",
