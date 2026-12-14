@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   cancelActiveRun,
+  compactConversation,
   createConversation,
   createTopicConversation,
+  deleteAttachment,
   generateConversationTitle,
   getConversationBootstrap,
   getHistoryWindow,
@@ -10,18 +12,24 @@ import {
   getTopic,
   listConversations,
   listTopics,
+  listWorkspaceMCPConnectors,
   listWorkspaces,
+  listWorkspaceSkills,
   streamMessages,
   streamRun,
   submitAskUserAnswer,
   submitSandboxConfirm,
+  uploadAttachment,
   type AgentEvent,
   type Artifact,
   type Conversation,
   type ExecutionTargetType,
+  type MCPEffectiveConnector,
   type MeResult,
   type Message,
   type PendingHitl,
+  type SkillInstall,
+  type ThinkingLevel,
   type TodoItem,
   type Topic,
   type UsageSummary,
@@ -29,7 +37,14 @@ import {
 } from '@cubeplex/core'
 import type { AuthState, BridgeStateSnapshot, DesktopSettings, ServerProfile } from '@shared/types'
 import { createDesktopApiClient, getDesktopBridge } from './lib/desktopBridge'
+import {
+  buildSlashCommandItems,
+  fetchWorkspacePresets,
+  reasoningFromThinking,
+  type WorkspacePresetSummary,
+} from './lib/composerHelpers'
 import { applyStreamEvent, isActiveRunReconnectable } from './lib/streamReducer'
+import type { PendingAttachmentItem } from './components/ComposerExtras'
 import { ServerLoginScreen } from './components/ServerLoginScreen'
 import { Sidebar } from './components/Sidebar'
 import { ChatWorkbench, type ApprovalMode } from './components/ChatWorkbench'
@@ -80,6 +95,12 @@ export function App() {
   const [todos, setTodos] = useState<TodoItem[]>([])
   const [usageSummary, setUsageSummary] = useState<UsageSummary | null>(null)
   const [_liveArtifactsVersion, setLiveArtifactsVersion] = useState(0)
+  const [modelPresets, setModelPresets] = useState<WorkspacePresetSummary[]>([])
+  const [selectedModelKey, setSelectedModelKey] = useState<string | null>(null)
+  const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel>('default')
+  const [workspaceSkills, setWorkspaceSkills] = useState<SkillInstall[]>([])
+  const [workspaceMcpConnectors, setWorkspaceMcpConnectors] = useState<MCPEffectiveConnector[]>([])
+  const [pendingAttachments, setPendingAttachments] = useState<PendingAttachmentItem[]>([])
   const [executionTarget, setExecutionTarget] = useState<ExecutionTargetType>('cloud_sandbox')
   const [approvalMode, setApprovalMode] = useState<ApprovalMode>('ask')
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
@@ -152,6 +173,17 @@ export function App() {
     setPendingHitl(null)
     setTodos([])
     setUsageSummary(null)
+    setModelPresets([])
+    setSelectedModelKey(null)
+    setThinkingLevel('default')
+    setWorkspaceSkills([])
+    setWorkspaceMcpConnectors([])
+    setPendingAttachments((prev) => {
+      for (const item of prev) {
+        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl)
+      }
+      return []
+    })
   }, [abortActiveStream])
 
   const updateConversationTitleInState = useCallback((convId: string, newTitle: string) => {
@@ -397,11 +429,22 @@ export function App() {
     void Promise.all([
       listConversations(apiClient),
       listTopics(apiClient).catch(() => ({ items: [] as Topic[] })),
+      fetchWorkspacePresets(apiClient).catch(() => [] as WorkspacePresetSummary[]),
+      listWorkspaceSkills(apiClient).catch(() => ({
+        org_skills: [] as SkillInstall[],
+        workspace_skills: [] as SkillInstall[],
+      })),
+      listWorkspaceMCPConnectors(apiClient, activeWorkspaceId).catch(
+        () => [] as MCPEffectiveConnector[],
+      ),
     ])
-      .then(([convs, topicsRes]) => {
+      .then(([convs, topicsRes, presets, skillsRes, mcpList]) => {
         if (!active) return
         setConversations(convs)
         setTopics(topicsRes.items)
+        setModelPresets(presets)
+        setWorkspaceSkills([...skillsRes.workspace_skills, ...skillsRes.org_skills])
+        setWorkspaceMcpConnectors(mcpList)
         setActiveConversationId((prev) =>
           prev && convs.some((c) => c.id === prev) ? prev : (convs[0]?.id ?? null),
         )
@@ -634,8 +677,124 @@ export function App() {
     }
   }
 
+  const slashCommands = useMemo(
+    () => buildSlashCommandItems(workspaceSkills, workspaceMcpConnectors),
+    [workspaceSkills, workspaceMcpConnectors],
+  )
+
+  const handleAttachFiles = useCallback(
+    async (files: File[]) => {
+      if (!apiClient || !activeWorkspaceId || files.length === 0) return
+      let convId = activeConversationId
+      if (!convId) {
+        try {
+          const created = await createConversation(apiClient, 'New conversation', { draft: true })
+          skipBootstrapForConvRef.current = created.id
+          setConversations((prev) => [created, ...prev])
+          setActiveConversationId(created.id)
+          convId = created.id
+        } catch (err) {
+          setStreamError(err instanceof Error ? err.message : 'Failed to create conversation')
+          return
+        }
+      }
+
+      for (const file of files) {
+        const localId = `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+        const isImage = file.type.startsWith('image/')
+        const previewUrl = isImage ? URL.createObjectURL(file) : null
+        setPendingAttachments((prev) => [
+          ...prev,
+          {
+            localId,
+            filename: file.name || 'attachment',
+            sizeBytes: file.size,
+            isImage,
+            previewUrl,
+            progress: 0,
+            status: 'uploading',
+          },
+        ])
+
+        void uploadAttachment(apiClient, convId, file, (fraction) => {
+          setPendingAttachments((prev) =>
+            prev.map((it) => (it.localId === localId ? { ...it, progress: fraction } : it)),
+          )
+        })
+          .then((dto) => {
+            setPendingAttachments((prev) =>
+              prev.map((it) =>
+                it.localId === localId ? { ...it, status: 'ready', progress: 1, dto } : it,
+              ),
+            )
+          })
+          .catch((err: unknown) => {
+            setPendingAttachments((prev) =>
+              prev.map((it) =>
+                it.localId === localId
+                  ? {
+                      ...it,
+                      status: 'error',
+                      error: err instanceof Error ? err.message : 'Upload failed',
+                    }
+                  : it,
+              ),
+            )
+          })
+      }
+    },
+    [apiClient, activeWorkspaceId, activeConversationId],
+  )
+
+  const handleRemoveAttachment = useCallback(
+    (localId: string) => {
+      setPendingAttachments((prev) => {
+        const target = prev.find((it) => it.localId === localId)
+        if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl)
+        if (target?.dto?.id && apiClient && activeConversationId) {
+          void deleteAttachment(apiClient, activeConversationId, target.dto.id).catch(() => {})
+        }
+        return prev.filter((it) => it.localId !== localId)
+      })
+    },
+    [apiClient, activeConversationId],
+  )
+
+  const handleCompactConversation = useCallback(async () => {
+    if (!apiClient || !activeConversationId || isStreaming) return
+    setStreamError(null)
+    try {
+      const res = await compactConversation(apiClient, activeConversationId)
+      if (res.marker) {
+        const marker = res.marker
+        setMessages((prev) => [...prev, marker])
+      }
+    } catch (err) {
+      setStreamError(err instanceof Error ? err.message : 'Failed to compact conversation')
+    }
+  }, [apiClient, activeConversationId, isStreaming])
+
   const handleSend = async (content: string): Promise<boolean> => {
     if (!apiClient || !activeWorkspaceId || sendingRef.current) return false
+    if (content.trim() === '/compact') {
+      await handleCompactConversation()
+      return true
+    }
+    const readyAttachmentIds = pendingAttachments
+      .filter((a) => a.status === 'ready' && a.dto?.id)
+      .map((a) => a.dto!.id)
+    const sentAttachmentMeta = pendingAttachments
+      .filter((a) => a.status === 'ready' && a.dto)
+      .map((a) => ({
+        file_id: a.dto!.id,
+        filename: a.dto!.filename,
+        kind: a.dto!.kind,
+        size_bytes: a.dto!.size_bytes,
+        width: a.dto!.width,
+        height: a.dto!.height,
+        thumbnail_url: a.dto!.thumbnail_url,
+        download_url: a.dto!.download_url,
+      }))
     sendingRef.current = true
     const myStreamToken = ++streamTokenRef.current
     setStreamError(null)
@@ -664,7 +823,14 @@ export function App() {
       role: 'user',
       content: [{ type: 'text', text: content }],
       timestamp: Math.floor(Date.now() / 1000),
+      ...(sentAttachmentMeta.length > 0 ? { metadata: { attachments: sentAttachmentMeta } } : {}),
     }
+    setPendingAttachments((prev) => {
+      for (const item of prev) {
+        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl)
+      }
+      return []
+    })
     const assistantId = `local-assistant-${Date.now()}`
     const assistantPlaceholder: Message = {
       id: assistantId,
@@ -699,17 +865,26 @@ export function App() {
         convId,
         assistantId,
         myStreamToken,
-        streamMessages(apiClient, convId, content, undefined, controller.signal, {
-          execution_target_type: executionTarget,
-          ...(executionTarget === 'desktop_device' && auth?.deviceId
-            ? { execution_device_id: auth.deviceId }
-            : {}),
-          onRunId: (rid) => {
-            if (streamTokenRef.current === myStreamToken) {
-              activeRunIdRef.current = rid
-            }
+        streamMessages(
+          apiClient,
+          convId,
+          content,
+          readyAttachmentIds.length > 0 ? readyAttachmentIds : undefined,
+          controller.signal,
+          {
+            model_key: selectedModelKey,
+            reasoning: reasoningFromThinking(thinkingLevel),
+            execution_target_type: executionTarget,
+            ...(executionTarget === 'desktop_device' && auth?.deviceId
+              ? { execution_device_id: auth.deviceId }
+              : {}),
+            onRunId: (rid) => {
+              if (streamTokenRef.current === myStreamToken) {
+                activeRunIdRef.current = rid
+              }
+            },
           },
-        }),
+        ),
       )
     } catch (err) {
       if (streamTokenRef.current === myStreamToken && (err as Error).name !== 'AbortError') {
@@ -896,6 +1071,15 @@ export function App() {
         onSubmitSandboxConfirm={handleSubmitSandboxConfirm}
         todos={todos}
         usageSummary={usageSummary}
+        modelPresets={modelPresets}
+        selectedModelKey={selectedModelKey}
+        onSelectModelKey={setSelectedModelKey}
+        thinkingLevel={thinkingLevel}
+        onChangeThinkingLevel={setThinkingLevel}
+        slashCommands={slashCommands}
+        pendingAttachments={pendingAttachments}
+        onAttachFiles={handleAttachFiles}
+        onRemoveAttachment={handleRemoveAttachment}
         error={streamError}
         executionTarget={executionTarget}
         onChangeExecutionTarget={setExecutionTarget}

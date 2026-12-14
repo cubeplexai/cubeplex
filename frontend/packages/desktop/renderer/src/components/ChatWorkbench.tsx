@@ -10,8 +10,10 @@ import {
   Laptop,
   Loader2,
   PanelRight,
+  Paperclip,
   Send,
   Shield,
+  Sparkles,
   Square,
   Wrench,
 } from 'lucide-react'
@@ -23,17 +25,29 @@ import {
   type ExecutionTargetType,
   type Message,
   type PendingHitl,
+  type ThinkingLevel,
   type TodoItem,
   type ToolResultMessage,
   type UsageSummary,
 } from '@cubeplex/core'
 import type { DesktopPlatform } from '@shared/types'
 import {
+  filterSlashCommands,
+  type SlashCommandItem,
+  type WorkspacePresetSummary,
+} from '../lib/composerHelpers'
+import {
   buildTurnNavItems,
   indexTurnMessages,
   scrollDeltaForTurn,
   type TurnNavItem,
 } from '../lib/turnNav'
+import {
+  AttachmentChips,
+  ModelEffortPicker,
+  SlashCommandMenu,
+  type PendingAttachmentItem,
+} from './ComposerExtras'
 import { HitlCard } from './HitlCard'
 import { MarkdownContent } from './MarkdownContent'
 import { TaskProgressStrip } from './TaskProgressStrip'
@@ -64,6 +78,15 @@ interface ChatWorkbenchProps {
   ) => Promise<void>
   todos?: TodoItem[]
   usageSummary?: UsageSummary | null
+  modelPresets?: WorkspacePresetSummary[]
+  selectedModelKey?: string | null
+  onSelectModelKey?: (key: string | null) => void
+  thinkingLevel?: ThinkingLevel
+  onChangeThinkingLevel?: (level: ThinkingLevel) => void
+  slashCommands?: SlashCommandItem[]
+  pendingAttachments?: PendingAttachmentItem[]
+  onAttachFiles?: (files: File[]) => void
+  onRemoveAttachment?: (localId: string) => void
   error: string | null
   executionTarget: ExecutionTargetType
   onChangeExecutionTarget: (target: ExecutionTargetType) => void
@@ -308,6 +331,15 @@ export function ChatWorkbench({
   onSubmitSandboxConfirm,
   todos = [],
   usageSummary = null,
+  modelPresets = [],
+  selectedModelKey = null,
+  onSelectModelKey,
+  thinkingLevel = 'default',
+  onChangeThinkingLevel,
+  slashCommands = [],
+  pendingAttachments = [],
+  onAttachFiles,
+  onRemoveAttachment,
   error,
   executionTarget,
   onChangeExecutionTarget,
@@ -322,6 +354,11 @@ export function ChatWorkbench({
   onOpenExternalUrl,
 }: ChatWorkbenchProps) {
   const [draft, setDraft] = useState('')
+  const [slashMenuOpen, setSlashMenuOpen] = useState(false)
+  const [slashSelectedIdx, setSlashSelectedIdx] = useState(0)
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false)
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
   const scrollerRef = useRef<HTMLDivElement>(null)
   const pendingAnchorRef = useRef<{ prevScrollHeight: number; prevScrollTop: number } | null>(null)
   const lastScrolledConvRef = useRef<string | null>(null)
@@ -347,7 +384,10 @@ export function ChatWorkbench({
           return false
         }
         if (msg.role === 'user') {
-          return Boolean(getTextContent(msg).trim())
+          return (
+            Boolean(getTextContent(msg).trim()) ||
+            Boolean(msg.metadata?.attachments && msg.metadata.attachments.length > 0)
+          )
         }
         if (msg.role === 'assistant') {
           if (isStreaming) return true
@@ -449,9 +489,26 @@ export function ChatWorkbench({
     })
   }, [])
 
+  const filteredSlashItems = useMemo(() => {
+    if (!slashMenuOpen) return []
+    const query = draft.startsWith('/') ? draft.split(/\s/)[0] : ''
+    return filterSlashCommands(slashCommands, query)
+  }, [slashMenuOpen, draft, slashCommands])
+
+  const handleSelectSlashItem = useCallback((item: SlashCommandItem) => {
+    setDraft(item.insertText)
+    setSlashMenuOpen(false)
+    setSlashSelectedIdx(0)
+    textareaRef.current?.focus()
+  }, [])
+
+  const hasUploadingAttachments = pendingAttachments.some((a) => a.status === 'uploading')
+  const hasReadyAttachments = pendingAttachments.some((a) => a.status === 'ready')
+
   const submit = async () => {
     const trimmed = draft.trim()
-    if (!trimmed || isStreaming) return
+    if ((!trimmed && !hasReadyAttachments) || isStreaming || hasUploadingAttachments) return
+    setSlashMenuOpen(false)
     setDraft('')
     const accepted = await onSend(trimmed).catch(() => false)
     if (!accepted) {
@@ -590,22 +647,152 @@ export function ChatWorkbench({
       {/* Composer with per-turn execution target switcher */}
       <div className="shrink-0 border-t border-border bg-background px-6 py-3">
         <TaskProgressStrip todos={todos} />
-        <div className="mx-auto max-w-3xl rounded-lg border border-border bg-card p-2">
+        <div
+          onDragOver={(e) => {
+            if (e.dataTransfer?.types?.includes('Files')) {
+              e.preventDefault()
+              setIsDraggingFiles(true)
+            }
+          }}
+          onDragLeave={() => setIsDraggingFiles(false)}
+          onDrop={(e) => {
+            e.preventDefault()
+            setIsDraggingFiles(false)
+            const files = Array.from(e.dataTransfer?.files ?? [])
+            if (files.length > 0 && onAttachFiles) {
+              onAttachFiles(files)
+            }
+          }}
+          className={`relative mx-auto max-w-3xl rounded-lg border bg-card p-2 transition-colors ${
+            isDraggingFiles ? 'border-primary ring-1 ring-primary/40' : 'border-border'
+          }`}
+        >
+          {slashMenuOpen && filteredSlashItems.length > 0 && (
+            <SlashCommandMenu
+              items={filteredSlashItems}
+              selectedIndex={Math.min(slashSelectedIdx, filteredSlashItems.length - 1)}
+              onSelect={handleSelectSlashItem}
+              onClose={() => setSlashMenuOpen(false)}
+            />
+          )}
+
+          {onRemoveAttachment && (
+            <AttachmentChips items={pendingAttachments} onRemove={onRemoveAttachment} />
+          )}
+
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              const files = Array.from(e.target.files ?? [])
+              if (files.length > 0 && onAttachFiles) {
+                onAttachFiles(files)
+              }
+              e.target.value = ''
+            }}
+          />
+
           <textarea
+            ref={textareaRef}
             rows={2}
             value={draft}
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(e) => {
+              const val = e.target.value
+              setDraft(val)
+              if (val.startsWith('/') && !val.includes(' ')) {
+                setSlashMenuOpen(true)
+                setSlashSelectedIdx(0)
+              } else if (slashMenuOpen && !val.startsWith('/')) {
+                setSlashMenuOpen(false)
+              }
+            }}
+            onPaste={(e) => {
+              const files = Array.from(e.clipboardData?.files ?? [])
+              if (files.length > 0 && onAttachFiles) {
+                e.preventDefault()
+                onAttachFiles(files)
+              }
+            }}
             onKeyDown={(e) => {
+              if (slashMenuOpen && filteredSlashItems.length > 0) {
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault()
+                  setSlashSelectedIdx((i) => (i + 1) % filteredSlashItems.length)
+                  return
+                }
+                if (e.key === 'ArrowUp') {
+                  e.preventDefault()
+                  setSlashSelectedIdx(
+                    (i) => (i - 1 + filteredSlashItems.length) % filteredSlashItems.length,
+                  )
+                  return
+                }
+                if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+                  e.preventDefault()
+                  const chosen =
+                    filteredSlashItems[Math.min(slashSelectedIdx, filteredSlashItems.length - 1)]
+                  if (chosen) handleSelectSlashItem(chosen)
+                  return
+                }
+                if (e.key === 'Escape') {
+                  e.preventDefault()
+                  setSlashMenuOpen(false)
+                  return
+                }
+              }
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault()
                 void submit()
               }
             }}
-            placeholder="Message CubePlex… (Enter to send, Shift+Enter for newline)"
+            placeholder="Message CubePlex… (Type / for skills & tools, paste or drop files)"
             className="w-full resize-none bg-transparent px-2 py-1 text-sm text-foreground outline-none placeholder:text-muted-foreground"
           />
-          <div className="mt-1.5 flex items-center justify-between gap-2 border-t border-border/60 pt-1.5">
-            <div className="flex items-center gap-1.5">
+          <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {onAttachFiles && (
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  title="Attach files or images"
+                  aria-label="Attach files"
+                  className="grid size-7 place-items-center rounded-md border border-border bg-background text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                >
+                  <Paperclip className="size-3.5" />
+                </button>
+              )}
+
+              {slashCommands.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSlashMenuOpen((v) => !v)
+                    setSlashSelectedIdx(0)
+                  }}
+                  title="Skills & MCP tools (/)"
+                  aria-label="Skills and tools"
+                  className={`grid size-7 place-items-center rounded-md border transition-colors ${
+                    slashMenuOpen
+                      ? 'border-primary bg-primary/10 text-primary'
+                      : 'border-border bg-background text-muted-foreground hover:bg-muted hover:text-foreground'
+                  }`}
+                >
+                  <Sparkles className="size-3.5" />
+                </button>
+              )}
+
+              {onSelectModelKey && onChangeThinkingLevel && (
+                <ModelEffortPicker
+                  presets={modelPresets}
+                  selectedModelKey={selectedModelKey}
+                  onSelectModelKey={onSelectModelKey}
+                  thinkingLevel={thinkingLevel}
+                  onChangeThinkingLevel={onChangeThinkingLevel}
+                />
+              )}
+
               {/* Per-turn Execution Target Switcher */}
               <div className="inline-flex rounded-md border border-border bg-muted/50 p-0.5 text-xs">
                 <button
@@ -671,7 +858,7 @@ export function ChatWorkbench({
               ) : (
                 <button
                   type="button"
-                  disabled={!draft.trim()}
+                  disabled={(!draft.trim() && !hasReadyAttachments) || hasUploadingAttachments}
                   onClick={() => void submit()}
                   className="inline-flex items-center gap-1 rounded-md bg-primary px-2.5 py-1 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-40"
                 >
