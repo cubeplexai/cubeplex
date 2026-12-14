@@ -3,6 +3,7 @@ import {
   cancelActiveRun,
   createConversation,
   createTopicConversation,
+  generateConversationTitle,
   getConversationBootstrap,
   getHistoryWindow,
   getMe,
@@ -11,15 +12,24 @@ import {
   listTopics,
   listWorkspaces,
   streamMessages,
+  streamRun,
+  submitAskUserAnswer,
+  submitSandboxConfirm,
+  type AgentEvent,
+  type Artifact,
   type Conversation,
   type ExecutionTargetType,
   type MeResult,
   type Message,
+  type PendingHitl,
+  type TodoItem,
   type Topic,
+  type UsageSummary,
   type Workspace,
 } from '@cubeplex/core'
 import type { AuthState, BridgeStateSnapshot, DesktopSettings, ServerProfile } from '@shared/types'
 import { createDesktopApiClient, getDesktopBridge } from './lib/desktopBridge'
+import { applyStreamEvent, isActiveRunReconnectable } from './lib/streamReducer'
 import { ServerLoginScreen } from './components/ServerLoginScreen'
 import { Sidebar } from './components/Sidebar'
 import { ChatWorkbench, type ApprovalMode } from './components/ChatWorkbench'
@@ -65,6 +75,11 @@ export function App() {
   const [loadingOlderMessages, setLoadingOlderMessages] = useState(false)
   const [isStreaming, setIsStreaming] = useState(false)
   const [streamError, setStreamError] = useState<string | null>(null)
+  const [statusPhase, setStatusPhase] = useState<string | null>(null)
+  const [pendingHitl, setPendingHitl] = useState<PendingHitl | null>(null)
+  const [todos, setTodos] = useState<TodoItem[]>([])
+  const [usageSummary, setUsageSummary] = useState<UsageSummary | null>(null)
+  const [_liveArtifactsVersion, setLiveArtifactsVersion] = useState(0)
   const [executionTarget, setExecutionTarget] = useState<ExecutionTargetType>('cloud_sandbox')
   const [approvalMode, setApprovalMode] = useState<ApprovalMode>('ask')
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
@@ -133,7 +148,93 @@ export function App() {
     setHasOlderMessages(false)
     setLoadingOlderMessages(false)
     setStreamError(null)
+    setStatusPhase(null)
+    setPendingHitl(null)
+    setTodos([])
+    setUsageSummary(null)
   }, [abortActiveStream])
+
+  const updateConversationTitleInState = useCallback((convId: string, newTitle: string) => {
+    setConversations((prev) => prev.map((c) => (c.id === convId ? { ...c, title: newTitle } : c)))
+    setTopicConversations((prev) => {
+      let changed = false
+      const next: Record<string, Conversation[]> = {}
+      for (const [tid, list] of Object.entries(prev)) {
+        if (list.some((c) => c.id === convId)) {
+          changed = true
+          next[tid] = list.map((c) => (c.id === convId ? { ...c, title: newTitle } : c))
+        } else {
+          next[tid] = list
+        }
+      }
+      return changed ? next : prev
+    })
+  }, [])
+
+  const consumeEventStream = useCallback(
+    async (
+      convId: string,
+      assistantId: string,
+      myStreamToken: number,
+      events: AsyncIterable<AgentEvent>,
+    ) => {
+      let receivedAnyContent = false
+      for await (const ev of events) {
+        if (streamTokenRef.current !== myStreamToken) break
+        if (ev.run_id && !activeRunIdRef.current) {
+          activeRunIdRef.current = ev.run_id
+        }
+        if (
+          ev.type === 'text_delta' ||
+          ev.type === 'reasoning' ||
+          ev.type === 'tool_call' ||
+          ev.type === 'tool_call_delta'
+        ) {
+          receivedAnyContent = true
+        }
+        let nextEffects: ReturnType<typeof applyStreamEvent>['effects'] = {}
+        setMessages((prev) => {
+          const reduced = applyStreamEvent(prev, assistantId, ev)
+          nextEffects = reduced.effects
+          return reduced.messages
+        })
+        if (nextEffects.todos) setTodos(nextEffects.todos)
+        if (nextEffects.usage) setUsageSummary(nextEffects.usage)
+        if (nextEffects.pendingHitl !== undefined) {
+          setPendingHitl((prev) => {
+            if (nextEffects.pendingHitl === null && nextEffects.clearPendingHitlQuestionId) {
+              if (prev && prev.question_id !== nextEffects.clearPendingHitlQuestionId) {
+                return prev
+              }
+            }
+            return nextEffects.pendingHitl ?? null
+          })
+        }
+        if (nextEffects.artifact) {
+          setLiveArtifactsVersion((v) => v + 1)
+          void (nextEffects.artifact as Artifact)
+        }
+        if (nextEffects.statusPhase !== undefined) {
+          setStatusPhase(nextEffects.statusPhase)
+        }
+        if (nextEffects.titleUpdated) {
+          updateConversationTitleInState(convId, nextEffects.titleUpdated)
+        }
+        if (nextEffects.error) {
+          setStreamError(nextEffects.error)
+          if (!receivedAnyContent) {
+            setMessages((prev) => prev.filter((m) => m.id !== assistantId))
+          }
+          break
+        }
+        if (nextEffects.done) {
+          break
+        }
+      }
+      return receivedAnyContent
+    },
+    [updateConversationTitleInState],
+  )
 
   const refreshProfiles = useCallback(async () => {
     const res = await bridge.profiles.list()
@@ -338,6 +439,10 @@ export function App() {
     setLoadingMessages(true)
     setOldestSeq(null)
     setHasOlderMessages(false)
+    setTodos([])
+    setUsageSummary(null)
+    setPendingHitl(null)
+    setStatusPhase(null)
     void getConversationBootstrap(apiClient, activeConversationId)
       .then(({ bootstrap }) => {
         if (!active || !bootstrap) return
@@ -345,6 +450,60 @@ export function App() {
         setMessages(normalized)
         setOldestSeq(bootstrap.oldest_seq ?? null)
         setHasOlderMessages(Boolean(bootstrap.has_more))
+        setTodos(bootstrap.todos ?? [])
+        setPendingHitl(bootstrap.pending_hitl ?? null)
+        if (bootstrap.usage_summary) {
+          setUsageSummary({
+            turn: bootstrap.usage_summary.turn ?? {
+              input_tokens: 0,
+              output_tokens: 0,
+              cache_read_tokens: 0,
+              cache_write_tokens: 0,
+            },
+            session: bootstrap.usage_summary.session,
+            context_window: bootstrap.usage_summary.context_window,
+            context_tokens: bootstrap.usage_summary.context_tokens,
+          })
+        }
+
+        if (bootstrap.active_run && isActiveRunReconnectable(bootstrap.active_run.status)) {
+          const activeRun = bootstrap.active_run
+          const myStreamToken = ++streamTokenRef.current
+          const controller = new AbortController()
+          abortRef.current = controller
+          activeRunIdRef.current = activeRun.run_id
+          setIsStreaming(true)
+          const assistantId = `reconnect-assistant-${activeRun.run_id}`
+          void consumeEventStream(
+            activeConversationId,
+            assistantId,
+            myStreamToken,
+            streamRun(
+              apiClient,
+              activeConversationId,
+              activeRun.run_id,
+              activeRun.last_event_id ?? undefined,
+              controller.signal,
+            ),
+          )
+            .catch((err: unknown) => {
+              if (
+                streamTokenRef.current === myStreamToken &&
+                (err as Error).name !== 'AbortError'
+              ) {
+                setStreamError(err instanceof Error ? err.message : 'Lost connection to active run')
+              }
+            })
+            .finally(() => {
+              if (streamTokenRef.current === myStreamToken) {
+                abortRef.current = null
+                activeRunIdRef.current = null
+                setIsStreaming(false)
+                setStatusPhase(null)
+                setLiveArtifactsVersion((v) => v + 1)
+              }
+            })
+        }
       })
       .catch((err: unknown) => {
         if (!active) return
@@ -356,7 +515,7 @@ export function App() {
     return () => {
       active = false
     }
-  }, [apiClient, auth?.authenticated, activeConversationId])
+  }, [apiClient, auth?.authenticated, activeConversationId, consumeEventStream])
 
   const handleExpandTopic = useCallback(
     (topicId: string) => {
@@ -504,31 +663,43 @@ export function App() {
       id: `local-user-${Date.now()}`,
       role: 'user',
       content: [{ type: 'text', text: content }],
-      timestamp: Date.now(),
+      timestamp: Math.floor(Date.now() / 1000),
     }
     const assistantId = `local-assistant-${Date.now()}`
     const assistantPlaceholder: Message = {
       id: assistantId,
       role: 'assistant',
       content: [],
-      timestamp: Date.now(),
+      timestamp: Math.floor(Date.now() / 1000),
     }
+    const shouldGenerateTitle =
+      messages.length === 0 || (activeConv?.title ?? 'New conversation') === 'New conversation'
     setMessages((prev) => [...prev, userMsg, assistantPlaceholder])
     setIsStreaming(true)
+    setPendingHitl(null)
 
     const controller = new AbortController()
     abortRef.current = controller
     activeRunIdRef.current = null
-    let acc = ''
 
+    if (shouldGenerateTitle && convId) {
+      const targetConvId = convId
+      void generateConversationTitle(apiClient, targetConvId, content)
+        .then((updated) => {
+          if (updated.title) {
+            updateConversationTitleInState(targetConvId, updated.title)
+          }
+        })
+        .catch(() => {})
+    }
+
+    let receivedAnyContent = false
     try {
-      for await (const ev of streamMessages(
-        apiClient,
+      receivedAnyContent = await consumeEventStream(
         convId,
-        content,
-        undefined,
-        controller.signal,
-        {
+        assistantId,
+        myStreamToken,
+        streamMessages(apiClient, convId, content, undefined, controller.signal, {
           execution_target_type: executionTarget,
           ...(executionTarget === 'desktop_device' && auth?.deviceId
             ? { execution_device_id: auth.deviceId }
@@ -538,32 +709,12 @@ export function App() {
               activeRunIdRef.current = rid
             }
           },
-        },
-      )) {
-        if (streamTokenRef.current !== myStreamToken) break
-        if (ev.type === 'text_delta' && typeof ev.data?.content === 'string') {
-          acc += ev.data.content
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === assistantId ? { ...m, content: [{ type: 'text', text: acc }] } : m,
-            ),
-          )
-        } else if (ev.type === 'error') {
-          const detail =
-            typeof ev.data?.message === 'string' ? ev.data.message : 'Streaming run failed'
-          setStreamError(detail)
-          if (!acc) {
-            setMessages((prev) => prev.filter((m) => m.id !== assistantId))
-          }
-          break
-        } else if (ev.type === 'done') {
-          break
-        }
-      }
+        }),
+      )
     } catch (err) {
       if (streamTokenRef.current === myStreamToken && (err as Error).name !== 'AbortError') {
         setStreamError(err instanceof Error ? err.message : 'Failed to send message')
-        if (!acc) {
+        if (!receivedAnyContent) {
           setMessages((prev) => prev.filter((m) => m.id !== assistantId))
         }
       }
@@ -573,10 +724,30 @@ export function App() {
         abortRef.current = null
         activeRunIdRef.current = null
         setIsStreaming(false)
+        setStatusPhase(null)
+        setLiveArtifactsVersion((v) => v + 1)
       }
     }
     return true
   }
+
+  const handleSubmitAskUser = useCallback(
+    async (questionId: string, answers: Record<string, string | string[]>) => {
+      if (!apiClient || !activeConversationId) return
+      await submitAskUserAnswer(apiClient, activeConversationId, questionId, answers)
+      setPendingHitl((prev) => (prev?.question_id === questionId ? null : prev))
+    },
+    [apiClient, activeConversationId],
+  )
+
+  const handleSubmitSandboxConfirm = useCallback(
+    async (questionId: string, decision: 'approve' | 'deny', reason?: string) => {
+      if (!apiClient || !activeConversationId) return
+      await submitSandboxConfirm(apiClient, activeConversationId, questionId, decision, reason)
+      setPendingHitl((prev) => (prev?.question_id === questionId ? null : prev))
+    },
+    [apiClient, activeConversationId],
+  )
 
   const handleStop = () => {
     const runId = activeRunIdRef.current
@@ -719,6 +890,12 @@ export function App() {
         loadingOlderMessages={loadingOlderMessages}
         onLoadEarlier={handleLoadEarlier}
         isStreaming={isStreaming}
+        statusPhase={statusPhase}
+        pendingHitl={pendingHitl}
+        onSubmitAskUser={handleSubmitAskUser}
+        onSubmitSandboxConfirm={handleSubmitSandboxConfirm}
+        todos={todos}
+        usageSummary={usageSummary}
         error={streamError}
         executionTarget={executionTarget}
         onChangeExecutionTarget={setExecutionTarget}

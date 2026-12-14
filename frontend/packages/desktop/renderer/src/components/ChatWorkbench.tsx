@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
+  AlertCircle,
   Brain,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   ChevronUp,
@@ -15,9 +17,15 @@ import {
 } from 'lucide-react'
 import {
   getTextContent,
+  getToolResultPreviewContent,
+  humanizeToolName,
   type ContentBlock,
   type ExecutionTargetType,
   type Message,
+  type PendingHitl,
+  type TodoItem,
+  type ToolResultMessage,
+  type UsageSummary,
 } from '@cubeplex/core'
 import type { DesktopPlatform } from '@shared/types'
 import {
@@ -26,7 +34,10 @@ import {
   scrollDeltaForTurn,
   type TurnNavItem,
 } from '../lib/turnNav'
+import { HitlCard } from './HitlCard'
 import { MarkdownContent } from './MarkdownContent'
+import { TaskProgressStrip } from './TaskProgressStrip'
+import { TokenUsageBar } from './TokenUsageBar'
 import { TurnNavRail } from './TurnNavRail'
 
 export type ApprovalMode = 'ask' | 'trust_session' | 'full_auto'
@@ -40,6 +51,19 @@ interface ChatWorkbenchProps {
   loadingOlderMessages: boolean
   onLoadEarlier: () => void
   isStreaming: boolean
+  statusPhase?: string | null
+  pendingHitl?: PendingHitl | null
+  onSubmitAskUser?: (
+    questionId: string,
+    answers: Record<string, string | string[]>,
+  ) => Promise<void>
+  onSubmitSandboxConfirm?: (
+    questionId: string,
+    decision: 'approve' | 'deny',
+    reason?: string,
+  ) => Promise<void>
+  todos?: TodoItem[]
+  usageSummary?: UsageSummary | null
   error: string | null
   executionTarget: ExecutionTargetType
   onChangeExecutionTarget: (target: ExecutionTargetType) => void
@@ -80,7 +104,17 @@ function ThinkingBlock({ thinking, durationMs }: { thinking: string; durationMs?
   )
 }
 
-function ToolCallPill({ name, args }: { name: string; args: Record<string, unknown> | string }) {
+function ToolCallPill({
+  name,
+  args,
+  result,
+  running,
+}: {
+  name: string
+  args: Record<string, unknown> | string
+  result?: ToolResultMessage
+  running?: boolean
+}) {
   const [open, setOpen] = useState(false)
   const formattedArgs =
     typeof args === 'string'
@@ -88,22 +122,59 @@ function ToolCallPill({ name, args }: { name: string; args: Record<string, unkno
       : Object.keys(args).length > 0
         ? JSON.stringify(args, null, 2)
         : ''
+  const resultText = result ? getToolResultPreviewContent(result) : ''
+  const isError = Boolean(result?.is_error)
 
   return (
-    <div className="my-1.5 rounded-md border border-border/80 bg-muted/30 text-xs">
+    <div
+      className={`my-1.5 rounded-md border text-xs ${
+        isError ? 'border-destructive/40 bg-destructive/5' : 'border-border/80 bg-muted/30'
+      }`}
+    >
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
         className="flex w-full items-center gap-1.5 px-2.5 py-1.5 text-left text-muted-foreground hover:text-foreground"
       >
         {open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
-        <Wrench className="size-3 text-muted-foreground" />
-        <span className="font-mono text-[11px] font-medium text-foreground/90">{name}</span>
+        {running ? (
+          <Loader2 className="size-3 animate-spin text-primary" />
+        ) : isError ? (
+          <AlertCircle className="size-3 text-destructive" />
+        ) : result ? (
+          <CheckCircle2 className="size-3 text-emerald-500" />
+        ) : (
+          <Wrench className="size-3 text-muted-foreground" />
+        )}
+        <span className="truncate font-mono text-[11px] font-medium text-foreground/90">
+          {humanizeToolName(name) || name}
+        </span>
       </button>
-      {open && formattedArgs && (
-        <pre className="max-h-48 overflow-auto border-t border-border/60 px-3 py-2 font-mono text-[11px] text-muted-foreground">
-          {formattedArgs}
-        </pre>
+      {open && (formattedArgs || resultText) && (
+        <div className="space-y-2 border-t border-border/60 px-3 py-2">
+          {formattedArgs && (
+            <div>
+              <div className="mb-1 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+                Input
+              </div>
+              <pre className="max-h-40 overflow-auto rounded bg-background/60 p-2 font-mono text-[11px] text-muted-foreground">
+                {formattedArgs}
+              </pre>
+            </div>
+          )}
+          {resultText && (
+            <div>
+              <div className="mb-1 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+                {isError ? 'Error' : 'Output'}
+              </div>
+              <pre className="max-h-56 overflow-auto rounded bg-background/60 p-2 font-mono text-[11px] text-foreground whitespace-pre-wrap break-words">
+                {resultText.length > 6000
+                  ? `${resultText.slice(0, 6000)}\n…(truncated)`
+                  : resultText}
+              </pre>
+            </div>
+          )}
+        </div>
       )}
     </div>
   )
@@ -111,10 +182,12 @@ function ToolCallPill({ name, args }: { name: string; args: Record<string, unkno
 
 function AssistantBlocks({
   blocks,
+  toolResultsById,
   isStreaming,
   onOpenExternalUrl,
 }: {
   blocks: ContentBlock[]
+  toolResultsById: Map<string, ToolResultMessage>
   isStreaming: boolean
   onOpenExternalUrl: (url: string) => void
 }) {
@@ -149,11 +222,14 @@ function AssistantBlocks({
           )
         }
         if (block.type === 'tool_call') {
+          const result = toolResultsById.get(block.id)
           return (
             <ToolCallPill
               key={`tool-${block.id || idx}`}
               name={block.name}
               args={block.arguments}
+              result={result}
+              running={isStreaming && !result}
             />
           )
         }
@@ -163,6 +239,7 @@ function AssistantBlocks({
               key={`tool-stream-${block.tool_call_id || idx}`}
               name={block.name}
               args={block.args_text}
+              running
             />
           )
         }
@@ -225,6 +302,12 @@ export function ChatWorkbench({
   loadingOlderMessages,
   onLoadEarlier,
   isStreaming,
+  statusPhase,
+  pendingHitl,
+  onSubmitAskUser,
+  onSubmitSandboxConfirm,
+  todos = [],
+  usageSummary = null,
   error,
   executionTarget,
   onChangeExecutionTarget,
@@ -246,6 +329,15 @@ export function ChatWorkbench({
 
   const turns = useMemo(() => buildTurnNavItems(messages), [messages])
   const turnIdByMessage = useMemo(() => indexTurnMessages(turns), [turns])
+  const toolResultsById = useMemo(() => {
+    const map = new Map<string, ToolResultMessage>()
+    for (const msg of messages) {
+      if (msg.role === 'tool_result' && msg.tool_call_id) {
+        map.set(msg.tool_call_id, msg)
+      }
+    }
+    return map
+  }, [messages])
 
   const visibleMessages = useMemo(
     () =>
@@ -459,6 +551,7 @@ export function ChatWorkbench({
                         <div className="min-w-0 max-w-[92%] rounded-xl border border-border bg-card px-4 py-3 text-foreground">
                           <AssistantBlocks
                             blocks={msg.content}
+                            toolResultsById={toolResultsById}
                             isStreaming={isStreaming && isLast}
                             onOpenExternalUrl={onOpenExternalUrl}
                           />
@@ -467,6 +560,21 @@ export function ChatWorkbench({
                     </div>
                   )
                 })
+              )}
+
+              {statusPhase === 'sandbox_creating' && (
+                <div className="flex items-center gap-2 rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+                  <Loader2 className="size-3.5 animate-spin text-primary" />
+                  <span>Starting sandbox environment…</span>
+                </div>
+              )}
+
+              {pendingHitl && onSubmitAskUser && onSubmitSandboxConfirm && (
+                <HitlCard
+                  hitl={pendingHitl}
+                  onSubmitAskUser={onSubmitAskUser}
+                  onSubmitSandboxConfirm={onSubmitSandboxConfirm}
+                />
               )}
 
               {error && (
@@ -481,6 +589,7 @@ export function ChatWorkbench({
 
       {/* Composer with per-turn execution target switcher */}
       <div className="shrink-0 border-t border-border bg-background px-6 py-3">
+        <TaskProgressStrip todos={todos} />
         <div className="mx-auto max-w-3xl rounded-lg border border-border bg-card p-2">
           <textarea
             rows={2}
@@ -548,26 +657,29 @@ export function ChatWorkbench({
               )}
             </div>
 
-            {isStreaming ? (
-              <button
-                type="button"
-                onClick={onStop}
-                className="inline-flex items-center gap-1 rounded-md bg-destructive px-2.5 py-1 text-xs font-medium text-white hover:opacity-90"
-              >
-                <Square className="size-3 fill-current" />
-                <span>Stop</span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                disabled={!draft.trim()}
-                onClick={() => void submit()}
-                className="inline-flex items-center gap-1 rounded-md bg-primary px-2.5 py-1 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-40"
-              >
-                <Send className="size-3" />
-                <span>Send</span>
-              </button>
-            )}
+            <div className="flex items-center gap-1.5">
+              <TokenUsageBar usage={usageSummary} />
+              {isStreaming ? (
+                <button
+                  type="button"
+                  onClick={onStop}
+                  className="inline-flex items-center gap-1 rounded-md bg-destructive px-2.5 py-1 text-xs font-medium text-white hover:opacity-90"
+                >
+                  <Square className="size-3 fill-current" />
+                  <span>Stop</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={!draft.trim()}
+                  onClick={() => void submit()}
+                  className="inline-flex items-center gap-1 rounded-md bg-primary px-2.5 py-1 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-40"
+                >
+                  <Send className="size-3" />
+                  <span>Send</span>
+                </button>
+              )}
+            </div>
           </div>
         </div>
       </div>

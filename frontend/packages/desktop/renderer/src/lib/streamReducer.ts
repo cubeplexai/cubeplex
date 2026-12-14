@@ -1,0 +1,371 @@
+import type {
+  AgentEvent,
+  Artifact,
+  AssistantMessage,
+  CitationData,
+  ContentBlock,
+  Message,
+  PendingHitl,
+  TodoItem,
+  ToolResultMessage,
+  UsageSummary,
+} from '@cubeplex/core'
+
+export interface StreamSideEffects {
+  todos?: TodoItem[]
+  usage?: UsageSummary
+  pendingHitl?: PendingHitl | null
+  clearPendingHitlQuestionId?: string
+  artifact?: Artifact
+  statusPhase?: string | null
+  titleUpdated?: string
+  error?: string
+  done?: boolean
+}
+
+export interface StreamReducerResult {
+  messages: Message[]
+  effects: StreamSideEffects
+}
+
+export function parseTodosFromArgs(args: Record<string, unknown> | undefined): TodoItem[] | null {
+  if (!args || !Array.isArray(args.todos)) return null
+  const out: TodoItem[] = []
+  for (const item of args.todos) {
+    if (!item || typeof item !== 'object') continue
+    const raw = item as Record<string, unknown>
+    const description =
+      typeof raw.description === 'string'
+        ? raw.description
+        : typeof raw.content === 'string'
+          ? raw.content
+          : ''
+    if (!description.trim()) continue
+    const statusRaw = typeof raw.status === 'string' ? raw.status : 'pending'
+    const status: TodoItem['status'] =
+      statusRaw === 'in_progress' || statusRaw === 'blocked' || statusRaw === 'completed'
+        ? statusRaw
+        : 'pending'
+    out.push({
+      id: typeof raw.id === 'string' ? raw.id : null,
+      description,
+      status,
+    })
+  }
+  return out
+}
+
+function finalizeOpenThinking(blocks: ContentBlock[], now: number): ContentBlock[] {
+  const last = blocks[blocks.length - 1]
+  if (last && last.type === 'thinking' && last.started_at != null && last.duration_ms == null) {
+    return [...blocks.slice(0, -1), { ...last, duration_ms: Math.max(0, now - last.started_at) }]
+  }
+  return blocks
+}
+
+function ensureAssistantMessage(
+  messages: Message[],
+  assistantId: string,
+  now: number,
+  runId?: string | null,
+): { list: Message[]; index: number } {
+  const idx = messages.findIndex((m) => m.id === assistantId)
+  if (idx >= 0) return { list: messages, index: idx }
+  const created: AssistantMessage = {
+    id: assistantId,
+    role: 'assistant',
+    content: [],
+    timestamp: Math.floor(now / 1000),
+    run_id: runId ?? null,
+  }
+  return { list: [...messages, created], index: messages.length }
+}
+
+function updateAssistant(
+  messages: Message[],
+  assistantId: string,
+  now: number,
+  runId: string | null | undefined,
+  updater: (msg: AssistantMessage) => AssistantMessage,
+): Message[] {
+  const { list, index } = ensureAssistantMessage(messages, assistantId, now, runId)
+  const target = list[index]
+  if (target.role !== 'assistant') return list
+  const next = list.slice()
+  next[index] = updater(target)
+  return next
+}
+
+export function applyStreamEvent(
+  messages: Message[],
+  assistantId: string,
+  event: AgentEvent,
+  now = Date.now(),
+): StreamReducerResult {
+  const data = (event.data ?? {}) as Record<string, unknown>
+  const runId = event.run_id ?? null
+
+  if (event.type === 'text_delta') {
+    const chunk = typeof data.content === 'string' ? data.content : ''
+    if (!chunk) return { messages, effects: {} }
+    return {
+      messages: updateAssistant(messages, assistantId, now, runId, (msg) => {
+        const blocks = finalizeOpenThinking(msg.content, now)
+        const last = blocks[blocks.length - 1]
+        if (last && last.type === 'text') {
+          return {
+            ...msg,
+            content: [...blocks.slice(0, -1), { type: 'text', text: last.text + chunk }],
+          }
+        }
+        return { ...msg, content: [...blocks, { type: 'text', text: chunk }] }
+      }),
+      effects: {},
+    }
+  }
+
+  if (event.type === 'reasoning' || (event.type as string) === 'thinking_delta') {
+    const chunk = typeof data.content === 'string' ? data.content : ''
+    if (!chunk) return { messages, effects: {} }
+    return {
+      messages: updateAssistant(messages, assistantId, now, runId, (msg) => {
+        const blocks = msg.content
+        const last = blocks[blocks.length - 1]
+        if (last && last.type === 'thinking') {
+          return {
+            ...msg,
+            content: [...blocks.slice(0, -1), { ...last, thinking: last.thinking + chunk }],
+          }
+        }
+        return {
+          ...msg,
+          content: [...blocks, { type: 'thinking', thinking: chunk, started_at: now }],
+        }
+      }),
+      effects: {},
+    }
+  }
+
+  if (event.type === 'tool_call_delta') {
+    const toolCallId = typeof data.tool_call_id === 'string' ? data.tool_call_id : null
+    const name = typeof data.name === 'string' ? data.name : ''
+    const argsDelta = typeof data.args_delta === 'string' ? data.args_delta : ''
+    const idx = typeof data.index === 'number' ? data.index : 0
+    return {
+      messages: updateAssistant(messages, assistantId, now, runId, (msg) => {
+        const blocks = finalizeOpenThinking(msg.content, now)
+        const matchIndex = blocks.findIndex(
+          (b) =>
+            b.type === 'tool_call_streaming' &&
+            ((toolCallId && b.tool_call_id === toolCallId) || (!toolCallId && b.index === idx)),
+        )
+        if (matchIndex >= 0) {
+          const existing = blocks[matchIndex] as Extract<
+            ContentBlock,
+            { type: 'tool_call_streaming' }
+          >
+          const nextBlocks = blocks.slice()
+          nextBlocks[matchIndex] = {
+            ...existing,
+            name: name || existing.name,
+            args_text: existing.args_text + argsDelta,
+          }
+          return { ...msg, content: nextBlocks }
+        }
+        return {
+          ...msg,
+          content: [
+            ...blocks,
+            {
+              type: 'tool_call_streaming',
+              name: name || 'tool',
+              args_text: argsDelta,
+              tool_call_id: toolCallId,
+              index: idx,
+            },
+          ],
+        }
+      }),
+      effects: {},
+    }
+  }
+
+  if (event.type === 'tool_call') {
+    const toolCallId =
+      typeof data.tool_call_id === 'string' ? data.tool_call_id : `tc-${now}-${Math.random()}`
+    const name = typeof data.name === 'string' ? data.name : 'tool'
+    const args =
+      data.arguments && typeof data.arguments === 'object'
+        ? (data.arguments as Record<string, unknown>)
+        : {}
+    const parsedTodos = name === 'write_todos' ? parseTodosFromArgs(args) : null
+
+    const nextMessages = updateAssistant(messages, assistantId, now, runId, (msg) => {
+      const blocks = finalizeOpenThinking(msg.content, now)
+      const streamIdx = blocks.findIndex(
+        (b) =>
+          (b.type === 'tool_call_streaming' &&
+            (b.tool_call_id === toolCallId || b.name === name)) ||
+          (b.type === 'tool_call' && b.id === toolCallId),
+      )
+      const toolBlock: ContentBlock = {
+        type: 'tool_call',
+        id: toolCallId,
+        name,
+        arguments: args,
+      }
+      if (streamIdx >= 0) {
+        const nextBlocks = blocks.slice()
+        nextBlocks[streamIdx] = toolBlock
+        return { ...msg, content: nextBlocks }
+      }
+      return { ...msg, content: [...blocks, toolBlock] }
+    })
+
+    return {
+      messages: nextMessages,
+      effects: parsedTodos ? { todos: parsedTodos } : {},
+    }
+  }
+
+  if (event.type === 'tool_result') {
+    const toolCallId = typeof data.tool_call_id === 'string' ? data.tool_call_id : ''
+    const toolName = typeof data.tool_name === 'string' ? data.tool_name : ''
+    const content = typeof data.content === 'string' ? data.content : ''
+    const isError = Boolean(data.is_error)
+    const resultMsg: ToolResultMessage = {
+      id: `local-tr-${toolCallId || now}`,
+      role: 'tool_result',
+      tool_call_id: toolCallId,
+      tool_name: toolName,
+      content: [{ type: 'text', text: content }],
+      is_error: isError,
+      details: data.details,
+      timestamp: Math.floor(now / 1000),
+      run_id: runId,
+    }
+    const existingIdx = messages.findIndex(
+      (m) => m.role === 'tool_result' && m.tool_call_id === toolCallId && toolCallId !== '',
+    )
+    const nextMessages =
+      existingIdx >= 0
+        ? messages.map((m, i) => (i === existingIdx ? resultMsg : m))
+        : [...messages, resultMsg]
+
+    return {
+      messages: nextMessages,
+      effects: toolName === 'ask_user' ? { pendingHitl: null } : {},
+    }
+  }
+
+  if (event.type === 'citation') {
+    const citation = data as unknown as CitationData
+    return {
+      messages: updateAssistant(messages, assistantId, now, runId, (msg) => {
+        const prev = msg.metadata?.citations ?? []
+        return {
+          ...msg,
+          metadata: {
+            ...msg.metadata,
+            citations: [...prev, citation],
+          },
+        }
+      }),
+      effects: {},
+    }
+  }
+
+  if (event.type === 'ask_user_request') {
+    const questionId = typeof data.question_id === 'string' ? data.question_id : ''
+    const questions = Array.isArray(data.questions)
+      ? (data.questions as PendingHitl extends { kind: 'ask_user' } ? never : never)
+      : []
+    const hitl: PendingHitl = {
+      run_id: runId ?? '',
+      question_id: questionId,
+      kind: 'ask_user',
+      requested_at: event.timestamp || new Date(now).toISOString(),
+      questions: (Array.isArray(data.questions) ? data.questions : []) as Extract<
+        PendingHitl,
+        { kind: 'ask_user' }
+      >['questions'],
+      actor_user_id: typeof data.actor_user_id === 'string' ? data.actor_user_id : null,
+      actor_display_name:
+        typeof data.actor_display_name === 'string' ? data.actor_display_name : null,
+    }
+    void questions
+    return { messages, effects: { pendingHitl: hitl } }
+  }
+
+  if (event.type === 'ask_user_resolved' || event.type === 'sandbox_confirm_resolved') {
+    const questionId = typeof data.question_id === 'string' ? data.question_id : undefined
+    return {
+      messages,
+      effects: {
+        pendingHitl: null,
+        clearPendingHitlQuestionId: questionId,
+      },
+    }
+  }
+
+  if (event.type === 'sandbox_confirm_request') {
+    const hitl: PendingHitl = {
+      run_id: runId ?? '',
+      question_id: typeof data.question_id === 'string' ? data.question_id : '',
+      kind: 'sandbox_confirm',
+      requested_at: event.timestamp || new Date(now).toISOString(),
+      tool_call_id: typeof data.tool_call_id === 'string' ? data.tool_call_id : '',
+      command: typeof data.command === 'string' ? data.command : '',
+      matched_pattern: typeof data.matched_pattern === 'string' ? data.matched_pattern : '',
+      actor_user_id: typeof data.actor_user_id === 'string' ? data.actor_user_id : null,
+      actor_display_name:
+        typeof data.actor_display_name === 'string' ? data.actor_display_name : null,
+    }
+    return { messages, effects: { pendingHitl: hitl } }
+  }
+
+  if (event.type === 'usage') {
+    const usage = (data.usage ?? data) as UsageSummary | undefined
+    if (usage && typeof usage.context_window === 'number') {
+      return { messages, effects: { usage } }
+    }
+    return { messages, effects: {} }
+  }
+
+  if (event.type === 'artifact') {
+    const artifact = data.artifact as Artifact | undefined
+    return { messages, effects: artifact ? { artifact } : {} }
+  }
+
+  if (event.type === 'status') {
+    const phase = typeof data.phase === 'string' ? data.phase : null
+    return { messages, effects: { statusPhase: phase } }
+  }
+
+  if ((event.type as string) === 'title_updated') {
+    const title = typeof data.title === 'string' ? data.title : undefined
+    return { messages, effects: title ? { titleUpdated: title } : {} }
+  }
+
+  if (event.type === 'error') {
+    const detail = typeof data.message === 'string' ? data.message : 'Streaming run failed'
+    return { messages, effects: { error: detail } }
+  }
+
+  if (event.type === 'done') {
+    return {
+      messages: updateAssistant(messages, assistantId, now, runId, (msg) => ({
+        ...msg,
+        content: finalizeOpenThinking(msg.content, now),
+      })),
+      effects: { done: true, statusPhase: null },
+    }
+  }
+
+  return { messages, effects: {} }
+}
+
+export function isActiveRunReconnectable(status: string | null | undefined): boolean {
+  if (!status) return false
+  return !['completed', 'failed', 'cancelled', 'canceled', 'stale'].includes(status.toLowerCase())
+}
