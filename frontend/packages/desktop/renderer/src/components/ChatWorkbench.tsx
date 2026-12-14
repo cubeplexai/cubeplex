@@ -750,7 +750,7 @@ export function ChatWorkbench({
                           <MessageActionBar
                             text={msgText}
                             timestamp={msg.timestamp}
-                            align="right"
+                            locale={locale}
                           />
                         }
                       >
@@ -788,15 +788,13 @@ export function ChatWorkbench({
                       showContent={hasVisibleAssistantBlock}
                       meta={
                         !isAssistantStreaming ? (
-                          <>
-                            <MessageActionBar
-                              text={row.copyText}
-                              timestamp={msg.timestamp}
-                              modelId={msg.model_id}
-                              align="left"
-                            />
-                            {isLast && <TokenUsageBar usage={usageSummary} />}
-                          </>
+                          <MessageActionBar
+                            text={row.copyText}
+                            timestamp={msg.timestamp}
+                            modelId={msg.model_id}
+                            locale={locale}
+                            extra={isLast ? <TokenUsageBar usage={usageSummary} /> : undefined}
+                          />
                         ) : undefined
                       }
                       streamingIndicator={

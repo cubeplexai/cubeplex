@@ -1,6 +1,9 @@
-import { useEffect, useState } from 'react'
-import { Check, Copy, ExternalLink, FileText, Image as ImageIcon, Scissors } from 'lucide-react'
+import { useEffect, useState, type ReactNode } from 'react'
+import { ExternalLink, FileText, Image as ImageIcon, Scissors } from 'lucide-react'
 import type { ApiClient, CitationData, MessageAttachment } from '@cubeplex/core'
+import { MetaCopyButton, MetaModelChip, MetaTimeChip } from '@cubeplex/ui'
+import type { DesktopLocale } from '@shared/types'
+import { t } from '../lib/i18n'
 import {
   fetchAuthenticatedMedia,
   needsAuthenticatedFetch,
@@ -206,15 +209,15 @@ export function MessageActionBar({
   text,
   timestamp,
   modelId,
-  align = 'left',
+  locale = 'en',
+  extra,
 }: {
   text: string
   timestamp?: number | null
   modelId?: string
-  align?: 'left' | 'right'
+  locale?: DesktopLocale
+  extra?: ReactNode
 }) {
-  const [copied, setCopied] = useState(false)
-
   const formattedTime =
     timestamp != null && timestamp > 0
       ? new Date(timestamp > 1e12 ? timestamp : timestamp * 1000).toLocaleTimeString([], {
@@ -223,45 +226,15 @@ export function MessageActionBar({
         })
       : null
 
-  const handleCopy = () => {
-    if (!text) return
-    void navigator.clipboard
-      ?.writeText(text)
-      .then(() => {
-        setCopied(true)
-        window.setTimeout(() => setCopied(false), 1600)
-      })
-      .catch(() => {})
-  }
-
   return (
-    <div
-      className={`flex items-center gap-2 text-[11px] text-muted-foreground ${
-        align === 'right' ? 'justify-end' : 'justify-start'
-      }`}
-    >
-      {text && (
-        <button
-          type="button"
-          onClick={handleCopy}
-          title="Copy message"
-          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-muted hover:text-foreground"
-        >
-          {copied ? (
-            <>
-              <Check className="size-3 text-emerald-500" />
-              <span>Copied</span>
-            </>
-          ) : (
-            <>
-              <Copy className="size-3" />
-              <span>Copy</span>
-            </>
-          )}
-        </button>
-      )}
-      {formattedTime && <span>{formattedTime}</span>}
-      {modelId && <span className="font-mono text-[10px] opacity-80">{modelId}</span>}
-    </div>
+    <>
+      <MetaCopyButton
+        content={text}
+        labels={{ copy: t(locale, 'copy'), copied: t(locale, 'copied') }}
+      />
+      {extra}
+      <MetaModelChip modelId={modelId} />
+      {formattedTime && <MetaTimeChip label={formattedTime} />}
+    </>
   )
 }
