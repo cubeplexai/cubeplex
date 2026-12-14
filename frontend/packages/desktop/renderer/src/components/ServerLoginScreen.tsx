@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { Globe, Plus, Trash2, ArrowRight, CheckCircle2, AlertCircle } from 'lucide-react'
 import type { ServerProfile } from '@shared/types'
+import { CubePlexMark } from './CubePlexMark'
 
 interface ServerLoginScreenProps {
   profiles: ServerProfile[]
@@ -62,7 +63,7 @@ export function ServerLoginScreen({
         <div className="w-full max-w-md space-y-6 rounded-lg border border-border bg-card p-6">
           <div className="space-y-1.5">
             <div className="inline-flex items-center gap-2 text-xs font-medium text-muted-foreground">
-              <span className="size-2 rounded-full bg-primary" />
+              <CubePlexMark className="size-5 text-foreground" />
               CubePlex Desktop
             </div>
             <h1 className="text-xl font-semibold tracking-tight text-foreground">

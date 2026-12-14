@@ -11,6 +11,7 @@ interface SettingsModalProps {
   onSwitchProfile: (profileId: string) => Promise<void>
   deviceId: string | null
   appVersion: string
+  onOpenOnboarding: () => void
 }
 
 export function SettingsModal({
@@ -23,6 +24,7 @@ export function SettingsModal({
   onSwitchProfile,
   deviceId,
   appVersion,
+  onOpenOnboarding,
 }: SettingsModalProps) {
   if (!open) return null
 
@@ -92,6 +94,25 @@ export function SettingsModal({
               className="accent-primary"
             />
           </label>
+
+          <div className="flex items-center justify-between rounded-md border border-border px-3 py-2">
+            <div>
+              <div className="font-medium text-foreground">Permissions &amp; setup guide</div>
+              <div className="text-muted-foreground">
+                Review authorized folders and OS permissions.
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                onClose()
+                onOpenOnboarding()
+              }}
+              className="rounded-md border border-border bg-background px-2.5 py-1 text-xs font-medium text-foreground hover:bg-muted"
+            >
+              Open Guide
+            </button>
+          </div>
 
           <div className="space-y-1 rounded-md border border-border bg-muted/40 p-2.5 font-mono text-[11px] text-muted-foreground">
             <div>Device ID: {deviceId ?? 'unpaired'}</div>

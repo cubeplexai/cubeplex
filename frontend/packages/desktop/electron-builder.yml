@@ -1,16 +1,19 @@
 appId: ai.cubeplex.desktop
 productName: CubePlex Desktop
 directories:
+  buildResources: assets
   output: release
 files:
   - dist/**/*
   - dist-electron/**/*
+  - assets/icon.png
   - package.json
 protocols:
   - name: CubePlex Desktop Protocol
     schemes:
       - cubeplex
 mac:
+  icon: assets/icon.icns
   category: public.app-category.developer-tools
   target:
     - target: dmg
@@ -22,7 +25,11 @@ mac:
         - arm64
         - x64
   hardenedRuntime: true
+  extendInfo:
+    NSScreenCaptureUsageDescription: CubePlex Desktop uses Screen Recording when you allow an agent to inspect your screen.
+    NSAppleEventsUsageDescription: CubePlex Desktop uses automation permissions when you allow an agent to interact with desktop apps.
 win:
+  icon: assets/icon.ico
   target:
     - target: nsis
       arch:

@@ -2,15 +2,20 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   cancelActiveRun,
   createConversation,
+  createTopicConversation,
   getConversationBootstrap,
+  getHistoryWindow,
   getMe,
+  getTopic,
   listConversations,
+  listTopics,
   listWorkspaces,
   streamMessages,
   type Conversation,
   type ExecutionTargetType,
   type MeResult,
   type Message,
+  type Topic,
   type Workspace,
 } from '@cubeplex/core'
 import type { AuthState, BridgeStateSnapshot, DesktopSettings, ServerProfile } from '@shared/types'
@@ -20,6 +25,14 @@ import { Sidebar } from './components/Sidebar'
 import { ChatWorkbench, type ApprovalMode } from './components/ChatWorkbench'
 import { RightPanel, type RightPanelTab } from './components/RightPanel'
 import { SettingsModal } from './components/SettingsModal'
+import { OnboardingModal } from './components/OnboardingModal'
+
+function normalizeHistoryMessages(convId: string, list: Message[]): Message[] {
+  return list.map((msg, idx) => ({
+    ...msg,
+    id: msg.id || (msg.seq != null ? `history-${convId}-${msg.seq}` : `history-${convId}-${idx}`),
+  }))
+}
 
 export function App() {
   const bridge = useMemo(() => getDesktopBridge(), [])
@@ -27,18 +40,29 @@ export function App() {
   const [activeProfileId, setActiveProfileId] = useState<string>('')
   const [auth, setAuth] = useState<AuthState | null>(null)
   const [bootstrapError, setBootstrapError] = useState<string | null>(null)
+  const [settingsLoaded, setSettingsLoaded] = useState(false)
   const [settings, setSettings] = useState<DesktopSettings>({
     hideToTrayOnClose: false,
     theme: 'system',
     locale: 'en',
+    onboardingCompleted: true,
   })
+  const [onboardingOpen, setOnboardingOpen] = useState(false)
 
   const [user, setUser] = useState<MeResult | null>(null)
   const [workspaces, setWorkspaces] = useState<Workspace[]>([])
   const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(null)
+  const [topics, setTopics] = useState<Topic[]>([])
+  const [topicConversations, setTopicConversations] = useState<Record<string, Conversation[]>>({})
+  const [loadingTopicIds, setLoadingTopicIds] = useState<Record<string, boolean>>({})
   const [conversations, setConversations] = useState<Conversation[]>([])
+  const [loadingConversations, setLoadingConversations] = useState(false)
   const [activeConversationId, setActiveConversationId] = useState<string | null>(null)
   const [messages, setMessages] = useState<Message[]>([])
+  const [loadingMessages, setLoadingMessages] = useState(false)
+  const [oldestSeq, setOldestSeq] = useState<number | null>(null)
+  const [hasOlderMessages, setHasOlderMessages] = useState(false)
+  const [loadingOlderMessages, setLoadingOlderMessages] = useState(false)
   const [isStreaming, setIsStreaming] = useState(false)
   const [streamError, setStreamError] = useState<string | null>(null)
   const [executionTarget, setExecutionTarget] = useState<ExecutionTargetType>('cloud_sandbox')
@@ -76,6 +100,8 @@ export function App() {
   const sendingRef = useRef(false)
   const skipBootstrapForConvRef = useRef<string | null>(null)
   const prevAuthRef = useRef<AuthState | null>(null)
+  const fetchedTopicIdsRef = useRef<Set<string>>(new Set())
+  const loadingOlderRef = useRef(false)
 
   const abortActiveStream = useCallback(() => {
     streamTokenRef.current += 1
@@ -89,13 +115,23 @@ export function App() {
   const resetWorkbenchState = useCallback(() => {
     abortActiveStream()
     skipBootstrapForConvRef.current = null
+    fetchedTopicIdsRef.current.clear()
+    loadingOlderRef.current = false
     setExecutionTarget('cloud_sandbox')
     setUser(null)
     setWorkspaces([])
     setActiveWorkspaceId(null)
+    setTopics([])
+    setTopicConversations({})
+    setLoadingTopicIds({})
     setConversations([])
+    setLoadingConversations(false)
     setActiveConversationId(null)
     setMessages([])
+    setLoadingMessages(false)
+    setOldestSeq(null)
+    setHasOlderMessages(false)
+    setLoadingOlderMessages(false)
     setStreamError(null)
   }, [abortActiveStream])
 
@@ -118,6 +154,7 @@ export function App() {
         prevAuthRef.current = authState
         setAuth(authState)
         setSettings(desktopSettings)
+        setSettingsLoaded(true)
         setBridgeState(snap)
         setApprovalMode(snap.approvalMode)
         setBootstrapError(null)
@@ -146,6 +183,13 @@ export function App() {
       unsubBridge()
     }
   }, [bridge, refreshProfiles, resetWorkbenchState])
+
+  // Trigger first-run onboarding automatically after authentication.
+  useEffect(() => {
+    if (auth?.authenticated && settingsLoaded && !settings.onboardingCompleted) {
+      setOnboardingOpen(true)
+    }
+  }, [auth?.authenticated, settingsLoaded, settings.onboardingCompleted])
 
   useEffect(() => {
     if (!auth?.deviceId) {
@@ -189,7 +233,6 @@ export function App() {
         .then((latest) => {
           if (!active || latest.profileId !== activeProfileKey) return
           if (!latest.authenticated && latest.error == null) {
-            // Preserve clean explicit sign-out without injecting a spurious error.
             setAuth(latest)
             return
           }
@@ -245,11 +288,19 @@ export function App() {
       return
     }
     apiClient.setWorkspaceId(activeWorkspaceId)
+    fetchedTopicIdsRef.current.clear()
+    setTopicConversations({})
+    setLoadingTopicIds({})
+    setLoadingConversations(true)
     let active = true
-    void listConversations(apiClient)
-      .then((convs) => {
+    void Promise.all([
+      listConversations(apiClient),
+      listTopics(apiClient).catch(() => ({ items: [] as Topic[] })),
+    ])
+      .then(([convs, topicsRes]) => {
         if (!active) return
         setConversations(convs)
+        setTopics(topicsRes.items)
         setActiveConversationId((prev) =>
           prev && convs.some((c) => c.id === prev) ? prev : (convs[0]?.id ?? null),
         )
@@ -258,6 +309,9 @@ export function App() {
         if (!active) return
         setStreamError(err instanceof Error ? err.message : 'Failed to load conversations')
       })
+      .finally(() => {
+        if (active) setLoadingConversations(false)
+      })
     return () => {
       active = false
     }
@@ -265,34 +319,103 @@ export function App() {
 
   useEffect(() => {
     if (!apiClient || !auth?.authenticated || !activeConversationId) {
+      setLoadingMessages(false)
+      setOldestSeq(null)
+      setHasOlderMessages(false)
+      setLoadingOlderMessages(false)
       return
     }
     if (skipBootstrapForConvRef.current === activeConversationId) {
       skipBootstrapForConvRef.current = null
+      setLoadingMessages(false)
+      setOldestSeq(null)
+      setHasOlderMessages(false)
       return
     }
     let active = true
+    loadingOlderRef.current = false
+    setLoadingOlderMessages(false)
+    setLoadingMessages(true)
+    setOldestSeq(null)
+    setHasOlderMessages(false)
     void getConversationBootstrap(apiClient, activeConversationId)
       .then(({ bootstrap }) => {
         if (!active || !bootstrap) return
-        const normalized = bootstrap.messages.map((msg, idx) => ({
-          ...msg,
-          id:
-            msg.id ||
-            (msg.seq != null
-              ? `history-${activeConversationId}-${msg.seq}`
-              : `history-${activeConversationId}-${idx}`),
-        }))
+        const normalized = normalizeHistoryMessages(activeConversationId, bootstrap.messages)
         setMessages(normalized)
+        setOldestSeq(bootstrap.oldest_seq ?? null)
+        setHasOlderMessages(Boolean(bootstrap.has_more))
       })
       .catch((err: unknown) => {
         if (!active) return
         setStreamError(err instanceof Error ? err.message : 'Failed to load conversation history')
       })
+      .finally(() => {
+        if (active) setLoadingMessages(false)
+      })
     return () => {
       active = false
     }
   }, [apiClient, auth?.authenticated, activeConversationId])
+
+  const handleExpandTopic = useCallback(
+    (topicId: string) => {
+      if (!apiClient || !activeWorkspaceId) return
+      if (fetchedTopicIdsRef.current.has(topicId)) return
+      fetchedTopicIdsRef.current.add(topicId)
+      setLoadingTopicIds((prev) => ({ ...prev, [topicId]: true }))
+      void getTopic(apiClient, topicId)
+        .then((detail) => {
+          setTopicConversations((prev) => ({
+            ...prev,
+            [topicId]: detail.conversations,
+          }))
+        })
+        .catch(() => {
+          fetchedTopicIdsRef.current.delete(topicId)
+        })
+        .finally(() => {
+          setLoadingTopicIds((prev) => ({ ...prev, [topicId]: false }))
+        })
+    },
+    [apiClient, activeWorkspaceId],
+  )
+
+  const handleLoadEarlier = useCallback(() => {
+    if (
+      !apiClient ||
+      !activeConversationId ||
+      oldestSeq == null ||
+      !hasOlderMessages ||
+      loadingOlderRef.current
+    ) {
+      return
+    }
+    const targetConvId = activeConversationId
+    loadingOlderRef.current = true
+    setLoadingOlderMessages(true)
+    void getHistoryWindow(apiClient, targetConvId, { beforeSeq: oldestSeq })
+      .then((page) => {
+        if (targetConvId !== activeConversationId) return
+        const older = normalizeHistoryMessages(targetConvId, page.messages)
+        setMessages((prev) => {
+          const seen = new Set(prev.map((m) => m.id))
+          const uniqueOlder = older.filter((m) => !seen.has(m.id))
+          return [...uniqueOlder, ...prev]
+        })
+        setOldestSeq(page.oldest_seq ?? null)
+        setHasOlderMessages(Boolean(page.has_more))
+      })
+      .catch((err: unknown) => {
+        if (targetConvId === activeConversationId) {
+          setStreamError(err instanceof Error ? err.message : 'Failed to load earlier messages')
+        }
+      })
+      .finally(() => {
+        loadingOlderRef.current = false
+        setLoadingOlderMessages(false)
+      })
+  }, [apiClient, activeConversationId, oldestSeq, hasOlderMessages])
 
   const handleNewChat = async () => {
     if (!apiClient || !activeWorkspaceId) return
@@ -306,9 +429,48 @@ export function App() {
       setConversations((prev) => [created, ...prev])
       setActiveConversationId(created.id)
       setMessages([])
+      setOldestSeq(null)
+      setHasOlderMessages(false)
     } catch (err) {
       if (streamTokenRef.current === myToken) {
         setStreamError(err instanceof Error ? err.message : 'Failed to create conversation')
+      }
+    }
+  }
+
+  const handleNewTopicChat = async (topicId: string) => {
+    if (!apiClient || !activeWorkspaceId) return
+    abortActiveStream()
+    const myToken = ++streamTokenRef.current
+    setStreamError(null)
+    try {
+      const res = await createTopicConversation(apiClient, topicId, 'New conversation')
+      if (streamTokenRef.current !== myToken) return
+      const nowIso = new Date().toISOString()
+      const created: Conversation = {
+        id: res.conversation.id,
+        title: res.conversation.title,
+        topic_id: res.conversation.topic_id,
+        is_pinned: false,
+        is_group_chat: false,
+        created_at: nowIso,
+        updated_at: nowIso,
+        model_key: null,
+        reasoning: null,
+      }
+      skipBootstrapForConvRef.current = created.id
+      setConversations((prev) => [created, ...prev])
+      setTopicConversations((prev) => ({
+        ...prev,
+        [topicId]: [created, ...(prev[topicId] ?? [])],
+      }))
+      setActiveConversationId(created.id)
+      setMessages([])
+      setOldestSeq(null)
+      setHasOlderMessages(false)
+    } catch (err) {
+      if (streamTokenRef.current === myToken) {
+        setStreamError(err instanceof Error ? err.message : 'Failed to create topic conversation')
       }
     }
   }
@@ -425,6 +587,27 @@ export function App() {
     }
   }
 
+  const handleCompleteOnboarding = useCallback(() => {
+    setOnboardingOpen(false)
+    if (!settings.onboardingCompleted) {
+      void bridge.settings
+        .update({ onboardingCompleted: true })
+        .then(setSettings)
+        .catch(() => {})
+    }
+  }, [bridge.settings, settings.onboardingCompleted])
+
+  const activeConv = useMemo(() => {
+    if (!activeConversationId) return undefined
+    const direct = conversations.find((c) => c.id === activeConversationId)
+    if (direct) return direct
+    for (const list of Object.values(topicConversations)) {
+      const found = list.find((c) => c.id === activeConversationId)
+      if (found) return found
+    }
+    return undefined
+  }, [activeConversationId, conversations, topicConversations])
+
   if (bootstrapError) {
     return (
       <div className="flex h-full items-center justify-center bg-background p-6 text-xs text-destructive">
@@ -469,8 +652,6 @@ export function App() {
     )
   }
 
-  const activeConv = conversations.find((c) => c.id === activeConversationId)
-
   return (
     <div className="flex h-full w-full overflow-hidden bg-background text-foreground">
       <Sidebar
@@ -483,18 +664,28 @@ export function App() {
           setActiveWorkspaceId(wsId)
           setActiveConversationId(null)
           setMessages([])
+          setOldestSeq(null)
+          setHasOlderMessages(false)
           setStreamError(null)
         }}
+        topics={topics}
+        topicConversations={topicConversations}
+        loadingTopicIds={loadingTopicIds}
         conversations={conversations}
+        loadingConversations={loadingConversations}
         activeConversationId={activeConversationId}
         onSelectConversation={(convId) => {
           if (convId === activeConversationId) return
           abortActiveStream()
           setMessages([])
+          setOldestSeq(null)
+          setHasOlderMessages(false)
           setStreamError(null)
           setActiveConversationId(convId)
         }}
+        onExpandTopic={handleExpandTopic}
         onNewChat={() => void handleNewChat()}
+        onNewTopicChat={(topicId) => void handleNewTopicChat(topicId)}
         onOpenArtifacts={() => {
           setRightPanelTab('artifacts')
           setRightPanelOpen(true)
@@ -519,8 +710,13 @@ export function App() {
       />
 
       <ChatWorkbench
+        conversationId={activeConversationId}
         title={activeConv?.title ?? 'New conversation'}
         messages={messages}
+        loadingMessages={loadingMessages}
+        hasOlderMessages={hasOlderMessages}
+        loadingOlderMessages={loadingOlderMessages}
+        onLoadEarlier={handleLoadEarlier}
         isStreaming={isStreaming}
         error={streamError}
         executionTarget={executionTarget}
@@ -536,6 +732,9 @@ export function App() {
         onToggleRightPanel={() => setRightPanelOpen((v) => !v)}
         onSend={handleSend}
         onStop={handleStop}
+        onOpenExternalUrl={(url) => {
+          void bridge.shell.openExternal(url).catch(() => {})
+        }}
       />
 
       {rightPanelOpen && (
@@ -592,6 +791,25 @@ export function App() {
         }}
         deviceId={auth.deviceId}
         appVersion={bridge.appVersion}
+        onOpenOnboarding={() => setOnboardingOpen(true)}
+      />
+
+      <OnboardingModal
+        open={onboardingOpen}
+        platform={bridge.platform}
+        bridgeState={bridgeState}
+        approvalMode={approvalMode}
+        onAddRoot={() => void bridge.bridge.addRootDialog().catch(() => {})}
+        onRemoveRoot={(id) => void bridge.bridge.removeRoot(id).catch(() => {})}
+        onRefreshGuiStatus={() => void bridge.bridge.refreshGuiStatus().catch(() => {})}
+        onOpenPrivacySettings={(pane) =>
+          void bridge.bridge.openPrivacySettings(pane).catch(() => {})
+        }
+        onChangeApprovalMode={(mode) => {
+          setApprovalMode(mode)
+          void bridge.bridge.setApprovalMode(mode).catch(() => {})
+        }}
+        onComplete={handleCompleteOnboarding}
       />
     </div>
   )

@@ -1,21 +1,28 @@
-import { useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import {
   ChevronDown,
+  ChevronRight,
   ExternalLink,
   FolderKanban,
   Laptop,
+  Layers,
+  Loader2,
   LogOut,
   MessageSquare,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
+  Pin,
   Plus,
   Settings,
   Sun,
   User,
+  Users,
 } from 'lucide-react'
-import type { Conversation, MeResult, Workspace } from '@cubeplex/core'
+import type { Conversation, MeResult, Topic, Workspace } from '@cubeplex/core'
 import type { DesktopTheme, ServerProfile } from '@shared/types'
+import { buildSidebarEntries } from '../lib/sidebarList'
+import { CubePlexMark } from './CubePlexMark'
 
 interface SidebarProps {
   collapsed: boolean
@@ -23,10 +30,16 @@ interface SidebarProps {
   workspaces: Workspace[]
   activeWorkspaceId: string | null
   onSelectWorkspace: (wsId: string) => void
+  topics: Topic[]
+  topicConversations: Record<string, Conversation[]>
+  loadingTopicIds: Record<string, boolean>
   conversations: Conversation[]
+  loadingConversations: boolean
   activeConversationId: string | null
   onSelectConversation: (convId: string) => void
+  onExpandTopic: (topicId: string) => void
   onNewChat: () => void
+  onNewTopicChat: (topicId: string) => void
   onOpenArtifacts: () => void
   user: MeResult | null
   activeProfile: ServerProfile
@@ -43,10 +56,16 @@ export function Sidebar({
   workspaces,
   activeWorkspaceId,
   onSelectWorkspace,
+  topics,
+  topicConversations,
+  loadingTopicIds,
   conversations,
+  loadingConversations,
   activeConversationId,
   onSelectConversation,
+  onExpandTopic,
   onNewChat,
+  onNewTopicChat,
   onOpenArtifacts,
   user,
   activeProfile,
@@ -57,8 +76,38 @@ export function Sidebar({
   onSignOut,
 }: SidebarProps) {
   const [popoverOpen, setPopoverOpen] = useState(false)
+  const [expandedTopics, setExpandedTopics] = useState<Record<string, boolean>>({})
   const activeWs = workspaces.find((w) => w.id === activeWorkspaceId) ?? workspaces[0]
   const initials = (user?.display_name || user?.email || 'U').slice(0, 2).toUpperCase()
+
+  const entries = useMemo(
+    () => buildSidebarEntries(topics, conversations, topicConversations),
+    [topics, conversations, topicConversations],
+  )
+
+  // Auto-expand the topic containing the currently selected conversation.
+  useEffect(() => {
+    if (!activeConversationId) return
+    const ownerTopic = entries.find(
+      (entry) =>
+        entry.kind === 'topic' &&
+        entry.conversations.some((conv) => conv.id === activeConversationId),
+    )
+    if (ownerTopic && ownerTopic.kind === 'topic') {
+      const topicId = ownerTopic.topic.id
+      setExpandedTopics((prev) => (prev[topicId] ? prev : { ...prev, [topicId]: true }))
+    }
+  }, [activeConversationId, entries])
+
+  const toggleTopic = (topicId: string) => {
+    setExpandedTopics((prev) => {
+      const nextOpen = !prev[topicId]
+      if (nextOpen) {
+        onExpandTopic(topicId)
+      }
+      return { ...prev, [topicId]: nextOpen }
+    })
+  }
 
   if (collapsed) {
     return (
@@ -97,9 +146,12 @@ export function Sidebar({
     <aside className="flex w-[268px] shrink-0 flex-col border-r border-border bg-sidebar">
       {/* Top macOS traffic-light safe drag strip */}
       <div className="drag-region flex h-11 items-center justify-between px-3 pl-20">
-        <span className="truncate text-xs font-semibold tracking-tight text-foreground">
-          CubePlex
-        </span>
+        <div className="flex min-w-0 items-center gap-1.5">
+          <CubePlexMark className="size-4 shrink-0 text-foreground" />
+          <span className="truncate text-xs font-semibold tracking-tight text-foreground">
+            CubePlex
+          </span>
+        </div>
         <button
           type="button"
           onClick={onToggleCollapse}
@@ -162,20 +214,125 @@ export function Sidebar({
         )}
       </div>
 
-      {/* Unified RECENT CHATS (no Local vs Cloud split — execution target is per-turn) */}
+      {/* Unified RECENT CHATS with Topics separated from standalone conversations */}
       <div className="mt-3 flex min-h-0 flex-1 flex-col">
-        <div className="px-4 pb-1.5 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-          Recent Chats
+        <div className="flex items-center justify-between px-4 pb-1.5 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+          <span>Recent Chats</span>
+          {loadingConversations && <Loader2 className="size-3 animate-spin" />}
         </div>
         <div className="flex-1 space-y-0.5 overflow-y-auto px-2 pb-2">
-          {conversations.length === 0 ? (
+          {loadingConversations && entries.length === 0 ? (
+            <div className="space-y-1.5 px-2 py-1">
+              {Array.from({ length: 5 }).map((_, i) => (
+                <div key={i} className="h-7 animate-pulse rounded-md bg-muted/70" />
+              ))}
+            </div>
+          ) : entries.length === 0 ? (
             <p className="px-2.5 py-2 text-xs text-muted-foreground">No conversations yet</p>
           ) : (
-            conversations.map((conv) => {
+            entries.map((entry) => {
+              if (entry.kind === 'topic') {
+                const { topic, conversations: childConvs } = entry
+                const isExpanded = Boolean(expandedTopics[topic.id])
+                const isLoadingTopic = Boolean(loadingTopicIds[topic.id])
+                const hasActiveChild = childConvs.some((c) => c.id === activeConversationId)
+
+                return (
+                  <div key={`t-${topic.id}`} className="space-y-0.5">
+                    <div
+                      className={`group flex w-full items-center gap-1 rounded-md px-2 py-1.5 text-xs transition-colors ${
+                        hasActiveChild && !isExpanded
+                          ? 'bg-muted font-medium text-foreground'
+                          : 'text-foreground/90 hover:bg-muted/60'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => toggleTopic(topic.id)}
+                        aria-expanded={isExpanded}
+                        className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                      >
+                        {isExpanded ? (
+                          <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
+                        ) : (
+                          <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
+                        )}
+                        <Layers className="size-3.5 shrink-0 text-primary" />
+                        <span className="truncate font-medium">
+                          {topic.title || 'Untitled topic'}
+                        </span>
+                      </button>
+                      <div className="flex shrink-0 items-center gap-1">
+                        {topic.is_pinned && (
+                          <Pin className="size-3 text-muted-foreground" aria-label="Pinned" />
+                        )}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            setExpandedTopics((prev) => ({ ...prev, [topic.id]: true }))
+                            onNewTopicChat(topic.id)
+                          }}
+                          aria-label={`New chat in ${topic.title || 'topic'}`}
+                          title="New chat in topic"
+                          className="rounded p-0.5 text-muted-foreground opacity-0 transition-opacity hover:bg-background hover:text-foreground group-hover:opacity-100"
+                        >
+                          <Plus className="size-3" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {isExpanded && (
+                      <div className="ml-3.5 space-y-0.5 border-l border-border/70 pl-2">
+                        {isLoadingTopic && childConvs.length === 0 ? (
+                          <div className="flex items-center gap-1.5 px-2 py-1 text-[11px] text-muted-foreground">
+                            <Loader2 className="size-3 animate-spin" />
+                            <span>Loading chats…</span>
+                          </div>
+                        ) : childConvs.length === 0 ? (
+                          <div className="px-2 py-1 text-[11px] text-muted-foreground">
+                            No chats in this topic
+                          </div>
+                        ) : (
+                          childConvs.map((conv) => {
+                            const active = conv.id === activeConversationId
+                            return (
+                              <button
+                                key={`c-${conv.id}`}
+                                type="button"
+                                onClick={() => onSelectConversation(conv.id)}
+                                className={`flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-xs transition-colors ${
+                                  active
+                                    ? 'bg-muted font-medium text-foreground'
+                                    : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground'
+                                }`}
+                              >
+                                <MessageSquare className="size-3 shrink-0 opacity-75" />
+                                <span className="min-w-0 flex-1 truncate">
+                                  {conv.title || 'New conversation'}
+                                </span>
+                                {conv.is_pinned && (
+                                  <Pin
+                                    className="size-2.5 shrink-0 text-muted-foreground"
+                                    aria-label="Pinned"
+                                  />
+                                )}
+                              </button>
+                            )
+                          })
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )
+              }
+
+              const conv = entry.conversation
               const active = conv.id === activeConversationId
+              const isGroup = entry.kind === 'group-chat'
               return (
                 <button
-                  key={conv.id}
+                  key={`${isGroup ? 'g' : 'c'}-${conv.id}`}
                   type="button"
                   onClick={() => onSelectConversation(conv.id)}
                   className={`flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors ${
@@ -184,8 +341,17 @@ export function Sidebar({
                       : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground'
                   }`}
                 >
-                  <MessageSquare className="size-3.5 shrink-0" />
-                  <span className="truncate">{conv.title || 'New conversation'}</span>
+                  {isGroup ? (
+                    <Users className="size-3.5 shrink-0 text-primary/80" />
+                  ) : (
+                    <MessageSquare className="size-3.5 shrink-0" />
+                  )}
+                  <span className="min-w-0 flex-1 truncate">
+                    {conv.title || 'New conversation'}
+                  </span>
+                  {conv.is_pinned && (
+                    <Pin className="size-3 shrink-0 text-muted-foreground" aria-label="Pinned" />
+                  )}
                 </button>
               )
             })
