@@ -23,6 +23,7 @@ import {
   setTopicPin,
   streamMessages,
   streamRun,
+  streamUserEvents,
   submitAskUserAnswer,
   submitSandboxConfirm,
   updateTopic,
@@ -42,7 +43,14 @@ import {
   type UsageSummary,
   type Workspace,
 } from '@cubeplex/core'
-import type { AuthState, BridgeStateSnapshot, DesktopSettings, ServerProfile } from '@shared/types'
+import type {
+  AuthState,
+  BridgeStateSnapshot,
+  DesktopSettings,
+  LocalApprovalDecision,
+  LocalApprovalRequest,
+  ServerProfile,
+} from '@shared/types'
 import { createDesktopApiClient, getDesktopBridge } from './lib/desktopBridge'
 import {
   buildSlashCommandItems,
@@ -59,6 +67,7 @@ import { RightPanel, type RightPanelTab } from './components/RightPanel'
 import { SettingsModal } from './components/SettingsModal'
 import { OnboardingModal } from './components/OnboardingModal'
 import { ConversationSearchModal } from './components/ConversationSearchModal'
+import { LocalApprovalCard } from './components/LocalApprovalCard'
 
 function normalizeHistoryMessages(convId: string, list: Message[]): Message[] {
   return list.map((msg, idx) => ({
@@ -117,6 +126,7 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [searchOpen, setSearchOpen] = useState(false)
   const [unreadConversationIds, setUnreadConversationIds] = useState<Record<string, true>>({})
+  const [localApprovalQueue, setLocalApprovalQueue] = useState<LocalApprovalRequest[]>([])
   const [bridgeState, setBridgeState] = useState<BridgeStateSnapshot>({
     status: 'disconnected',
     killSwitchActive: false,
@@ -320,10 +330,14 @@ export function App() {
       setBridgeState(snap)
       setApprovalMode(snap.approvalMode)
     })
+    const unsubApproval = bridge.bridge.onLocalApprovalRequest((req) => {
+      setLocalApprovalQueue((prev) => [...prev, req])
+    })
     return () => {
       active = false
       unsubAuth()
       unsubBridge()
+      unsubApproval()
     }
   }, [bridge, refreshProfiles, resetWorkbenchState])
 
@@ -629,6 +643,114 @@ export function App() {
       })
   }, [apiClient, activeConversationId, oldestSeq, hasOlderMessages])
 
+  const activeConvIdRef = useRef<string | null>(null)
+  useEffect(() => {
+    activeConvIdRef.current = activeConversationId
+  }, [activeConversationId])
+
+  const syncSidebarFromServer = useCallback(async () => {
+    if (!apiClient || !activeWorkspaceId) return
+    try {
+      const [freshConvs, freshTopics] = await Promise.all([
+        listConversations(apiClient),
+        listTopics(apiClient).catch(() => ({ items: [] as Topic[] })),
+      ])
+      setConversations((prev) => {
+        const prevById = new Map(prev.map((c) => [c.id, c]))
+        const newlyUnread: string[] = []
+        for (const c of freshConvs) {
+          const old = prevById.get(c.id)
+          if (old && c.updated_at !== old.updated_at && c.id !== activeConvIdRef.current) {
+            newlyUnread.push(c.id)
+          }
+        }
+        if (newlyUnread.length > 0) {
+          setUnreadConversationIds((u) => {
+            const next = { ...u }
+            for (const id of newlyUnread) next[id] = true
+            return next
+          })
+        }
+        return freshConvs
+      })
+      setTopics(freshTopics.items)
+    } catch {
+      // Ignore transient background sync errors
+    }
+  }, [apiClient, activeWorkspaceId])
+
+  // Real-time multi-device sync via userEventStream + window focus refresh.
+  useEffect(() => {
+    if (!apiClient || !auth?.authenticated || !activeWorkspaceId) return
+    const ac = new AbortController()
+    let backoff = 1000
+
+    const run = async () => {
+      while (!ac.signal.aborted) {
+        let cleanEnd = false
+        try {
+          for await (const ev of streamUserEvents(apiClient, { signal: ac.signal })) {
+            if (ac.signal.aborted) return
+            backoff = 1000
+            void syncSidebarFromServer()
+            void apiClient
+              .post(`/api/v1/user/events/${encodeURIComponent(ev.id)}/read`, {})
+              .catch(() => {})
+          }
+          cleanEnd = true
+        } catch {
+          if (ac.signal.aborted) return
+        }
+        if (ac.signal.aborted) return
+        if (cleanEnd) backoff = 1000
+        await new Promise((r) => window.setTimeout(r, backoff))
+        backoff = Math.min(backoff * 2, 30000)
+      }
+    }
+
+    void run()
+    const onFocus = () => {
+      void syncSidebarFromServer()
+    }
+    window.addEventListener('focus', onFocus)
+    return () => {
+      ac.abort()
+      window.removeEventListener('focus', onFocus)
+    }
+  }, [apiClient, auth?.authenticated, activeWorkspaceId, syncSidebarFromServer])
+
+  // Desktop keyboard shortcuts: Cmd/Ctrl+N (new chat), Cmd/Ctrl+K (search), Cmd/Ctrl+, (settings), Cmd/Ctrl+B (sidebar).
+  const newChatRef = useRef<() => void>(() => {})
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey) return
+      const key = e.key.toLowerCase()
+      if (key === 'n' && !e.shiftKey) {
+        e.preventDefault()
+        newChatRef.current()
+      } else if (key === 'k' && !e.shiftKey) {
+        e.preventDefault()
+        setSearchOpen((v) => !v)
+      } else if (key === ',' && !e.shiftKey) {
+        e.preventDefault()
+        setSettingsOpen((v) => !v)
+      } else if (key === 'b' && !e.shiftKey) {
+        e.preventDefault()
+        setSidebarCollapsed((v) => !v)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
+
+  const handleRespondLocalApproval = useCallback(
+    (requestId: string, decision: LocalApprovalDecision) => {
+      setLocalApprovalQueue((prev) => prev.filter((r) => r.requestId !== requestId))
+      void bridge.bridge.respondLocalApproval(requestId, decision).catch(() => {})
+    },
+    [bridge.bridge],
+  )
+
   const handleNewChat = async () => {
     if (!apiClient || !activeWorkspaceId) return
     abortActiveStream()
@@ -648,6 +770,9 @@ export function App() {
         setStreamError(err instanceof Error ? err.message : 'Failed to create conversation')
       }
     }
+  }
+  newChatRef.current = () => {
+    void handleNewChat()
   }
 
   const handleNewTopicChat = async (topicId: string) => {
@@ -1185,6 +1310,7 @@ export function App() {
         user={user}
         activeProfile={activeProfile}
         apiClient={apiClient}
+        locale={settings.locale}
         theme={settings.theme}
         onChangeTheme={(theme) => {
           void bridge.settings
@@ -1228,6 +1354,7 @@ export function App() {
         onRemoveAttachment={handleRemoveAttachment}
         baseUrl={activeProfile.baseUrl}
         apiClient={apiClient}
+        locale={settings.locale}
         error={streamError}
         executionTarget={executionTarget}
         onChangeExecutionTarget={setExecutionTarget}
@@ -1283,6 +1410,14 @@ export function App() {
           onOpenExternalUrl={(url) => {
             void bridge.shell.openExternal(url).catch(() => {})
           }}
+        />
+      )}
+
+      {localApprovalQueue.length > 0 && (
+        <LocalApprovalCard
+          request={localApprovalQueue[0]}
+          locale={settings.locale}
+          onRespond={handleRespondLocalApproval}
         />
       )}
 

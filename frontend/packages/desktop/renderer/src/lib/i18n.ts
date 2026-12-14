@@ -1,0 +1,98 @@
+import type { MeResult } from '@cubeplex/core'
+import type { DesktopLocale } from '@shared/types'
+
+export const MESSAGES = {
+  en: {
+    newChat: 'New Chat',
+    search: 'Search',
+    newTopic: 'New Topic',
+    artifacts: 'Artifacts',
+    workspaceTools: 'Workspace Tools',
+    recentChats: 'Recent Chats',
+    noConversations: 'No conversations yet',
+    untitledTopic: 'Untitled topic',
+    newConversation: 'New conversation',
+    desktopSettings: 'Desktop Settings',
+    adminPanel: 'Admin Panel',
+    lightTheme: 'Light theme',
+    darkTheme: 'Dark theme',
+    signOut: 'Sign Out',
+    rename: 'Rename',
+    pin: 'Pin',
+    unpin: 'Unpin',
+    delete: 'Delete',
+    archive: 'Archive',
+    activeServer: 'Active server',
+    appearance: 'Appearance',
+    language: 'Language',
+    system: 'System',
+    light: 'Light',
+    dark: 'Dark',
+    keepInTray: 'Keep running in tray on close',
+    keepInTrayDesc: 'Keeps Local Bridge online when the window is closed.',
+    permissionsGuide: 'Permissions & setup guide',
+    permissionsGuideDesc: 'Review authorized folders and OS permissions.',
+    openGuide: 'Open Guide',
+    readyPrompt: 'Ready when you are',
+    composerPlaceholder: 'Message CubePlex… (Type / for skills & tools, paste or drop files)',
+    send: 'Send',
+    stop: 'Stop',
+    searchPlaceholder: 'Search conversations…',
+    localApprovalTitle: 'Local Action Approval',
+    deny: 'Deny',
+    approveOnce: 'Approve Once',
+    trustSession: 'Trust Session (L1)',
+  },
+  zh: {
+    newChat: '新对话',
+    search: '搜索',
+    newTopic: '新建主题',
+    artifacts: '产物',
+    workspaceTools: '工作区工具',
+    recentChats: '最近对话',
+    noConversations: '暂无对话',
+    untitledTopic: '未命名主题',
+    newConversation: '新对话',
+    desktopSettings: '桌面端设置',
+    adminPanel: '管理后台',
+    lightTheme: '浅色主题',
+    darkTheme: '深色主题',
+    signOut: '退出登录',
+    rename: '重命名',
+    pin: '置顶',
+    unpin: '取消置顶',
+    delete: '删除',
+    archive: '归档',
+    activeServer: '当前服务器',
+    appearance: '外观',
+    language: '语言',
+    system: '跟随系统',
+    light: '浅色',
+    dark: '深色',
+    keepInTray: '关闭窗口时保留在托盘运行',
+    keepInTrayDesc: '关闭窗口后仍保持 Local Bridge 在线。',
+    permissionsGuide: '权限与初始化向导',
+    permissionsGuideDesc: '查看已授权目录与系统权限设置。',
+    openGuide: '打开向导',
+    readyPrompt: '随时开始对话',
+    composerPlaceholder: '向 CubePlex 发送消息…（输入 / 选择技能与工具，支持粘贴或拖拽文件）',
+    send: '发送',
+    stop: '停止',
+    searchPlaceholder: '搜索对话…',
+    localApprovalTitle: '本地操作审批',
+    deny: '拒绝',
+    approveOnce: '仅本次允许',
+    trustSession: '本会话信任 (L1)',
+  },
+} as const
+
+export type MessageKey = keyof typeof MESSAGES.en
+
+export function t(locale: DesktopLocale, key: MessageKey): string {
+  return MESSAGES[locale]?.[key] ?? MESSAGES.en[key]
+}
+
+export function isOrgAdmin(user: MeResult | null | undefined): boolean {
+  if (!user?.org_memberships || !Array.isArray(user.org_memberships)) return false
+  return user.org_memberships.some((m) => m.role === 'owner' || m.role === 'admin')
+}

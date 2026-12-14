@@ -28,7 +28,8 @@ import {
   X,
 } from 'lucide-react'
 import type { ApiClient, Conversation, MeResult, Topic, Workspace } from '@cubeplex/core'
-import type { DesktopTheme, ServerProfile } from '@shared/types'
+import type { DesktopLocale, DesktopTheme, ServerProfile } from '@shared/types'
+import { isOrgAdmin, t } from '../lib/i18n'
 import { buildSidebarEntries } from '../lib/sidebarList'
 import { CubePlexMark } from './CubePlexMark'
 import { UserAvatar } from './UserAvatar'
@@ -63,6 +64,7 @@ interface SidebarProps {
   user: MeResult | null
   activeProfile: ServerProfile
   apiClient?: ApiClient | null
+  locale?: DesktopLocale
   theme: DesktopTheme
   onChangeTheme: (theme: DesktopTheme) => void
   onOpenSettings: () => void
@@ -100,6 +102,7 @@ export function Sidebar({
   user,
   activeProfile,
   apiClient,
+  locale = 'en',
   theme,
   onChangeTheme,
   onOpenSettings,
@@ -117,6 +120,7 @@ export function Sidebar({
   const [creatingTopic, setCreatingTopic] = useState(false)
   const [newTopicTitle, setNewTopicTitle] = useState('')
   const activeWs = workspaces.find((w) => w.id === activeWorkspaceId) ?? workspaces[0]
+  const showAdminPanel = isOrgAdmin(user)
 
   const entries = useMemo(
     () => buildSidebarEntries(topics, conversations, topicConversations),
@@ -236,7 +240,7 @@ export function Sidebar({
           className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-muted"
         >
           <Plus className="size-3.5 text-muted-foreground" />
-          <span>New Chat</span>
+          <span>{t(locale, 'newChat')}</span>
         </button>
         {onOpenSearch && (
           <button
@@ -246,7 +250,7 @@ export function Sidebar({
           >
             <span className="flex items-center gap-2">
               <Search className="size-3.5" />
-              <span>Search</span>
+              <span>{t(locale, 'search')}</span>
             </span>
             <span className="font-mono text-[10px] opacity-70">⌘K</span>
           </button>
@@ -261,7 +265,7 @@ export function Sidebar({
             className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
           >
             <FolderPlus className="size-3.5" />
-            <span>New Topic</span>
+            <span>{t(locale, 'newTopic')}</span>
           </button>
         )}
         {creatingTopic && onCreateTopic && (
@@ -310,7 +314,7 @@ export function Sidebar({
           className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
         >
           <FolderKanban className="size-3.5" />
-          <span>Artifacts</span>
+          <span>{t(locale, 'artifacts')}</span>
         </button>
         {activeWs && (
           <button
@@ -320,7 +324,7 @@ export function Sidebar({
           >
             <span className="flex items-center gap-2">
               <Laptop className="size-3.5" />
-              <span>Workspace Tools</span>
+              <span>{t(locale, 'workspaceTools')}</span>
             </span>
             <ExternalLink className="size-3" />
           </button>
@@ -330,7 +334,7 @@ export function Sidebar({
       {/* Unified RECENT CHATS with Topics separated from standalone conversations */}
       <div className="mt-3 flex min-h-0 flex-1 flex-col">
         <div className="flex items-center justify-between px-4 pb-1.5 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-          <span>Recent Chats</span>
+          <span>{t(locale, 'recentChats')}</span>
           {loadingConversations && <Loader2 className="size-3 animate-spin" />}
         </div>
         <div className="flex-1 space-y-0.5 overflow-y-auto px-2 pb-2">
@@ -716,22 +720,24 @@ export function Sidebar({
               className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-foreground hover:bg-muted"
             >
               <Settings className="size-3.5 text-muted-foreground" />
-              <span>Desktop Settings</span>
+              <span>{t(locale, 'desktopSettings')}</span>
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                setPopoverOpen(false)
-                onOpenExternal('/admin')
-              }}
-              className="flex w-full items-center justify-between rounded px-2 py-1.5 text-foreground hover:bg-muted"
-            >
-              <span className="flex items-center gap-2">
-                <User className="size-3.5 text-muted-foreground" />
-                <span>Admin Panel</span>
-              </span>
-              <ExternalLink className="size-3 text-muted-foreground" />
-            </button>
+            {showAdminPanel && (
+              <button
+                type="button"
+                onClick={() => {
+                  setPopoverOpen(false)
+                  onOpenExternal('/admin')
+                }}
+                className="flex w-full items-center justify-between rounded px-2 py-1.5 text-foreground hover:bg-muted"
+              >
+                <span className="flex items-center gap-2">
+                  <User className="size-3.5 text-muted-foreground" />
+                  <span>{t(locale, 'adminPanel')}</span>
+                </span>
+                <ExternalLink className="size-3 text-muted-foreground" />
+              </button>
+            )}
             <button
               type="button"
               onClick={() => onChangeTheme(theme === 'dark' ? 'light' : 'dark')}
@@ -742,7 +748,7 @@ export function Sidebar({
               ) : (
                 <Moon className="size-3.5 text-muted-foreground" />
               )}
-              <span>{theme === 'dark' ? 'Light theme' : 'Dark theme'}</span>
+              <span>{theme === 'dark' ? t(locale, 'lightTheme') : t(locale, 'darkTheme')}</span>
             </button>
             <div className="border-t border-border pt-1">
               <button
@@ -754,7 +760,7 @@ export function Sidebar({
                 className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-destructive hover:bg-muted"
               >
                 <LogOut className="size-3.5" />
-                <span>Sign Out</span>
+                <span>{t(locale, 'signOut')}</span>
               </button>
             </div>
           </div>

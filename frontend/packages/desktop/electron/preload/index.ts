@@ -5,6 +5,8 @@ import type {
   CubeplexDesktopBridge,
   DesktopApprovalMode,
   DesktopSettings,
+  LocalApprovalDecision,
+  LocalApprovalRequest,
 } from '../shared/types'
 
 const bridge: CubeplexDesktopBridge = {
@@ -53,6 +55,15 @@ const bridge: CubeplexDesktopBridge = {
         ipcRenderer.removeListener('cubeplex:bridge-changed', listener)
       }
     },
+    onLocalApprovalRequest: (cb: (req: LocalApprovalRequest) => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, req: LocalApprovalRequest) => cb(req)
+      ipcRenderer.on('cubeplex:bridge:approval-request', listener)
+      return () => {
+        ipcRenderer.removeListener('cubeplex:bridge:approval-request', listener)
+      }
+    },
+    respondLocalApproval: (requestId: string, decision: LocalApprovalDecision) =>
+      ipcRenderer.invoke('cubeplex:bridge:approval-respond', requestId, decision),
   },
   settings: {
     get: () => ipcRenderer.invoke('cubeplex:settings:get'),

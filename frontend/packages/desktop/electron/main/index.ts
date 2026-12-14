@@ -31,6 +31,8 @@ import type {
   DesktopApprovalMode,
   DesktopPlatform,
   DesktopSettings,
+  LocalApprovalDecision,
+  LocalApprovalRequest,
 } from '../shared/types'
 
 const DEFAULT_SETTINGS: DesktopSettings = {
@@ -167,6 +169,26 @@ async function bootstrap(): Promise<void> {
   const policy = new PolicyEngine({ dataDir })
 
   let emitBridgeState = () => {}
+  const pendingLocalApprovals = new Map<string, (decision: LocalApprovalDecision) => void>()
+  let approvalSeq = 0
+
+  const resolveAllPendingApprovalsAsDeny = () => {
+    for (const [id, resolve] of pendingLocalApprovals.entries()) {
+      pendingLocalApprovals.delete(id)
+      resolve('deny')
+    }
+  }
+
+  ipcMain.handle(
+    'cubeplex:bridge:approval-respond',
+    (_ev, requestId: string, decision: LocalApprovalDecision) => {
+      const resolver = pendingLocalApprovals.get(requestId)
+      if (resolver) {
+        pendingLocalApprovals.delete(requestId)
+        resolver(decision)
+      }
+    },
+  )
 
   const requestLocalApproval = async (req: {
     riskLevel: 'L1' | 'L2'
@@ -177,26 +199,55 @@ async function bootstrap(): Promise<void> {
     isStale?: () => boolean
   }): Promise<boolean> => {
     const allowTrustL1 = req.riskLevel === 'L1' && policy.getApprovalMode() === 'ask'
-    const res = await dialog.showMessageBox({
-      type: 'question',
-      buttons: allowTrustL1
-        ? ['Deny', 'Approve Once', 'Trust Session (L1)']
-        : ['Deny', 'Approve Once'],
-      defaultId: 0,
-      cancelId: 0,
-      title: `CubePlex Local Action (${req.riskLevel})`,
-      message: `Allow CubePlex agent to run ${req.namespace}.${req.method}?`,
-      detail: req.summary,
-    })
+    let decision: LocalApprovalDecision = 'deny'
+
+    if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()) {
+      const requestId = `local-approval-${++approvalSeq}-${Date.now()}`
+      const payload: LocalApprovalRequest = {
+        requestId,
+        riskLevel: req.riskLevel,
+        namespace: req.namespace,
+        method: req.method,
+        target: req.target,
+        summary: req.summary,
+        allowTrustL1,
+      }
+      decision = await new Promise<LocalApprovalDecision>((resolve) => {
+        pendingLocalApprovals.set(requestId, resolve)
+        sendToWindow('cubeplex:bridge:approval-request', payload)
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.focus()
+        }
+      })
+    } else {
+      const res = await dialog.showMessageBox({
+        type: 'question',
+        buttons: allowTrustL1
+          ? ['Deny', 'Approve Once', 'Trust Session (L1)']
+          : ['Deny', 'Approve Once'],
+        defaultId: 0,
+        cancelId: 0,
+        title: `CubePlex Local Action (${req.riskLevel})`,
+        message: `Allow CubePlex agent to run ${req.namespace}.${req.method}?`,
+        detail: req.summary,
+      })
+      decision =
+        allowTrustL1 && res.response === 2
+          ? 'trust_session'
+          : res.response === 1
+            ? 'approve_once'
+            : 'deny'
+    }
+
     if (req.isStale?.() || policy.isKillSwitchActive()) {
       return false
     }
-    if (allowTrustL1 && res.response === 2) {
+    if (allowTrustL1 && decision === 'trust_session') {
       policy.setApprovalMode('trust_session')
       emitBridgeState()
       return true
     }
-    return res.response === 1
+    return decision === 'approve_once'
   }
 
   const fsRunner = new FsRunner(policy, {
@@ -530,6 +581,7 @@ async function bootstrap(): Promise<void> {
     })
 
     mainWindow.on('closed', () => {
+      resolveAllPendingApprovalsAsDeny()
       mainWindow = null
     })
 
@@ -597,6 +649,7 @@ async function bootstrap(): Promise<void> {
 
   app.on('before-quit', () => {
     isQuitting = true
+    resolveAllPendingApprovalsAsDeny()
     globalShortcut.unregisterAll()
     bridgeClient.stop()
     shellRunner.killAll()

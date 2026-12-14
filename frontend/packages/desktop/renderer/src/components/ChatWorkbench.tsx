@@ -31,7 +31,8 @@ import {
   type ToolResultMessage,
   type UsageSummary,
 } from '@cubeplex/core'
-import type { DesktopPlatform } from '@shared/types'
+import type { DesktopLocale, DesktopPlatform } from '@shared/types'
+import { t } from '../lib/i18n'
 import {
   filterSlashCommands,
   type SlashCommandItem,
@@ -96,6 +97,7 @@ interface ChatWorkbenchProps {
   onRemoveAttachment?: (localId: string) => void
   baseUrl?: string
   apiClient?: ApiClient | null
+  locale?: DesktopLocale
   error: string | null
   executionTarget: ExecutionTargetType
   onChangeExecutionTarget: (target: ExecutionTargetType) => void
@@ -357,6 +359,7 @@ export function ChatWorkbench({
   onRemoveAttachment,
   baseUrl,
   apiClient,
+  locale = 'en',
   error,
   executionTarget,
   onChangeExecutionTarget,
@@ -603,7 +606,9 @@ export function ChatWorkbench({
 
               {visibleMessages.length === 0 ? (
                 <div className="py-20 text-center">
-                  <p className="text-base font-medium text-foreground">Ready when you are</p>
+                  <p className="text-base font-medium text-foreground">
+                    {t(locale, 'readyPrompt')}
+                  </p>
                   <p className="mt-1 text-xs text-muted-foreground">
                     Choose {platform === 'windows' ? 'This PC' : 'This Mac'} or Cloud Sandbox per
                     turn in the composer bar below.
@@ -794,7 +799,7 @@ export function ChatWorkbench({
                 void submit()
               }
             }}
-            placeholder="Message CubePlex… (Type / for skills & tools, paste or drop files)"
+            placeholder={t(locale, 'composerPlaceholder')}
             className="w-full resize-none bg-transparent px-2 py-1 text-sm text-foreground outline-none placeholder:text-muted-foreground"
           />
           <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-1.5">
@@ -900,7 +905,7 @@ export function ChatWorkbench({
                   className="inline-flex items-center gap-1 rounded-md bg-destructive px-2.5 py-1 text-xs font-medium text-white hover:opacity-90"
                 >
                   <Square className="size-3 fill-current" />
-                  <span>Stop</span>
+                  <span>{t(locale, 'stop')}</span>
                 </button>
               ) : (
                 <button
@@ -910,7 +915,7 @@ export function ChatWorkbench({
                   className="inline-flex items-center gap-1 rounded-md bg-primary px-2.5 py-1 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-40"
                 >
                   <Send className="size-3" />
-                  <span>Send</span>
+                  <span>{t(locale, 'send')}</span>
                 </button>
               )}
             </div>
