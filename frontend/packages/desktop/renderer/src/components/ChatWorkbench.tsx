@@ -21,6 +21,7 @@ import {
   getTextContent,
   getToolResultPreviewContent,
   humanizeToolName,
+  type ApiClient,
   type ContentBlock,
   type ExecutionTargetType,
   type Message,
@@ -50,6 +51,12 @@ import {
 } from './ComposerExtras'
 import { HitlCard } from './HitlCard'
 import { MarkdownContent } from './MarkdownContent'
+import {
+  CitationsBar,
+  CompactionMarker,
+  MessageActionBar,
+  MessageAttachments,
+} from './MessageExtras'
 import { TaskProgressStrip } from './TaskProgressStrip'
 import { TokenUsageBar } from './TokenUsageBar'
 import { TurnNavRail } from './TurnNavRail'
@@ -87,6 +94,8 @@ interface ChatWorkbenchProps {
   pendingAttachments?: PendingAttachmentItem[]
   onAttachFiles?: (files: File[]) => void
   onRemoveAttachment?: (localId: string) => void
+  baseUrl?: string
+  apiClient?: ApiClient | null
   error: string | null
   executionTarget: ExecutionTargetType
   onChangeExecutionTarget: (target: ExecutionTargetType) => void
@@ -208,11 +217,15 @@ function AssistantBlocks({
   toolResultsById,
   isStreaming,
   onOpenExternalUrl,
+  baseUrl,
+  apiClient,
 }: {
   blocks: ContentBlock[]
   toolResultsById: Map<string, ToolResultMessage>
   isStreaming: boolean
   onOpenExternalUrl: (url: string) => void
+  baseUrl?: string
+  apiClient?: ApiClient | null
 }) {
   const hasVisibleBlock = blocks.some(
     (b) =>
@@ -272,6 +285,8 @@ function AssistantBlocks({
               key={`text-${idx}`}
               content={block.text}
               onOpenExternal={onOpenExternalUrl}
+              baseUrl={baseUrl}
+              apiClient={apiClient}
             />
           )
         }
@@ -340,6 +355,8 @@ export function ChatWorkbench({
   pendingAttachments = [],
   onAttachFiles,
   onRemoveAttachment,
+  baseUrl,
+  apiClient,
   error,
   executionTarget,
   onChangeExecutionTarget,
@@ -380,6 +397,9 @@ export function ChatWorkbench({
     () =>
       messages.filter((msg) => {
         if (msg.role === 'tool_result') return false
+        const isCompaction =
+          msg.metadata?.synthetic_source === 'compaction' || msg.metadata?.kind === 'compaction'
+        if (isCompaction) return true
         if (msg.metadata && Boolean((msg.metadata as { synthetic?: unknown }).synthetic)) {
           return false
         }
@@ -591,18 +611,31 @@ export function ChatWorkbench({
                 </div>
               ) : (
                 visibleMessages.map((msg, idx) => {
+                  const isCompaction =
+                    msg.metadata?.synthetic_source === 'compaction' ||
+                    msg.metadata?.kind === 'compaction'
+                  if (isCompaction) {
+                    return <CompactionMarker key={msg.id || `compact-${idx}`} />
+                  }
                   const isUser = msg.role === 'user'
                   const turnId = turnIdByMessage.get(msg.id)
                   const isLast = idx === visibleMessages.length - 1
+                  const msgText = getTextContent(msg)
                   return (
                     <div
                       key={msg.id || `msg-${idx}`}
                       data-turn-id={turnId}
-                      className={`flex ${isUser ? 'justify-end' : 'justify-start'}`}
+                      className={`group/msg flex flex-col ${isUser ? 'items-end' : 'items-start'}`}
                     >
                       {isUser ? (
                         <div className="max-w-[82%] rounded-xl bg-muted px-3.5 py-2.5 text-sm leading-relaxed whitespace-pre-wrap break-words text-foreground">
-                          {getTextContent(msg)}
+                          <MessageAttachments
+                            attachments={msg.metadata?.attachments}
+                            baseUrl={baseUrl}
+                            apiClient={apiClient}
+                            onOpenExternalUrl={onOpenExternalUrl}
+                          />
+                          {msgText}
                         </div>
                       ) : (
                         <div className="min-w-0 max-w-[92%] rounded-xl border border-border bg-card px-4 py-3 text-foreground">
@@ -611,8 +644,22 @@ export function ChatWorkbench({
                             toolResultsById={toolResultsById}
                             isStreaming={isStreaming && isLast}
                             onOpenExternalUrl={onOpenExternalUrl}
+                            baseUrl={baseUrl}
+                            apiClient={apiClient}
+                          />
+                          <CitationsBar
+                            citations={msg.metadata?.citations}
+                            onOpenExternalUrl={onOpenExternalUrl}
                           />
                         </div>
+                      )}
+                      {!(isStreaming && isLast && !isUser) && (
+                        <MessageActionBar
+                          text={msgText}
+                          timestamp={msg.timestamp}
+                          modelId={msg.role === 'assistant' ? msg.model_id : undefined}
+                          align={isUser ? 'right' : 'left'}
+                        />
                       )}
                     </div>
                   )

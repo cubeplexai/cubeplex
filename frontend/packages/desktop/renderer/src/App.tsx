@@ -3,8 +3,11 @@ import {
   cancelActiveRun,
   compactConversation,
   createConversation,
+  createTopic,
   createTopicConversation,
   deleteAttachment,
+  deleteConversation,
+  deleteTopic,
   generateConversationTitle,
   getConversationBootstrap,
   getHistoryWindow,
@@ -15,10 +18,14 @@ import {
   listWorkspaceMCPConnectors,
   listWorkspaces,
   listWorkspaceSkills,
+  renameConversation,
+  setPinConversation,
+  setTopicPin,
   streamMessages,
   streamRun,
   submitAskUserAnswer,
   submitSandboxConfirm,
+  updateTopic,
   uploadAttachment,
   type AgentEvent,
   type Artifact,
@@ -51,6 +58,7 @@ import { ChatWorkbench, type ApprovalMode } from './components/ChatWorkbench'
 import { RightPanel, type RightPanelTab } from './components/RightPanel'
 import { SettingsModal } from './components/SettingsModal'
 import { OnboardingModal } from './components/OnboardingModal'
+import { ConversationSearchModal } from './components/ConversationSearchModal'
 
 function normalizeHistoryMessages(convId: string, list: Message[]): Message[] {
   return list.map((msg, idx) => ({
@@ -107,6 +115,8 @@ export function App() {
   const [rightPanelOpen, setRightPanelOpen] = useState(false)
   const [rightPanelTab, setRightPanelTab] = useState<RightPanelTab>('environment')
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [searchOpen, setSearchOpen] = useState(false)
+  const [unreadConversationIds, setUnreadConversationIds] = useState<Record<string, true>>({})
   const [bridgeState, setBridgeState] = useState<BridgeStateSnapshot>({
     status: 'disconnected',
     killSwitchActive: false,
@@ -924,6 +934,140 @@ export function App() {
     [apiClient, activeConversationId],
   )
 
+  const handleCreateTopic = useCallback(
+    async (title: string) => {
+      if (!apiClient || !activeWorkspaceId) return
+      try {
+        const res = await createTopic(apiClient, { title })
+        setTopics((prev) => [res.topic, ...prev])
+      } catch (err) {
+        setStreamError(err instanceof Error ? err.message : 'Failed to create topic')
+      }
+    },
+    [apiClient, activeWorkspaceId],
+  )
+
+  const handleRenameConversation = useCallback(
+    async (convId: string, title: string) => {
+      if (!apiClient) return
+      try {
+        const updated = await renameConversation(apiClient, convId, title)
+        updateConversationTitleInState(convId, updated.title)
+      } catch (err) {
+        setStreamError(err instanceof Error ? err.message : 'Failed to rename conversation')
+      }
+    },
+    [apiClient, updateConversationTitleInState],
+  )
+
+  const handleTogglePinConversation = useCallback(
+    async (convId: string, isPinned: boolean) => {
+      if (!apiClient) return
+      try {
+        const updated = await setPinConversation(apiClient, convId, isPinned)
+        setConversations((prev) => prev.map((c) => (c.id === convId ? updated : c)))
+        setTopicConversations((prev) => {
+          const next: Record<string, Conversation[]> = {}
+          for (const [tid, list] of Object.entries(prev)) {
+            next[tid] = list.map((c) => (c.id === convId ? updated : c))
+          }
+          return next
+        })
+      } catch (err) {
+        setStreamError(err instanceof Error ? err.message : 'Failed to pin conversation')
+      }
+    },
+    [apiClient],
+  )
+
+  const handleDeleteConversation = useCallback(
+    async (convId: string) => {
+      if (!apiClient) return
+      try {
+        await deleteConversation(apiClient, convId)
+        setConversations((prev) => prev.filter((c) => c.id !== convId))
+        setTopicConversations((prev) => {
+          const next: Record<string, Conversation[]> = {}
+          for (const [tid, list] of Object.entries(prev)) {
+            next[tid] = list.filter((c) => c.id !== convId)
+          }
+          return next
+        })
+        if (activeConversationId === convId) {
+          abortActiveStream()
+          setActiveConversationId(null)
+          setMessages([])
+        }
+      } catch (err) {
+        setStreamError(err instanceof Error ? err.message : 'Failed to delete conversation')
+      }
+    },
+    [apiClient, activeConversationId, abortActiveStream],
+  )
+
+  const handleRenameTopic = useCallback(
+    async (topicId: string, title: string) => {
+      if (!apiClient) return
+      try {
+        const res = await updateTopic(apiClient, topicId, { title })
+        setTopics((prev) => prev.map((t) => (t.id === topicId ? res.topic : t)))
+      } catch (err) {
+        setStreamError(err instanceof Error ? err.message : 'Failed to rename topic')
+      }
+    },
+    [apiClient],
+  )
+
+  const handleTogglePinTopic = useCallback(
+    async (topicId: string, isPinned: boolean) => {
+      if (!apiClient) return
+      try {
+        const res = await setTopicPin(apiClient, topicId, isPinned)
+        setTopics((prev) => prev.map((t) => (t.id === topicId ? res.topic : t)))
+      } catch (err) {
+        setStreamError(err instanceof Error ? err.message : 'Failed to pin topic')
+      }
+    },
+    [apiClient],
+  )
+
+  const handleDeleteTopic = useCallback(
+    async (topicId: string) => {
+      if (!apiClient) return
+      try {
+        await deleteTopic(apiClient, topicId)
+        setTopics((prev) => prev.filter((t) => t.id !== topicId))
+        setTopicConversations((prev) => {
+          const next = { ...prev }
+          delete next[topicId]
+          return next
+        })
+      } catch (err) {
+        setStreamError(err instanceof Error ? err.message : 'Failed to archive topic')
+      }
+    },
+    [apiClient],
+  )
+
+  const handleSelectConversation = useCallback(
+    (convId: string) => {
+      if (convId === activeConversationId) return
+      abortActiveStream()
+      setMessages([])
+      setOldestSeq(null)
+      setHasOlderMessages(false)
+      setStreamError(null)
+      setUnreadConversationIds((prev) => {
+        if (!prev[convId]) return prev
+        const next = { ...prev }
+        delete next[convId]
+        return next
+      })
+      setActiveConversationId(convId)
+    },
+    [activeConversationId, abortActiveStream],
+  )
+
   const handleStop = () => {
     const runId = activeRunIdRef.current
     const convId = activeConversationId
@@ -1020,18 +1164,20 @@ export function App() {
         conversations={conversations}
         loadingConversations={loadingConversations}
         activeConversationId={activeConversationId}
-        onSelectConversation={(convId) => {
-          if (convId === activeConversationId) return
-          abortActiveStream()
-          setMessages([])
-          setOldestSeq(null)
-          setHasOlderMessages(false)
-          setStreamError(null)
-          setActiveConversationId(convId)
-        }}
+        onSelectConversation={handleSelectConversation}
         onExpandTopic={handleExpandTopic}
         onNewChat={() => void handleNewChat()}
         onNewTopicChat={(topicId) => void handleNewTopicChat(topicId)}
+        onCreateTopic={handleCreateTopic}
+        onRenameConversation={handleRenameConversation}
+        onTogglePinConversation={handleTogglePinConversation}
+        onDeleteConversation={handleDeleteConversation}
+        onRenameTopic={handleRenameTopic}
+        onTogglePinTopic={handleTogglePinTopic}
+        onDeleteTopic={handleDeleteTopic}
+        onOpenSearch={() => setSearchOpen(true)}
+        streamingConversationId={isStreaming ? activeConversationId : null}
+        unreadConversationIds={unreadConversationIds}
         onOpenArtifacts={() => {
           setRightPanelTab('artifacts')
           setRightPanelOpen(true)
@@ -1080,6 +1226,8 @@ export function App() {
         pendingAttachments={pendingAttachments}
         onAttachFiles={handleAttachFiles}
         onRemoveAttachment={handleRemoveAttachment}
+        baseUrl={activeProfile.baseUrl}
+        apiClient={apiClient}
         error={streamError}
         executionTarget={executionTarget}
         onChangeExecutionTarget={setExecutionTarget}
@@ -1137,6 +1285,13 @@ export function App() {
           }}
         />
       )}
+
+      <ConversationSearchModal
+        open={searchOpen}
+        onClose={() => setSearchOpen(false)}
+        apiClient={apiClient}
+        onSelectConversation={handleSelectConversation}
+      />
 
       <SettingsModal
         open={settingsOpen}

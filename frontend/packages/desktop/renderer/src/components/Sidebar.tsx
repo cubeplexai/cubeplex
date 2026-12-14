@@ -1,23 +1,31 @@
 import { useEffect, useMemo, useState } from 'react'
 import {
+  Check,
   ChevronDown,
   ChevronRight,
   ExternalLink,
   FolderKanban,
+  FolderPlus,
   Laptop,
   Layers,
   Loader2,
   LogOut,
   MessageSquare,
   Moon,
+  MoreHorizontal,
   PanelLeftClose,
   PanelLeftOpen,
+  Pencil,
   Pin,
+  PinOff,
   Plus,
+  Search,
   Settings,
   Sun,
+  Trash2,
   User,
   Users,
+  X,
 } from 'lucide-react'
 import type { ApiClient, Conversation, MeResult, Topic, Workspace } from '@cubeplex/core'
 import type { DesktopTheme, ServerProfile } from '@shared/types'
@@ -41,6 +49,16 @@ interface SidebarProps {
   onExpandTopic: (topicId: string) => void
   onNewChat: () => void
   onNewTopicChat: (topicId: string) => void
+  onCreateTopic?: (title: string) => Promise<void>
+  onRenameConversation?: (convId: string, title: string) => Promise<void>
+  onTogglePinConversation?: (convId: string, isPinned: boolean) => Promise<void>
+  onDeleteConversation?: (convId: string) => Promise<void>
+  onRenameTopic?: (topicId: string, title: string) => Promise<void>
+  onTogglePinTopic?: (topicId: string, isPinned: boolean) => Promise<void>
+  onDeleteTopic?: (topicId: string) => Promise<void>
+  onOpenSearch?: () => void
+  streamingConversationId?: string | null
+  unreadConversationIds?: Record<string, true>
   onOpenArtifacts: () => void
   user: MeResult | null
   activeProfile: ServerProfile
@@ -68,6 +86,16 @@ export function Sidebar({
   onExpandTopic,
   onNewChat,
   onNewTopicChat,
+  onCreateTopic,
+  onRenameConversation,
+  onTogglePinConversation,
+  onDeleteConversation,
+  onRenameTopic,
+  onTogglePinTopic,
+  onDeleteTopic,
+  onOpenSearch,
+  streamingConversationId,
+  unreadConversationIds = {},
   onOpenArtifacts,
   user,
   activeProfile,
@@ -80,6 +108,14 @@ export function Sidebar({
 }: SidebarProps) {
   const [popoverOpen, setPopoverOpen] = useState(false)
   const [expandedTopics, setExpandedTopics] = useState<Record<string, boolean>>({})
+  const [menuTarget, setMenuTarget] = useState<string | null>(null)
+  const [editingTarget, setEditingTarget] = useState<{
+    kind: 'conv' | 'topic'
+    id: string
+    value: string
+  } | null>(null)
+  const [creatingTopic, setCreatingTopic] = useState(false)
+  const [newTopicTitle, setNewTopicTitle] = useState('')
   const activeWs = workspaces.find((w) => w.id === activeWorkspaceId) ?? workspaces[0]
 
   const entries = useMemo(
@@ -202,6 +238,72 @@ export function Sidebar({
           <Plus className="size-3.5 text-muted-foreground" />
           <span>New Chat</span>
         </button>
+        {onOpenSearch && (
+          <button
+            type="button"
+            onClick={onOpenSearch}
+            className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+          >
+            <span className="flex items-center gap-2">
+              <Search className="size-3.5" />
+              <span>Search</span>
+            </span>
+            <span className="font-mono text-[10px] opacity-70">⌘K</span>
+          </button>
+        )}
+        {onCreateTopic && (
+          <button
+            type="button"
+            onClick={() => {
+              setCreatingTopic(true)
+              setNewTopicTitle('')
+            }}
+            className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+          >
+            <FolderPlus className="size-3.5" />
+            <span>New Topic</span>
+          </button>
+        )}
+        {creatingTopic && onCreateTopic && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault()
+              const trimmed = newTopicTitle.trim()
+              if (!trimmed) return
+              setCreatingTopic(false)
+              setNewTopicTitle('')
+              void onCreateTopic(trimmed)
+            }}
+            className="flex items-center gap-1 px-1 py-1"
+          >
+            <input
+              type="text"
+              autoFocus
+              value={newTopicTitle}
+              onChange={(e) => setNewTopicTitle(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') setCreatingTopic(false)
+              }}
+              placeholder="Topic name…"
+              className="min-w-0 flex-1 rounded border border-primary bg-background px-2 py-1 text-xs text-foreground outline-none"
+            />
+            <button
+              type="submit"
+              aria-label="Create topic"
+              className="grid size-6 shrink-0 place-items-center rounded bg-primary text-primary-foreground"
+            >
+              <Check className="size-3" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setCreatingTopic(false)}
+              aria-label="Cancel"
+              className="grid size-6 shrink-0 place-items-center rounded text-muted-foreground hover:bg-muted"
+            >
+              <X className="size-3" />
+            </button>
+          </form>
+        )}
         <button
           type="button"
           onClick={onOpenArtifacts}
@@ -248,8 +350,13 @@ export function Sidebar({
                 const isLoadingTopic = Boolean(loadingTopicIds[topic.id])
                 const hasActiveChild = childConvs.some((c) => c.id === activeConversationId)
 
+                const isEditingTopic =
+                  editingTarget?.kind === 'topic' && editingTarget.id === topic.id
+                const topicMenuKey = `topic:${topic.id}`
+                const topicMenuOpen = menuTarget === topicMenuKey
+
                 return (
-                  <div key={`t-${topic.id}`} className="space-y-0.5">
+                  <div key={`t-${topic.id}`} className="relative space-y-0.5">
                     <div
                       className={`group flex w-full items-center gap-1 rounded-md px-2 py-1.5 text-xs transition-colors ${
                         hasActiveChild && !isExpanded
@@ -257,23 +364,55 @@ export function Sidebar({
                           : 'text-foreground/90 hover:bg-muted/60'
                       }`}
                     >
-                      <button
-                        type="button"
-                        onClick={() => toggleTopic(topic.id)}
-                        aria-expanded={isExpanded}
-                        className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
-                      >
-                        {isExpanded ? (
-                          <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
-                        ) : (
-                          <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
-                        )}
-                        <Layers className="size-3.5 shrink-0 text-primary" />
-                        <span className="truncate font-medium">
-                          {topic.title || 'Untitled topic'}
-                        </span>
-                      </button>
-                      <div className="flex shrink-0 items-center gap-1">
+                      {isEditingTopic ? (
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault()
+                            const val = editingTarget.value.trim()
+                            setEditingTarget(null)
+                            if (val && onRenameTopic) void onRenameTopic(topic.id, val)
+                          }}
+                          className="flex min-w-0 flex-1 items-center gap-1"
+                        >
+                          <input
+                            type="text"
+                            autoFocus
+                            value={editingTarget.value}
+                            onChange={(e) =>
+                              setEditingTarget({ ...editingTarget, value: e.target.value })
+                            }
+                            onKeyDown={(e) => {
+                              if (e.key === 'Escape') setEditingTarget(null)
+                            }}
+                            className="min-w-0 flex-1 rounded border border-primary bg-background px-1.5 py-0.5 text-xs text-foreground outline-none"
+                          />
+                          <button
+                            type="submit"
+                            aria-label="Save topic title"
+                            className="rounded p-0.5 text-primary hover:bg-background"
+                          >
+                            <Check className="size-3" />
+                          </button>
+                        </form>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => toggleTopic(topic.id)}
+                          aria-expanded={isExpanded}
+                          className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                        >
+                          {isExpanded ? (
+                            <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
+                          ) : (
+                            <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
+                          )}
+                          <Layers className="size-3.5 shrink-0 text-primary" />
+                          <span className="truncate font-medium">
+                            {topic.title || 'Untitled topic'}
+                          </span>
+                        </button>
+                      )}
+                      <div className="flex shrink-0 items-center gap-0.5">
                         {topic.is_pinned && (
                           <Pin className="size-3 text-muted-foreground" aria-label="Pinned" />
                         )}
@@ -290,8 +429,73 @@ export function Sidebar({
                         >
                           <Plus className="size-3" />
                         </button>
+                        {(onRenameTopic || onTogglePinTopic || onDeleteTopic) && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              setMenuTarget(topicMenuOpen ? null : topicMenuKey)
+                            }}
+                            aria-label="Topic actions"
+                            className="rounded p-0.5 text-muted-foreground opacity-0 transition-opacity hover:bg-background hover:text-foreground group-hover:opacity-100"
+                          >
+                            <MoreHorizontal className="size-3" />
+                          </button>
+                        )}
                       </div>
                     </div>
+
+                    {topicMenuOpen && (
+                      <div className="absolute right-2 top-8 z-30 w-36 rounded-md border border-border bg-card p-1 text-xs shadow-lg">
+                        {onRenameTopic && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMenuTarget(null)
+                              setEditingTarget({
+                                kind: 'topic',
+                                id: topic.id,
+                                value: topic.title || '',
+                              })
+                            }}
+                            className="flex w-full items-center gap-2 rounded px-2 py-1 text-left hover:bg-muted"
+                          >
+                            <Pencil className="size-3" />
+                            <span>Rename</span>
+                          </button>
+                        )}
+                        {onTogglePinTopic && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMenuTarget(null)
+                              void onTogglePinTopic(topic.id, !topic.is_pinned)
+                            }}
+                            className="flex w-full items-center gap-2 rounded px-2 py-1 text-left hover:bg-muted"
+                          >
+                            {topic.is_pinned ? (
+                              <PinOff className="size-3" />
+                            ) : (
+                              <Pin className="size-3" />
+                            )}
+                            <span>{topic.is_pinned ? 'Unpin' : 'Pin'}</span>
+                          </button>
+                        )}
+                        {onDeleteTopic && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMenuTarget(null)
+                              void onDeleteTopic(topic.id)
+                            }}
+                            className="flex w-full items-center gap-2 rounded px-2 py-1 text-left text-destructive hover:bg-muted"
+                          >
+                            <Trash2 className="size-3" />
+                            <span>Archive</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
 
                     {isExpanded && (
                       <div className="ml-3.5 space-y-0.5 border-l border-border/70 pl-2">
@@ -341,29 +545,150 @@ export function Sidebar({
               const conv = entry.conversation
               const active = conv.id === activeConversationId
               const isGroup = entry.kind === 'group-chat'
+              const isRunning = streamingConversationId === conv.id
+              const isUnread = Boolean(unreadConversationIds[conv.id]) && !active
+              const isEditingConv = editingTarget?.kind === 'conv' && editingTarget.id === conv.id
+              const convMenuKey = `conv:${conv.id}`
+              const convMenuOpen = menuTarget === convMenuKey
+
               return (
-                <button
-                  key={`${isGroup ? 'g' : 'c'}-${conv.id}`}
-                  type="button"
-                  onClick={() => onSelectConversation(conv.id)}
-                  className={`flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors ${
-                    active
-                      ? 'bg-muted font-medium text-foreground'
-                      : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground'
-                  }`}
-                >
-                  {isGroup ? (
-                    <Users className="size-3.5 shrink-0 text-primary/80" />
+                <div key={`${isGroup ? 'g' : 'c'}-${conv.id}`} className="group relative">
+                  {isEditingConv ? (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault()
+                        const val = editingTarget.value.trim()
+                        setEditingTarget(null)
+                        if (val && onRenameConversation) void onRenameConversation(conv.id, val)
+                      }}
+                      className="flex items-center gap-1 px-2 py-1"
+                    >
+                      <input
+                        type="text"
+                        autoFocus
+                        value={editingTarget.value}
+                        onChange={(e) =>
+                          setEditingTarget({ ...editingTarget, value: e.target.value })
+                        }
+                        onKeyDown={(e) => {
+                          if (e.key === 'Escape') setEditingTarget(null)
+                        }}
+                        className="min-w-0 flex-1 rounded border border-primary bg-background px-1.5 py-0.5 text-xs text-foreground outline-none"
+                      />
+                      <button
+                        type="submit"
+                        aria-label="Save title"
+                        className="rounded p-0.5 text-primary hover:bg-muted"
+                      >
+                        <Check className="size-3" />
+                      </button>
+                    </form>
                   ) : (
-                    <MessageSquare className="size-3.5 shrink-0" />
+                    <div
+                      className={`flex w-full items-center gap-1 rounded-md px-2.5 py-1.5 text-xs transition-colors ${
+                        active
+                          ? 'bg-muted font-medium text-foreground'
+                          : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onSelectConversation(conv.id)}
+                        className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                      >
+                        {isRunning ? (
+                          <Loader2 className="size-3.5 shrink-0 animate-spin text-primary" />
+                        ) : isGroup ? (
+                          <Users className="size-3.5 shrink-0 text-primary/80" />
+                        ) : (
+                          <MessageSquare className="size-3.5 shrink-0" />
+                        )}
+                        <span className="min-w-0 flex-1 truncate">
+                          {conv.title || 'New conversation'}
+                        </span>
+                      </button>
+                      {isUnread && (
+                        <span
+                          className="size-2 shrink-0 rounded-full bg-primary"
+                          aria-label="Unread"
+                        />
+                      )}
+                      {conv.is_pinned && (
+                        <Pin
+                          className="size-3 shrink-0 text-muted-foreground"
+                          aria-label="Pinned"
+                        />
+                      )}
+                      {(onRenameConversation ||
+                        onTogglePinConversation ||
+                        onDeleteConversation) && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            setMenuTarget(convMenuOpen ? null : convMenuKey)
+                          }}
+                          aria-label="Conversation actions"
+                          className="rounded p-0.5 text-muted-foreground opacity-0 transition-opacity hover:bg-background hover:text-foreground group-hover:opacity-100"
+                        >
+                          <MoreHorizontal className="size-3" />
+                        </button>
+                      )}
+                    </div>
                   )}
-                  <span className="min-w-0 flex-1 truncate">
-                    {conv.title || 'New conversation'}
-                  </span>
-                  {conv.is_pinned && (
-                    <Pin className="size-3 shrink-0 text-muted-foreground" aria-label="Pinned" />
+
+                  {convMenuOpen && (
+                    <div className="absolute right-2 top-8 z-30 w-36 rounded-md border border-border bg-card p-1 text-xs shadow-lg">
+                      {onRenameConversation && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMenuTarget(null)
+                            setEditingTarget({
+                              kind: 'conv',
+                              id: conv.id,
+                              value: conv.title || '',
+                            })
+                          }}
+                          className="flex w-full items-center gap-2 rounded px-2 py-1 text-left hover:bg-muted"
+                        >
+                          <Pencil className="size-3" />
+                          <span>Rename</span>
+                        </button>
+                      )}
+                      {onTogglePinConversation && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMenuTarget(null)
+                            void onTogglePinConversation(conv.id, !conv.is_pinned)
+                          }}
+                          className="flex w-full items-center gap-2 rounded px-2 py-1 text-left hover:bg-muted"
+                        >
+                          {conv.is_pinned ? (
+                            <PinOff className="size-3" />
+                          ) : (
+                            <Pin className="size-3" />
+                          )}
+                          <span>{conv.is_pinned ? 'Unpin' : 'Pin'}</span>
+                        </button>
+                      )}
+                      {onDeleteConversation && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMenuTarget(null)
+                            void onDeleteConversation(conv.id)
+                          }}
+                          className="flex w-full items-center gap-2 rounded px-2 py-1 text-left text-destructive hover:bg-muted"
+                        >
+                          <Trash2 className="size-3" />
+                          <span>Delete</span>
+                        </button>
+                      )}
+                    </div>
                   )}
-                </button>
+                </div>
               )
             })
           )}
