@@ -1,8 +1,8 @@
 'use client'
 
-import { useState, type ReactNode } from 'react'
+import { type ReactNode } from 'react'
 import { useTranslations } from 'next-intl'
-import { ChevronDown, ChevronRight } from 'lucide-react'
+import { ToolCallGroupShell } from '@cubeplex/ui'
 import {
   isWriteOrEditTool,
   type AskQuestion,
@@ -15,7 +15,6 @@ import { ToolCallItem } from './ToolCallItem'
 import { toolResultIsRunning } from './toolResultStatus'
 import { getWriteFileSummary } from '@/lib/writeFilePreview'
 import { getStreamingParamSummary } from '@/lib/toolIcons'
-import { cn } from '@/lib/utils'
 import type { ActivityBlock } from '@/lib/foldToolActivity'
 
 type ThinkingBlock = Extract<ContentBlock, { type: 'thinking' }>
@@ -58,9 +57,6 @@ export function ToolCallGroup({
   renderThinking,
 }: ToolCallGroupProps) {
   const t = useTranslations('chat')
-  // Open only while this group is the part still streaming. A finished
-  // group stays collapsed, including after refresh.
-  const [userExpanded, setUserExpanded] = useState(false)
 
   // Resolve children first so we can drop the wrapper entirely if every
   // block renders null (e.g. an ask_user tool_call with no result yet).
@@ -171,47 +167,21 @@ export function ToolCallGroup({
   // One bare tool stays a chip. Thinking, or a second tool, makes a fold so
   // the reasoning sits inside the summary instead of between chips.
   const collapsible = visibleCount >= 2 || (visibleCount >= 1 && hasThinking)
-  const isExpanded = isStreaming || userExpanded
-  const showList = !collapsible || isExpanded
+  const summaryLabel = `${t('toolCallsSummary', { count: visibleCount })}${
+    pendingCount > 0
+      ? ` · ${t('toolCallsRunning', { completed: completedCount, total: visibleCount })}`
+      : completedCount > 0
+        ? ` · ${t('toolCallsDone', { count: completedCount })}`
+        : ''
+  }`
 
   return (
-    <div className="min-w-0 max-w-full">
-      {collapsible && (
-        <button
-          type="button"
-          onClick={() => {
-            if (isStreaming) return
-            setUserExpanded((v) => !v)
-          }}
-          aria-expanded={isExpanded}
-          className={cn(
-            '-mx-1.5 flex w-fit max-w-full items-center gap-1 rounded-md px-1.5 py-0.5',
-            'text-[12.5px] leading-5 text-muted-foreground transition-colors',
-            isStreaming
-              ? 'cursor-default'
-              : 'cursor-pointer hover:bg-muted/70 hover:text-foreground',
-          )}
-        >
-          {isExpanded ? (
-            <ChevronDown className="size-3 shrink-0 opacity-70" />
-          ) : (
-            <ChevronRight className="size-3 shrink-0 opacity-70" />
-          )}
-          <span className="tabular-nums">
-            {t('toolCallsSummary', { count: visibleCount })}
-            {pendingCount > 0
-              ? ` · ${t('toolCallsRunning', { completed: completedCount, total: visibleCount })}`
-              : completedCount > 0
-                ? ` · ${t('toolCallsDone', { count: completedCount })}`
-                : ''}
-          </span>
-        </button>
-      )}
-      {showList && (
-        <div className={cn('flex min-w-0 flex-col gap-px', collapsible && 'mt-0.5')}>
-          {children}
-        </div>
-      )}
-    </div>
+    <ToolCallGroupShell
+      collapsible={collapsible}
+      isStreaming={isStreaming}
+      summaryLabel={summaryLabel}
+    >
+      {children}
+    </ToolCallGroupShell>
   )
 }

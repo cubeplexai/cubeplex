@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import type { Message } from '@cubeplex/core'
 import {
   backgroundResultFromMessage,
+  foldDesktopToolActivity,
   groupDesktopMessages,
 } from '../renderer/src/lib/messageDisplay'
 
@@ -105,5 +106,22 @@ describe('desktop messageDisplay', () => {
     const rows = groupDesktopMessages(messages)
     expect(rows).toHaveLength(1)
     expect(rows[0].kind).toBe('compaction')
+  })
+
+  it('folds consecutive thinking and tool calls into one activity group while skipping write_todos', () => {
+    const pieces = foldDesktopToolActivity([
+      { type: 'thinking', thinking: 'Inspecting repo' },
+      { type: 'tool_call', id: 'tc1', name: 'execute', arguments: { description: 'List files' } },
+      { type: 'tool_call', id: 'tc_todo', name: 'write_todos', arguments: { todos: [] } },
+      { type: 'tool_call', id: 'tc2', name: 'read', arguments: { path: 'README.md' } },
+      { type: 'text', text: 'Here is the summary.' },
+    ])
+
+    expect(pieces).toHaveLength(2)
+    expect(pieces[0].kind).toBe('activity')
+    if (pieces[0].kind === 'activity') {
+      expect(pieces[0].blocks).toHaveLength(3)
+    }
+    expect(pieces[1].kind).toBe('block')
   })
 })

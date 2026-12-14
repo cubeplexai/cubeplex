@@ -16,6 +16,13 @@ export {
   type AssistantMessageContainerProps,
 } from './chat/AssistantMessageContainer'
 export { ToolCallRow, type ToolCallRowProps, type ToolCallStatus } from './chat/ToolCallRow'
+export { ToolCallGroupShell, type ToolCallGroupShellProps } from './chat/ToolCallGroupShell'
+export {
+  extractJsonStringPrefix,
+  getStreamingToolParamSummary,
+  getToolIcon,
+  getToolParamSummary,
+} from './chat/toolMeta'
 export {
   ComposerSendButton,
   ComposerShell,

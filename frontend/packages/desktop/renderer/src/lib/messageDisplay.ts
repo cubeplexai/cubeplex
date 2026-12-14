@@ -3,6 +3,7 @@ import {
   type AssistantMessage,
   type BackgroundTaskEvent,
   type CitationData,
+  type ContentBlock,
   type Message,
   type UserMessage,
 } from '@cubeplex/core'
@@ -180,4 +181,88 @@ export function groupDesktopMessages(messages: Message[]): DesktopDisplayRow[] {
 
   flushAssistant()
   return rows
+}
+
+type ThinkingBlockItem = Extract<ContentBlock, { type: 'thinking' }>
+type ToolCallBlockItem = Extract<ContentBlock, { type: 'tool_call' }>
+type StreamingToolBlockItem = Extract<ContentBlock, { type: 'tool_call_streaming' }>
+
+export type DesktopActivityBlock = ThinkingBlockItem | ToolCallBlockItem | StreamingToolBlockItem
+
+export type DesktopFoldPiece =
+  { kind: 'activity'; blocks: DesktopActivityBlock[] } | { kind: 'block'; block: ContentBlock }
+
+/**
+ * Fold consecutive thinking + tool_call blocks into collapsible activity groups,
+ * matching Web's `foldToolActivity`. `write_todos` is omitted because it lives
+ * in `TaskProgressStrip`. Non-empty text blocks end the current activity group.
+ */
+export function foldDesktopToolActivity(blocks: ContentBlock[]): DesktopFoldPiece[] {
+  const pieces: DesktopFoldPiece[] = []
+  let pendingThinking: ThinkingBlockItem[] = []
+  let activity: DesktopActivityBlock[] | null = null
+
+  const hasTool = (list: DesktopActivityBlock[]) =>
+    list.some((b) => b.type === 'tool_call' || b.type === 'tool_call_streaming')
+
+  const flushThinking = () => {
+    for (const b of pendingThinking) pieces.push({ kind: 'block', block: b })
+    pendingThinking = []
+  }
+
+  const flushActivity = () => {
+    if (!activity) return
+    if (hasTool(activity)) {
+      pieces.push({ kind: 'activity', blocks: activity })
+    } else {
+      for (const b of activity) {
+        if (b.type === 'thinking') pieces.push({ kind: 'block', block: b })
+      }
+    }
+    activity = null
+  }
+
+  for (const block of blocks) {
+    if (block.type === 'thinking') {
+      if (activity) activity.push(block)
+      else pendingThinking.push(block)
+      continue
+    }
+
+    if (block.type === 'text') {
+      if (!block.text.trim()) continue
+      flushActivity()
+      flushThinking()
+      pieces.push({ kind: 'block', block })
+      continue
+    }
+
+    if (
+      (block.type === 'tool_call' || block.type === 'tool_call_streaming') &&
+      block.name === 'write_todos'
+    ) {
+      if (activity && pendingThinking.length > 0) {
+        activity.push(...pendingThinking)
+        pendingThinking = []
+      }
+      continue
+    }
+
+    if (block.type === 'tool_call' || block.type === 'tool_call_streaming') {
+      if (!activity) {
+        activity = [...pendingThinking]
+        pendingThinking = []
+      }
+      activity.push(block)
+      continue
+    }
+
+    flushActivity()
+    flushThinking()
+    pieces.push({ kind: 'block', block })
+  }
+
+  flushActivity()
+  flushThinking()
+  return pieces
 }

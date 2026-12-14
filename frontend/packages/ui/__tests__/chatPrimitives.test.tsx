@@ -8,9 +8,12 @@ import {
   PromptCardGrid,
   StreamingDots,
   ThinkingBlock,
+  ToolCallGroupShell,
   ToolCallRow,
   UserMessageBubble,
   formatDuration,
+  getStreamingToolParamSummary,
+  getToolParamSummary,
 } from '../src'
 
 afterEach(() => {
@@ -150,5 +153,35 @@ describe('@cubeplex/ui chat primitives', () => {
     expect(screen.getByText('Preparing sandbox...')).toBeTruthy()
     fireEvent.click(screen.getByText('Draft doc'))
     expect(onSelect).toHaveBeenCalledWith('Draft a design doc')
+  })
+
+  it('prefers description over command for execute and avoids dumping raw streaming execute args', () => {
+    expect(
+      getToolParamSummary('execute', {
+        description: 'Run unit tests',
+        command: 'pnpm --filter @cubeplex/ui test',
+      }),
+    ).toBe('Run unit tests')
+    expect(getToolParamSummary('execute', { command: 'ls -la' })).toBe('ls -la')
+    expect(
+      getStreamingToolParamSummary('execute', '{"description":"Check git status","command":"git'),
+    ).toBe('Check git status')
+    expect(getStreamingToolParamSummary('execute', '{"command":"rm -rf /tmp/foo')).toBe('')
+  })
+
+  it('ToolCallGroupShell collapses completed multi-tool groups and toggles on click', () => {
+    render(
+      <ToolCallGroupShell collapsible isStreaming={false} summaryLabel="2 tool calls · 2 done">
+        <div data-testid="child-tool">tool 1</div>
+      </ToolCallGroupShell>,
+    )
+
+    expect(screen.queryByTestId('child-tool')).toBeNull()
+    const toggle = screen.getByRole('button', { name: '2 tool calls · 2 done' })
+    expect(toggle.getAttribute('aria-expanded')).toBe('false')
+
+    fireEvent.click(toggle)
+    expect(toggle.getAttribute('aria-expanded')).toBe('true')
+    expect(screen.getByTestId('child-tool')).toBeTruthy()
   })
 })

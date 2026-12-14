@@ -9,7 +9,6 @@ import {
   Shield,
   Table2,
   Workflow,
-  Wrench,
 } from 'lucide-react'
 import {
   AssistantMessageContainer,
@@ -21,8 +20,12 @@ import {
   PromptCardGrid,
   StreamingDots,
   ThinkingBlock,
+  ToolCallGroupShell,
   ToolCallRow,
   UserMessageBubble,
+  getStreamingToolParamSummary,
+  getToolIcon,
+  getToolParamSummary,
   type PromptCardItem,
 } from '@cubeplex/ui'
 import {
@@ -47,7 +50,11 @@ import {
   type SlashCommandItem,
   type WorkspacePresetSummary,
 } from '../lib/composerHelpers'
-import { groupDesktopMessages } from '../lib/messageDisplay'
+import {
+  foldDesktopToolActivity,
+  groupDesktopMessages,
+  type DesktopActivityBlock,
+} from '../lib/messageDisplay'
 import {
   buildTurnNavItems,
   indexTurnMessages,
@@ -169,19 +176,23 @@ function DesktopBackgroundTaskNotice({
   )
 }
 
-function summarizeToolArgs(args: Record<string, unknown> | string): string | null {
-  if (typeof args === 'string') {
-    const trimmed = args.trim()
-    return trimmed.length > 0 ? trimmed.slice(0, 80) : null
+function formatToolGroupSummary(
+  locale: DesktopLocale,
+  total: number,
+  completed: number,
+  pending: number,
+): string {
+  const base =
+    locale === 'zh' ? `${total} 次工具调用` : `${total} ${total === 1 ? 'tool call' : 'tool calls'}`
+  if (pending > 0) {
+    return locale === 'zh'
+      ? `${base} · 执行中 ${completed}/${total}`
+      : `${base} · ${completed}/${total} running`
   }
-  const preferredKeys = ['path', 'file_path', 'command', 'cmd', 'query', 'url', 'pattern', 'name']
-  for (const key of preferredKeys) {
-    const val = args[key]
-    if (typeof val === 'string' && val.trim().length > 0) {
-      return val.trim().slice(0, 80)
-    }
+  if (completed > 0) {
+    return locale === 'zh' ? `${base} · 已完成 ${completed}` : `${base} · ${completed} done`
   }
-  return null
+  return base
 }
 
 function DesktopToolCallItem({
@@ -206,12 +217,16 @@ function DesktopToolCallItem({
   const isError = Boolean(result?.is_error)
   const hasDetails = Boolean(formattedArgs || resultText)
   const displayName = humanizeToolName(name) || name
-  const summary = summarizeToolArgs(args)
+  const summary =
+    typeof args === 'string'
+      ? getStreamingToolParamSummary(name, args) || null
+      : getToolParamSummary(name, args) || null
   const status = running ? 'pending' : isError ? 'error' : result ? 'success' : 'idle'
+  const ToolIcon = getToolIcon(name)
 
   return (
     <ToolCallRow
-      icon={<Wrench className="size-3.5 shrink-0 opacity-70" />}
+      icon={<ToolIcon className="size-3.5 shrink-0 opacity-70" />}
       displayName={displayName}
       summary={summary}
       status={status}
@@ -250,46 +265,56 @@ function DesktopToolCallItem({
   )
 }
 
-function AssistantBlocks({
+function DesktopToolCallGroup({
   blocks,
   toolResultsById,
   isStreaming,
-  onOpenExternalUrl,
-  baseUrl,
-  apiClient,
   locale = 'en',
 }: {
-  blocks: ContentBlock[]
+  blocks: DesktopActivityBlock[]
   toolResultsById: Map<string, ToolResultMessage>
   isStreaming: boolean
-  onOpenExternalUrl: (url: string) => void
-  baseUrl?: string
-  apiClient?: ApiClient | null
   locale?: DesktopLocale
 }) {
-  const hasVisibleBlock = blocks.some(
-    (b) =>
-      (b.type === 'text' && b.text.trim().length > 0) ||
-      (b.type === 'thinking' && b.thinking.trim().length > 0) ||
-      b.type === 'tool_call' ||
-      b.type === 'tool_call_streaming',
+  const visibleToolCount = blocks.filter(
+    (b) => b.type === 'tool_call' || b.type === 'tool_call_streaming',
+  ).length
+  const hasThinking = blocks.some(
+    (b) => b.type === 'thinking' && (b.thinking.trim() || isStreaming),
+  )
+  const completedCount = blocks.filter(
+    (b) => b.type === 'tool_call' && toolResultsById.has(b.id),
+  ).length
+  const pendingCount = isStreaming
+    ? blocks.filter((b) => {
+        if (b.type === 'tool_call_streaming') return true
+        if (b.type === 'tool_call') return !toolResultsById.has(b.id)
+        return false
+      }).length
+    : 0
+
+  const collapsible = visibleToolCount >= 2 || (visibleToolCount >= 1 && hasThinking)
+  const summaryLabel = formatToolGroupSummary(
+    locale,
+    visibleToolCount,
+    completedCount,
+    pendingCount,
   )
 
-  if (!hasVisibleBlock) {
-    return null
-  }
-
   return (
-    <div className="space-y-2">
+    <ToolCallGroupShell
+      collapsible={collapsible}
+      isStreaming={isStreaming}
+      summaryLabel={summaryLabel}
+    >
       {blocks.map((block, idx) => {
         if (block.type === 'thinking') {
           if (!block.thinking.trim() && !isStreaming) return null
-          const isThinkingStreaming = isStreaming && idx === blocks.length - 1
           return (
             <ThinkingBlock
               key={`think-${idx}`}
               thinking={block.thinking}
-              isStreaming={isThinkingStreaming}
+              isStreaming={isStreaming && idx === blocks.length - 1}
               durationMs={block.duration_ms}
               labels={{
                 thinking: t(locale, 'thinking'),
@@ -310,13 +335,67 @@ function AssistantBlocks({
             />
           )
         }
-        if (block.type === 'tool_call_streaming') {
+        return (
+          <DesktopToolCallItem
+            key={`tool-stream-${block.tool_call_id || idx}`}
+            name={block.name}
+            args={block.args_text}
+            running={isStreaming}
+          />
+        )
+      })}
+    </ToolCallGroupShell>
+  )
+}
+
+function AssistantBlocks({
+  blocks,
+  toolResultsById,
+  isStreaming,
+  onOpenExternalUrl,
+  baseUrl,
+  apiClient,
+  locale = 'en',
+}: {
+  blocks: ContentBlock[]
+  toolResultsById: Map<string, ToolResultMessage>
+  isStreaming: boolean
+  onOpenExternalUrl: (url: string) => void
+  baseUrl?: string
+  apiClient?: ApiClient | null
+  locale?: DesktopLocale
+}) {
+  const pieces = useMemo(() => foldDesktopToolActivity(blocks), [blocks])
+  if (pieces.length === 0) return null
+
+  return (
+    <div className="space-y-2">
+      {pieces.map((piece, idx) => {
+        const isLastPiece = idx === pieces.length - 1
+        if (piece.kind === 'activity') {
           return (
-            <DesktopToolCallItem
-              key={`tool-stream-${block.tool_call_id || idx}`}
-              name={block.name}
-              args={block.args_text}
-              running={isStreaming}
+            <DesktopToolCallGroup
+              key={`activity-${idx}`}
+              blocks={piece.blocks}
+              toolResultsById={toolResultsById}
+              isStreaming={isStreaming && isLastPiece}
+              locale={locale}
+            />
+          )
+        }
+        const block = piece.block
+        if (block.type === 'thinking') {
+          if (!block.thinking.trim() && !isStreaming) return null
+          return (
+            <ThinkingBlock
+              key={`think-${idx}`}
+              thinking={block.thinking}
+              isStreaming={isStreaming && isLastPiece}
+              durationMs={block.duration_ms}
+              labels={{
+                thinking: t(locale, 'thinking'),
+                thought: t(locale, 'thought'),
+              }}
             />
           )
         }
