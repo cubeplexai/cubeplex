@@ -94,7 +94,7 @@ export function App() {
   const [pendingHitl, setPendingHitl] = useState<PendingHitl | null>(null)
   const [todos, setTodos] = useState<TodoItem[]>([])
   const [usageSummary, setUsageSummary] = useState<UsageSummary | null>(null)
-  const [_liveArtifactsVersion, setLiveArtifactsVersion] = useState(0)
+  const [liveArtifactsVersion, setLiveArtifactsVersion] = useState(0)
   const [modelPresets, setModelPresets] = useState<WorkspacePresetSummary[]>([])
   const [selectedModelKey, setSelectedModelKey] = useState<string | null>(null)
   const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel>('default')
@@ -1128,6 +1128,13 @@ export function App() {
             void bridge.bridge.openPrivacySettings(pane).catch(() => {})
           }
           platform={bridge.platform}
+          apiClient={apiClient}
+          baseUrl={activeProfile.baseUrl}
+          conversationId={activeConversationId}
+          artifactsRefreshKey={liveArtifactsVersion}
+          onOpenExternalUrl={(url) => {
+            void bridge.shell.openExternal(url).catch(() => {})
+          }}
         />
       )}
 
