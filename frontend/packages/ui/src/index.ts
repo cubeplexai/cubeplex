@@ -29,3 +29,7 @@ export {
   type PromptCardGridProps,
   type PromptCardItem,
 } from './chat/PromptCardGrid'
+export {
+  BackgroundTaskNoticeRow,
+  type BackgroundTaskNoticeRowProps,
+} from './chat/BackgroundTaskNoticeRow'

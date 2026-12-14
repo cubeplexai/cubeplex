@@ -13,6 +13,7 @@ import {
 } from 'lucide-react'
 import {
   AssistantMessageContainer,
+  BackgroundTaskNoticeRow,
   CHAT_COLUMN_CLASS,
   ComposerSendButton,
   ComposerShell,
@@ -29,6 +30,7 @@ import {
   getToolResultPreviewContent,
   humanizeToolName,
   type ApiClient,
+  type BackgroundTaskEvent,
   type ContentBlock,
   type ExecutionTargetType,
   type Message,
@@ -45,6 +47,7 @@ import {
   type SlashCommandItem,
   type WorkspacePresetSummary,
 } from '../lib/composerHelpers'
+import { groupDesktopMessages } from '../lib/messageDisplay'
 import {
   buildTurnNavItems,
   indexTurnMessages,
@@ -118,6 +121,50 @@ interface ChatWorkbenchProps {
   onSend: (content: string) => Promise<boolean>
   onStop: () => void
   onOpenExternalUrl: (url: string) => void
+}
+
+function DesktopBackgroundTaskNotice({
+  event,
+  locale = 'en',
+}: {
+  event: BackgroundTaskEvent
+  locale?: DesktopLocale
+}) {
+  const [open, setOpen] = useState(false)
+  const description = event.summary || event.reason || event.task_id || null
+  const hasDetails = Boolean(event.summary || event.reason || event.result_ref || event.task_id)
+
+  return (
+    <BackgroundTaskNoticeRow
+      label={t(locale, 'backgroundTaskResult')}
+      description={description}
+      stateLabel={t(locale, 'backgroundTaskDelivered')}
+      expanded={hasDetails ? open : undefined}
+      onClick={hasDetails ? () => setOpen((v) => !v) : undefined}
+    >
+      {open && hasDetails && (
+        <div className="mb-1.5 ml-6 mt-1 space-y-1.5 rounded-md border border-border/70 bg-sunken p-2.5 text-xs">
+          {event.task_id && (
+            <div className="font-mono text-[11px] text-muted-foreground">
+              {event.task_kind ? `${event.task_kind} · ` : ''}
+              {event.task_id}
+            </div>
+          )}
+          {event.summary && (
+            <div className="whitespace-pre-wrap break-words text-foreground">{event.summary}</div>
+          )}
+          {event.reason && event.reason !== event.summary && (
+            <div className="text-[11px] text-muted-foreground">{event.reason}</div>
+          )}
+          {event.result_ref && (
+            <div className="truncate font-mono text-[11px] text-muted-foreground">
+              {event.result_ref}
+            </div>
+          )}
+        </div>
+      )}
+    </BackgroundTaskNoticeRow>
+  )
 }
 
 function summarizeToolArgs(args: Record<string, unknown> | string): string | null {
@@ -387,33 +434,28 @@ export function ChatWorkbench({
     return map
   }, [messages])
 
-  const visibleMessages = useMemo(
+  const displayRows = useMemo(
     () =>
-      messages.filter((msg) => {
-        if (msg.role === 'tool_result') return false
-        const isCompaction =
-          msg.metadata?.synthetic_source === 'compaction' || msg.metadata?.kind === 'compaction'
-        if (isCompaction) return true
-        if (msg.metadata && Boolean((msg.metadata as { synthetic?: unknown }).synthetic)) {
-          return false
-        }
-        if (msg.role === 'user') {
+      groupDesktopMessages(messages).filter((row) => {
+        if (row.kind === 'compaction' || row.kind === 'background-task') return true
+        if (row.kind === 'user') {
           return (
-            Boolean(getTextContent(msg).trim()) ||
-            Boolean(msg.metadata?.attachments && msg.metadata.attachments.length > 0)
+            Boolean(getTextContent(row.message).trim()) ||
+            Boolean(
+              row.message.metadata?.attachments && row.message.metadata.attachments.length > 0,
+            )
           )
         }
-        if (msg.role === 'assistant') {
-          if (isStreaming) return true
-          return msg.content.some(
+        if (isStreaming) return true
+        return (
+          row.merged.content.some(
             (b) =>
               (b.type === 'text' && b.text.trim().length > 0) ||
               (b.type === 'thinking' && b.thinking.trim().length > 0) ||
               b.type === 'tool_call' ||
               b.type === 'tool_call_streaming',
-          )
-        }
-        return false
+          ) || row.citations.length > 0
+        )
       }),
     [messages, isStreaming],
   )
@@ -657,7 +699,7 @@ export function ChatWorkbench({
                 </div>
               )}
 
-              {visibleMessages.length === 0 ? (
+              {displayRows.length === 0 ? (
                 <div className="flex flex-col items-center py-16 text-center">
                   <p className="text-xl font-medium tracking-tight text-foreground">
                     {t(locale, 'readyPrompt')}
@@ -675,23 +717,27 @@ export function ChatWorkbench({
                   />
                 </div>
               ) : (
-                visibleMessages.map((msg, idx) => {
-                  const isCompaction =
-                    msg.metadata?.synthetic_source === 'compaction' ||
-                    msg.metadata?.kind === 'compaction'
-                  if (isCompaction) {
-                    return <CompactionMarker key={msg.id || `compact-${idx}`} />
+                displayRows.map((row, idx) => {
+                  const isLast = idx === displayRows.length - 1
+                  if (row.kind === 'compaction') {
+                    return <CompactionMarker key={row.message.id || `compact-${idx}`} />
                   }
-                  const isUser = msg.role === 'user'
-                  const turnId = turnIdByMessage.get(msg.id)
-                  const isLast = idx === visibleMessages.length - 1
-                  const msgText = getTextContent(msg)
-
-                  if (isUser) {
+                  if (row.kind === 'background-task') {
+                    return (
+                      <DesktopBackgroundTaskNotice
+                        key={row.message.id || `bg-${idx}`}
+                        event={row.event}
+                        locale={locale}
+                      />
+                    )
+                  }
+                  if (row.kind === 'user') {
+                    const msg = row.message
+                    const msgText = getTextContent(msg)
                     return (
                       <UserMessageBubble
                         key={msg.id || `msg-${idx}`}
-                        dataTurnId={turnId}
+                        dataTurnId={turnIdByMessage.get(msg.id)}
                         attachments={
                           <MessageAttachments
                             attachments={msg.metadata?.attachments}
@@ -720,6 +766,11 @@ export function ChatWorkbench({
                     )
                   }
 
+                  const msg = row.merged
+                  const turnId =
+                    row.messages
+                      .map((m) => turnIdByMessage.get(m.id))
+                      .find((id): id is string => Boolean(id)) ?? undefined
                   const isAssistantStreaming = isStreaming && isLast
                   const hasVisibleAssistantBlock =
                     msg.content.some(
@@ -728,20 +779,20 @@ export function ChatWorkbench({
                         (b.type === 'thinking' && b.thinking.trim().length > 0) ||
                         b.type === 'tool_call' ||
                         b.type === 'tool_call_streaming',
-                    ) || Boolean(msg.metadata?.citations?.length)
+                    ) || row.citations.length > 0
 
                   return (
                     <AssistantMessageContainer
-                      key={msg.id || `msg-${idx}`}
+                      key={row.id || `turn-${idx}`}
                       dataTurnId={turnId}
                       showContent={hasVisibleAssistantBlock}
                       meta={
                         !isAssistantStreaming ? (
                           <>
                             <MessageActionBar
-                              text={msgText}
+                              text={row.copyText}
                               timestamp={msg.timestamp}
-                              modelId={msg.role === 'assistant' ? msg.model_id : undefined}
+                              modelId={msg.model_id}
                               align="left"
                             />
                             {isLast && <TokenUsageBar usage={usageSummary} />}
@@ -773,7 +824,7 @@ export function ChatWorkbench({
                         locale={locale}
                       />
                       <CitationsBar
-                        citations={msg.metadata?.citations}
+                        citations={row.citations}
                         onOpenExternalUrl={onOpenExternalUrl}
                       />
                     </AssistantMessageContainer>
@@ -783,7 +834,7 @@ export function ChatWorkbench({
 
               {statusPhase === 'sandbox_creating' &&
                 !(
-                  isStreaming && visibleMessages[visibleMessages.length - 1]?.role === 'assistant'
+                  isStreaming && displayRows[displayRows.length - 1]?.kind === 'assistant-turn'
                 ) && <StreamingDots statusText={t(locale, 'startingSandbox')} />}
 
               {pendingHitl && onSubmitAskUser && onSubmitSandboxConfirm && (
