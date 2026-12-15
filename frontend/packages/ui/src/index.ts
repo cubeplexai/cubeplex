@@ -48,3 +48,6 @@ export {
   type MetaCopyButtonProps,
   type MetaTimeChipProps,
 } from './chat/MessageMeta'
+export { BRAND_ICONS, type BrandIcon } from './models/brandIcons'
+export { inferModelBrand, modelIdFromPrimary } from './models/inferModelBrand'
+export { ModelBrandLogo, type ModelBrandLogoProps } from './models/ModelBrandLogo'

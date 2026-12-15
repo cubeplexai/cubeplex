@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Check,
   ChevronDown,
-  Cpu,
   FileText,
   Image as ImageIcon,
   Loader2,
@@ -14,6 +13,7 @@ import {
   X,
 } from 'lucide-react'
 import type { AttachmentDto, ThinkingLevel } from '@cubeplex/core'
+import { ModelBrandLogo, inferModelBrand, modelIdFromPrimary } from '@cubeplex/ui'
 import type { DesktopLocale } from '@shared/types'
 import {
   formatFileSize,
@@ -72,6 +72,12 @@ interface ModelEffortPickerProps {
   locale?: DesktopLocale
 }
 
+function brandForPreset(preset: WorkspacePresetSummary | null): string | null {
+  if (!preset) return null
+  const modelId = preset.model_id ?? modelIdFromPrimary(preset.primary)
+  return inferModelBrand(modelId, preset.model_display_name)
+}
+
 export function ModelEffortPicker({
   presets,
   selectedModelKey,
@@ -114,7 +120,11 @@ export function ModelEffortPicker({
         aria-expanded={open}
         className="inline-flex h-7 max-w-[200px] items-center gap-1 rounded-md px-2 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
       >
-        <Cpu className="size-3 shrink-0 opacity-75" />
+        <ModelBrandLogo
+          brand={brandForPreset(activePreset)}
+          label={presetDisplayLabel(activePreset)}
+          size="xs"
+        />
         <span className="truncate font-medium text-foreground/90">
           {presetDisplayLabel(activePreset)}
         </span>
@@ -150,17 +160,25 @@ export function ModelEffortPicker({
                     selected ? 'bg-muted text-foreground' : 'text-foreground/90 hover:bg-muted/60'
                   }`}
                 >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
-                      <span className="truncate font-medium capitalize">{p.key}</span>
-                      {p.is_default && (
-                        <span className="rounded bg-primary/10 px-1 text-[10px] text-primary">
-                          {te(locale, 'modelDefaultBadge')}
-                        </span>
-                      )}
-                    </div>
-                    <div className="truncate text-[11px] text-muted-foreground">
-                      {presetDisplayLabel(p)}
+                  <div className="flex min-w-0 flex-1 items-start gap-2">
+                    <ModelBrandLogo
+                      brand={brandForPreset(p)}
+                      label={presetDisplayLabel(p)}
+                      size="sm"
+                      className="mt-0.5"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate font-medium capitalize">{p.key}</span>
+                        {p.is_default && (
+                          <span className="rounded bg-primary/10 px-1 text-[10px] text-primary">
+                            {te(locale, 'modelDefaultBadge')}
+                          </span>
+                        )}
+                      </div>
+                      <div className="truncate text-[11px] text-muted-foreground">
+                        {presetDisplayLabel(p)}
+                      </div>
                     </div>
                   </div>
                   {selected && <Check className="mt-0.5 size-3.5 shrink-0 text-primary" />}
