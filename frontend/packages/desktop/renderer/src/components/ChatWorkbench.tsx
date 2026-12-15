@@ -879,7 +879,7 @@ export function ChatWorkbench({
                       dataTurnId={turnId}
                       showContent={hasVisibleAssistantBlock}
                       meta={
-                        !isAssistantStreaming ? (
+                        !isAssistantStreaming && row.isRunAnchor ? (
                           <MessageActionBar
                             text={row.copyText}
                             timestamp={msg.timestamp}

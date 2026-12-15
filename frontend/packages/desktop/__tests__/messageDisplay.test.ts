@@ -124,4 +124,77 @@ describe('desktop messageDisplay', () => {
     }
     expect(pieces[1].kind).toBe('block')
   })
+
+  it('does not split an assistant turn or tool call count on mid-run synthetic user rows', () => {
+    const messages: Message[] = [
+      { id: 'u1', role: 'user', content: [{ type: 'text', text: 'Run checks' }] },
+      {
+        id: 'a1',
+        role: 'assistant',
+        run_id: 'run_mid',
+        content: [
+          { type: 'tool_call', id: 'tc1', name: 'execute', arguments: { description: 'Step 1' } },
+        ],
+      },
+      {
+        id: 'syn-mid',
+        role: 'user',
+        content: [{ type: 'text', text: 'internal reminder' }],
+        metadata: { synthetic: true, synthetic_source: 'system_hint' },
+      },
+      {
+        id: 'a2',
+        role: 'assistant',
+        run_id: 'run_mid',
+        content: [
+          { type: 'tool_call', id: 'tc2', name: 'execute', arguments: { description: 'Step 2' } },
+          { type: 'text', text: 'Finished both steps.' },
+        ],
+      },
+    ]
+
+    const rows = groupDesktopMessages(messages)
+    expect(rows).toHaveLength(2)
+    expect(rows[1].kind).toBe('assistant-turn')
+    if (rows[1].kind === 'assistant-turn') {
+      expect(rows[1].isRunAnchor).toBe(true)
+      const pieces = foldDesktopToolActivity(rows[1].merged.content)
+      expect(pieces).toHaveLength(2)
+      expect(pieces[0].kind).toBe('activity')
+      if (pieces[0].kind === 'activity') {
+        expect(pieces[0].blocks).toHaveLength(2)
+      }
+    }
+  })
+
+  it('marks only the last assistant row of a run as isRunAnchor when split by compaction', () => {
+    const messages: Message[] = [
+      {
+        id: 'a1',
+        role: 'assistant',
+        run_id: 'run_split',
+        content: [{ type: 'text', text: 'Part 1' }],
+      },
+      {
+        id: 'cmp',
+        role: 'user',
+        content: [{ type: 'text', text: 'compacted' }],
+        metadata: { synthetic: true, synthetic_source: 'compaction' },
+      },
+      {
+        id: 'a2',
+        role: 'assistant',
+        run_id: 'run_split',
+        content: [{ type: 'text', text: 'Part 2' }],
+      },
+    ]
+
+    const rows = groupDesktopMessages(messages)
+    expect(rows).toHaveLength(3)
+    expect(rows[0].kind === 'assistant-turn' && rows[0].isRunAnchor).toBe(false)
+    expect(rows[2].kind === 'assistant-turn' && rows[2].isRunAnchor).toBe(true)
+    if (rows[2].kind === 'assistant-turn') {
+      expect(rows[2].copyText).toBe('Part 1\n\nPart 2')
+    }
+  })
 })

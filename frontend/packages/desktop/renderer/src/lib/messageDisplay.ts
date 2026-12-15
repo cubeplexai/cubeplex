@@ -79,6 +79,7 @@ export type DesktopDisplayRow =
       merged: AssistantMessage
       copyText: string
       citations: CitationData[]
+      isRunAnchor: boolean
     }
 
 function assistantTextForCopy(message: AssistantMessage): string {
@@ -116,6 +117,7 @@ function mergeAssistantTurn(messages: AssistantMessage[]): DesktopDisplayRow & {
     merged,
     copyText,
     citations,
+    isRunAnchor: true,
   }
 }
 
@@ -141,7 +143,7 @@ export function groupDesktopMessages(messages: Message[]): DesktopDisplayRow[] {
     if (msg.role === 'tool_result') continue
 
     if (msg.role === 'assistant') {
-      const runId = msg.run_id ?? null
+      const runId = msg.run_id || null
       const sameTurn =
         pendingAssistant.length > 0 &&
         (pendingRunId !== null && runId !== null
@@ -157,29 +159,69 @@ export function groupDesktopMessages(messages: Message[]): DesktopDisplayRow[] {
       continue
     }
 
-    flushAssistant()
-
     const isCompaction =
       msg.metadata?.synthetic_source === 'compaction' || msg.metadata?.kind === 'compaction'
     if (isCompaction) {
+      flushAssistant()
       rows.push({ kind: 'compaction', message: msg })
       continue
     }
 
     const bgEvent = backgroundResultFromMessage(msg)
     if (bgEvent) {
+      flushAssistant()
       rows.push({ kind: 'background-task', message: msg, event: bgEvent })
       continue
     }
 
+    // Invisible synthetic user rows (reminders, system hints) and empty user
+    // rows never render in the transcript and must NOT split an active assistant
+    // turn or its tool-call activity count.
     if (msg.metadata?.synthetic === true) {
       continue
     }
+    const hasVisibleUserContent =
+      Boolean(getTextContent(msg).trim()) ||
+      Boolean(msg.metadata?.attachments && msg.metadata.attachments.length > 0)
+    if (!hasVisibleUserContent) {
+      continue
+    }
 
+    flushAssistant()
     rows.push({ kind: 'user', message: msg })
   }
 
   flushAssistant()
+
+  // Match Web's `anchorByMessageId`: if one `run_id` was split across multiple
+  // display rows (e.g. by a mid-run compaction or background-task notice), only
+  // the last row of that run renders the hover meta bar and carries full copyText.
+  const lastIndexByRunId = new Map<string, number>()
+  const textByRunId = new Map<string, string[]>()
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]
+    if (row.kind !== 'assistant-turn') continue
+    const runId = row.merged.run_id || null
+    if (!runId) continue
+    lastIndexByRunId.set(runId, i)
+    if (row.copyText) {
+      const parts = textByRunId.get(runId) ?? []
+      parts.push(row.copyText)
+      textByRunId.set(runId, parts)
+    }
+  }
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]
+    if (row.kind !== 'assistant-turn') continue
+    const runId = row.merged.run_id || null
+    if (!runId) continue
+    const isAnchor = lastIndexByRunId.get(runId) === i
+    row.isRunAnchor = isAnchor
+    if (isAnchor) {
+      row.copyText = (textByRunId.get(runId) ?? []).join('\n\n')
+    }
+  }
+
   return rows
 }
 
