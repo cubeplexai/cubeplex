@@ -100,6 +100,7 @@ const bridge: CubeplexDesktopBridge = {
     downloadUpdate: () => ipcRenderer.invoke('cubeplex:updater:download'),
     quitAndInstall: (opts: { hasActiveRuns: boolean }) =>
       ipcRenderer.invoke('cubeplex:updater:quit-and-install', opts),
+    notifyActiveRunsIdle: () => ipcRenderer.invoke('cubeplex:updater:notify-idle'),
     onStateChanged: (cb: (state: DesktopUpdateState) => void) => {
       const listener = (_event: Electron.IpcRendererEvent, state: DesktopUpdateState) => cb(state)
       ipcRenderer.on('cubeplex:updater-changed', listener)
@@ -113,7 +114,7 @@ const bridge: CubeplexDesktopBridge = {
     hide: () => ipcRenderer.invoke('cubeplex:killbar:hide'),
   },
   platform: process.platform === 'win32' ? 'windows' : 'macos',
-  appVersion: '0.11.0',
+  appVersion: (ipcRenderer.sendSync('cubeplex:app:get-version') as string | undefined) || '0.11.0',
 }
 
 contextBridge.exposeInMainWorld('cubeplexDesktop', bridge)

@@ -31,6 +31,7 @@ interface ArtifactsPanelProps {
   baseUrl: string
   conversationId: string | null
   refreshKey: number
+  selectedArtifactId?: string | null
   locale?: DesktopLocale
   onOpenExternalUrl: (url: string) => void
 }
@@ -144,6 +145,7 @@ export function ArtifactsPanel({
   baseUrl,
   conversationId,
   refreshKey,
+  selectedArtifactId = null,
   locale = 'en',
   onOpenExternalUrl,
 }: ArtifactsPanelProps) {
@@ -188,6 +190,12 @@ export function ArtifactsPanel({
         if (listReqIdRef.current === reqId) setLoading(false)
       })
   }, [apiClient, conversationId])
+
+  useEffect(() => {
+    if (selectedArtifactId) {
+      setSelectedId(selectedArtifactId)
+    }
+  }, [selectedArtifactId])
 
   useEffect(() => {
     fetchList()

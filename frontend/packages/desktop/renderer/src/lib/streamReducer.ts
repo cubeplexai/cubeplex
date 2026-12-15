@@ -390,6 +390,71 @@ export function applyStreamEventToMessages(
   return messages
 }
 
+/**
+ * Commit the current assistant bubble on an `injected_message` SSE event,
+ * insert the injected user/system message (preserving sender & background-task
+ * metadata), and open a fresh assistant placeholder with `nextAssistantId`.
+ */
+export function applyInjectedMessageToMessages(
+  messages: Message[],
+  currentAssistantId: string,
+  nextAssistantId: string,
+  event: AgentEvent,
+  now: number,
+): Message[] {
+  const data = (event.data ?? {}) as Record<string, unknown>
+  const runId = event.run_id
+  const text =
+    typeof data.content === 'string' ? data.content : typeof data.text === 'string' ? data.text : ''
+
+  // Finalize current assistant bubble; drop it if it never produced content.
+  const finalized: Message[] = []
+  for (const m of messages) {
+    if (m.id === currentAssistantId && m.role === 'assistant') {
+      const cleaned = finalizeOpenThinking(
+        m.content.filter((b) => b.type !== 'tool_call_streaming'),
+        now,
+      )
+      if (cleaned.length > 0) {
+        finalized.push({ ...m, content: cleaned })
+      }
+    } else {
+      finalized.push(m)
+    }
+  }
+
+  const metadata: Record<string, unknown> = {}
+  if (typeof data.sender_user_id === 'string') metadata.sender_user_id = data.sender_user_id
+  if (typeof data.sender_display_name === 'string') {
+    metadata.sender_display_name = data.sender_display_name
+  }
+  if (data.background_task && typeof data.background_task === 'object') {
+    metadata.background_task = data.background_task
+  }
+  if (typeof data.source === 'string') metadata.source = data.source
+
+  const injectedMsg: Message = {
+    id:
+      typeof data.message_id === 'string'
+        ? data.message_id
+        : `injected-${typeof data.steer_id === 'string' ? data.steer_id : now}`,
+    role: 'user',
+    content: [{ type: 'text', text }],
+    timestamp: Math.floor(now / 1000),
+    ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
+  }
+
+  const nextAssistant: Message = {
+    id: nextAssistantId,
+    role: 'assistant',
+    content: [],
+    timestamp: Math.floor(now / 1000),
+    run_id: runId,
+  }
+
+  return [...finalized, injectedMsg, nextAssistant]
+}
+
 export function applyStreamEvent(
   messages: Message[],
   assistantId: string,

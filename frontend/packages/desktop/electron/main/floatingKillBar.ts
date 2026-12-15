@@ -54,10 +54,14 @@ export function computeFloatingKillBarBounds(workArea: Rectangle): Rectangle {
   }
 }
 
-export function buildFloatingKillBarHtml(actionText: string): string {
-  const safeText = escapeHtml(actionText.trim() || 'Local automation active')
+export function buildFloatingKillBarHtml(actionText: string, locale: 'en' | 'zh' = 'en'): string {
+  const defaultLabel = locale === 'zh' ? '本地自动化运行中' : 'Local automation active'
+  const stopLabel = locale === 'zh' ? '停止' : 'Stop'
+  const safeText = escapeHtml(
+    (typeof actionText === 'string' ? actionText : '').trim() || defaultLabel,
+  )
   return `<!doctype html>
-<html lang="en">
+<html lang="${locale}">
 <head>
 <meta charset="utf-8" />
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';" />
@@ -134,7 +138,7 @@ export function buildFloatingKillBarHtml(actionText: string): string {
       <span class="dot" aria-hidden="true"></span>
       <span class="label" title="${safeText}">${safeText}</span>
     </div>
-    <button id="stop-btn" class="stop-btn" type="button">Stop</button>
+    <button id="stop-btn" class="stop-btn" type="button">${stopLabel}</button>
   </div>
   <script>
     document.getElementById('stop-btn').addEventListener('click', function () {
@@ -145,8 +149,11 @@ export function buildFloatingKillBarHtml(actionText: string): string {
 </html>`
 }
 
-export function buildFloatingKillBarDataUrl(actionText: string): string {
-  const html = buildFloatingKillBarHtml(actionText)
+export function buildFloatingKillBarDataUrl(
+  actionText: string,
+  locale: 'en' | 'zh' = 'en',
+): string {
+  const html = buildFloatingKillBarHtml(actionText, locale)
   return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`
 }
 
@@ -285,8 +292,9 @@ export class FloatingKillBarController {
     return win
   }
 
-  show(actionText: string): void {
-    const normalized = actionText.trim() || 'Local automation active'
+  show(actionText: string, locale: 'en' | 'zh' = 'en'): void {
+    const defaultLabel = locale === 'zh' ? '本地自动化运行中' : 'Local automation active'
+    const normalized = (typeof actionText === 'string' ? actionText : '').trim() || defaultLabel
     this.currentActionText = normalized
     const win = this.ensureWindow()
     if (!win || win.isDestroyed()) return
@@ -301,7 +309,7 @@ export class FloatingKillBarController {
     }
 
     try {
-      void win.loadURL(buildFloatingKillBarDataUrl(normalized))
+      void win.loadURL(buildFloatingKillBarDataUrl(normalized, locale))
       if (typeof win.showInactive === 'function') {
         win.showInactive()
       } else {

@@ -29,7 +29,7 @@ import { DesktopUpdateManager } from './updater'
 import { BrowserAdapter } from '../bridge/browserAdapter'
 import { FsRunner } from '../bridge/fsRunner'
 import { GuiAutomationAdapter } from '../bridge/guiAdapter'
-import { PolicyEngine } from '../bridge/policyEngine'
+import { PolicyEngine, resolveCanonicalPath } from '../bridge/policyEngine'
 import { ShellRunner } from '../bridge/shellRunner'
 import { BridgeWsClient } from '../bridge/wsClient'
 import type {
@@ -122,11 +122,13 @@ function validateSafeLocalPath(targetPath: string, allowedDirs: string[]): strin
   if (!path.isAbsolute(targetPath)) {
     throw new Error('Path must be absolute')
   }
-  const resolvedTarget = fs.realpathSync(targetPath)
+  const caseInsensitive = process.platform === 'darwin' || process.platform === 'win32'
+  const norm = (p: string) => (caseInsensitive ? p.toLowerCase() : p)
+  const resolvedTarget = resolveCanonicalPath(targetPath)
   const isAllowed = allowedDirs.some((dir) => {
     try {
-      const resolvedDir = fs.realpathSync(dir)
-      const rel = path.relative(resolvedDir, resolvedTarget)
+      const resolvedDir = resolveCanonicalPath(dir)
+      const rel = path.relative(norm(resolvedDir), norm(resolvedTarget))
       return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))
     } catch {
       return false
@@ -135,7 +137,14 @@ function validateSafeLocalPath(targetPath: string, allowedDirs: string[]): strin
   if (!isAllowed) {
     throw new Error('Path is outside allowed directories')
   }
-  return resolvedTarget
+  // If the file was deleted, walk up to the nearest existing ancestor within allowedDirs.
+  let existing = resolvedTarget
+  while (!fs.existsSync(existing)) {
+    const parent = path.dirname(existing)
+    if (parent === existing) break
+    existing = parent
+  }
+  return existing
 }
 
 let mainWindow: BrowserWindow | null = null
@@ -180,6 +189,16 @@ async function bootstrap(): Promise<void> {
   await app.whenReady()
   app.setAsDefaultProtocolClient('cubeplex')
 
+  const previewCsp = [
+    'sandbox allow-scripts',
+    "default-src 'none'",
+    "script-src 'unsafe-inline' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com https://esm.sh",
+    "style-src 'unsafe-inline' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com https://esm.sh",
+    'img-src data: blob:',
+    'font-src data:',
+    "connect-src 'none'",
+  ].join('; ')
+
   const previewHtmlStore = new Map<string, string>()
   protocol.handle('cubeplex-preview', (request) => {
     const parsed = new URL(request.url)
@@ -192,8 +211,7 @@ async function bootstrap(): Promise<void> {
       status: 200,
       headers: {
         'Content-Type': 'text/html; charset=utf-8',
-        'Content-Security-Policy':
-          "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:",
+        'Content-Security-Policy': previewCsp,
       },
     })
   })
@@ -205,6 +223,10 @@ async function bootstrap(): Promise<void> {
       if (oldest) previewHtmlStore.delete(oldest)
     }
     return `cubeplex-preview://html/${id}`
+  })
+
+  ipcMain.on('cubeplex:app:get-version', (event) => {
+    event.returnValue = app.getVersion()
   })
 
   const dataDir = path.join(app.getPath('userData'), 'cubeplex-desktop')
@@ -257,9 +279,11 @@ async function bootstrap(): Promise<void> {
         isStale: req.isStale,
       })
       if (mainWindow && !mainWindow.isDestroyed()) {
-        if (mainWindow.isMinimized()) mainWindow.restore()
-        mainWindow.show()
-        mainWindow.focus()
+        if (mainWindow.isFocused()) {
+          mainWindow.show()
+        } else {
+          notificationService.notifyLocalApproval(req.summary)
+        }
       }
       decision = await pendingPromise
     } else {
@@ -390,6 +414,13 @@ async function bootstrap(): Promise<void> {
       if (all) approvalManager.cancelAll()
       else approvalManager.cancelStale()
     },
+    onRpcActivityChanged: ({ inFlightCount, activeAction }) => {
+      if (inFlightCount > 0 && activeAction) {
+        floatingKillBar.show(activeAction, settings.locale)
+      } else {
+        floatingKillBar.hide()
+      }
+    },
   })
 
   let activeBridgeKey: string | null = null
@@ -416,6 +447,7 @@ async function bootstrap(): Promise<void> {
   syncBridgeWithAuth(auth.getState())
 
   globalShortcut.register('CommandOrControl+Shift+.', () => {
+    floatingKillBar.hide()
     bridgeClient.triggerEmergencyStop()
     emitBridgeState()
   })
@@ -434,12 +466,14 @@ async function bootstrap(): Promise<void> {
     return added
   })
   ipcMain.handle('cubeplex:bridge:remove-root', (_ev, rootId: string) => {
+    if (typeof rootId !== 'string' || !rootId) return
     policy.removeRoot(rootId)
     fsRunner.bumpEpoch()
     bridgeClient.sendCapabilitiesUpdate()
     emitBridgeState()
   })
   ipcMain.handle('cubeplex:bridge:set-approval-mode', (_ev, mode: DesktopApprovalMode) => {
+    if (mode !== 'ask' && mode !== 'trust_session' && mode !== 'full_auto') return
     policy.setApprovalMode(mode)
     emitBridgeState()
   })
@@ -454,6 +488,7 @@ async function bootstrap(): Promise<void> {
     emitBridgeState()
   })
   ipcMain.handle('cubeplex:bridge:browser-disconnect-tab', async (_ev, tabId: string) => {
+    if (typeof tabId !== 'string' || !tabId) return
     await browserAdapter.disconnectTab(tabId)
   })
   ipcMain.handle('cubeplex:bridge:browser-disconnect-all', async () => {
@@ -556,7 +591,7 @@ async function bootstrap(): Promise<void> {
     if (process.platform === 'darwin') {
       execFile('open', ['-a', 'Terminal', dirPath], () => {})
     } else if (process.platform === 'win32') {
-      execFile('cmd.exe', ['/c', 'start', 'cmd.exe', '/K', `cd /d "${dirPath}"`], () => {})
+      execFile('cmd.exe', ['/c', 'start', 'cmd.exe', '/K'], { cwd: dirPath }, () => {})
     }
   })
 
@@ -594,11 +629,15 @@ async function bootstrap(): Promise<void> {
     (
       _ev,
       payload: {
-        kind: 'hitl_approval' | 'local_approval' | 'run_completed'
+        kind: 'hitl_approval' | 'local_approval' | 'run_completed' | 'run_failed'
         title: string
         body: string
       },
     ) => {
+      if (!payload || typeof payload !== 'object') return
+      const validKinds = new Set(['hitl_approval', 'local_approval', 'run_completed', 'run_failed'])
+      if (typeof payload.kind !== 'string' || !validKinds.has(payload.kind)) return
+      if (typeof payload.title !== 'string' || typeof payload.body !== 'string') return
       notificationService.notify({
         kind: payload.kind === 'hitl_approval' ? 'ask_user' : payload.kind,
         title: payload.title,
@@ -610,10 +649,14 @@ async function bootstrap(): Promise<void> {
   ipcMain.handle('cubeplex:updater:check', () => updateManager.checkForUpdates())
   ipcMain.handle('cubeplex:updater:download', () => updateManager.downloadUpdate())
   ipcMain.handle('cubeplex:updater:quit-and-install', (_ev, opts: { hasActiveRuns: boolean }) =>
-    updateManager.quitAndInstall(opts),
+    updateManager.quitAndInstall({ hasActiveRuns: Boolean(opts?.hasActiveRuns) }),
   )
+  ipcMain.handle('cubeplex:updater:notify-idle', () => {
+    updateManager.notifyActiveRunsIdle()
+  })
   ipcMain.handle('cubeplex:killbar:show', (_ev, actionText: string) => {
-    floatingKillBar.show(actionText)
+    if (typeof actionText !== 'string') return
+    floatingKillBar.show(actionText, settings.locale)
   })
   ipcMain.handle('cubeplex:killbar:hide', () => {
     floatingKillBar.hide()
@@ -795,6 +838,8 @@ async function bootstrap(): Promise<void> {
     isQuitting = true
     resolveAllPendingApprovalsAsDeny()
     floatingKillBar.dispose()
+    notificationService.dispose()
+    updateManager.dispose()
     globalShortcut.unregisterAll()
     bridgeClient.stop()
     shellRunner.killAll()

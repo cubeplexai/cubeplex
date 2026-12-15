@@ -149,10 +149,15 @@ interface ChatWorkbenchProps {
   onSend: (content: string) => Promise<boolean>
   onSteer?: (content: string) => Promise<boolean>
   onCancelSteer?: (steerId: string) => void
+  onRetrySteer?: (steerId: string) => void
   pendingSteers?: PendingSteerItem[]
   retryBanner?: RetryBannerState | null
   failoverBanners?: FailoverBannerItem[]
   onDismissFailover?: (id: string) => void
+  streamDisconnected?: boolean
+  streamDisconnectedMessage?: string | null
+  onRetryConnection?: () => void
+  retryingConnection?: boolean
   onStop: () => void
   onForkRun?: (runId: string) => Promise<void>
   onOpenArtifact?: (artifactId: string) => void
@@ -569,10 +574,15 @@ export function ChatWorkbench({
   onSend,
   onSteer,
   onCancelSteer,
+  onRetrySteer,
   pendingSteers = [],
   retryBanner = null,
   failoverBanners = [],
   onDismissFailover,
+  streamDisconnected = false,
+  streamDisconnectedMessage = null,
+  onRetryConnection,
+  retryingConnection = false,
   onStop,
   onForkRun,
   onOpenArtifact,
@@ -596,6 +606,9 @@ export function ChatWorkbench({
   const [contextRefs, setContextRefs] = useState<ContextReference[]>([])
   const [skillChips, setSkillChips] = useState<SelectedSkillChip[]>([])
   const [shareOpen, setShareOpen] = useState(false)
+  const [groupParticipants, setGroupParticipants] = useState<
+    import('@cubeplex/core').ConversationParticipant[]
+  >([])
   const [isDraggingFiles, setIsDraggingFiles] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
@@ -836,7 +849,10 @@ export function ChatWorkbench({
   const hasUploadingAttachments = pendingAttachments.some((a) => a.status === 'uploading')
   const hasReadyAttachments = pendingAttachments.some((a) => a.status === 'ready')
   const hitlBlocked = Boolean(pendingHitl)
-  const canSteer = isStreaming && Boolean(onSteer) && Boolean(draft.trim())
+  const canSteer =
+    isStreaming &&
+    Boolean(onSteer) &&
+    (Boolean(draft.trim()) || contextRefs.length > 0 || skillChips.length > 0)
 
   const submit = async () => {
     const trimmed = draft.trim()
@@ -847,8 +863,7 @@ export function ChatWorkbench({
       setSkillChips([])
       setSlashMenuOpen(false)
       setAtMentionMatch(null)
-      const ok = await onSteer(payload).catch(() => false)
-      if (!ok) setDraft(trimmed)
+      await onSteer(payload).catch(() => false)
       return
     }
     if (
@@ -887,6 +902,7 @@ export function ChatWorkbench({
                 apiClient={apiClient}
                 baseUrl={baseUrl}
                 locale={locale}
+                onParticipantsLoaded={setGroupParticipants}
               />
             </div>
           )}
@@ -1019,6 +1035,11 @@ export function ChatWorkbench({
                             <DesktopSenderBadge
                               displayName={msg.metadata.sender_display_name}
                               userId={msg.metadata.sender_user_id}
+                              participant={groupParticipants.find(
+                                (p) =>
+                                  msg.metadata?.sender_user_id &&
+                                  p.user_id === msg.metadata.sender_user_id,
+                              )}
                               baseUrl={baseUrl}
                               apiClient={apiClient}
                               locale={locale}
@@ -1180,9 +1201,18 @@ export function ChatWorkbench({
             retry={retryBanner}
             failovers={failoverBanners}
             onDismissFailover={onDismissFailover}
+            disconnected={streamDisconnected}
+            disconnectedMessage={streamDisconnectedMessage}
+            onRetryConnection={onRetryConnection}
+            retryingConnection={retryingConnection}
             locale={locale}
           />
-          <PendingSteersBar items={pendingSteers} onRemove={onCancelSteer} locale={locale} />
+          <PendingSteersBar
+            items={pendingSteers}
+            onRemove={onCancelSteer}
+            onRetry={onRetrySteer}
+            locale={locale}
+          />
         </div>
         <TaskProgressStrip todos={todos} isRunning={isStreaming} />
         <input
@@ -1231,10 +1261,13 @@ export function ChatWorkbench({
                   locale={locale}
                 />
               )}
-              {atMentionMatch && filteredContextItems.length > 0 && (
+              {atMentionMatch && (
                 <ContextReferenceMenu
                   items={filteredContextItems}
-                  selectedIndex={Math.min(atSelectedIdx, filteredContextItems.length - 1)}
+                  selectedIndex={Math.min(
+                    atSelectedIdx,
+                    Math.max(0, filteredContextItems.length - 1),
+                  )}
                   onSelect={handleSelectContextRef}
                   onClose={() => setAtMentionMatch(null)}
                   locale={locale}
@@ -1255,7 +1288,11 @@ export function ChatWorkbench({
                 className="px-2.5 pb-1"
               />
               {onRemoveAttachment && (
-                <AttachmentChips items={pendingAttachments} onRemove={onRemoveAttachment} />
+                <AttachmentChips
+                  items={pendingAttachments}
+                  onRemove={onRemoveAttachment}
+                  locale={locale}
+                />
               )}
             </>
           }
@@ -1286,7 +1323,7 @@ export function ChatWorkbench({
                   }`}
                 >
                   <Cloud className="size-3" />
-                  <span>Cloud</span>
+                  <span>{te(locale, 'cloudShort')}</span>
                 </button>
                 <button
                   type="button"
@@ -1294,8 +1331,8 @@ export function ChatWorkbench({
                   onClick={() => onChangeExecutionTarget('desktop_device')}
                   title={
                     hasLocalDevice
-                      ? 'Run tools on this computer via Local Bridge'
-                      : 'Sign in and pair this device first'
+                      ? te(locale, 'localBridgeTooltipReady')
+                      : te(locale, 'localBridgeTooltipUnpaired')
                   }
                   className={`inline-flex items-center gap-1 rounded px-2 py-0.5 transition-colors disabled:opacity-40 ${
                     executionTarget === 'desktop_device'
@@ -1304,7 +1341,9 @@ export function ChatWorkbench({
                   }`}
                 >
                   <Laptop className="size-3" />
-                  <span>{platform === 'windows' ? 'This PC' : 'This Mac'}</span>
+                  <span>
+                    {platform === 'windows' ? te(locale, 'thisPc') : te(locale, 'thisMac')}
+                  </span>
                 </button>
               </div>
 
@@ -1312,14 +1351,14 @@ export function ChatWorkbench({
                 <div className="inline-flex items-center gap-1 rounded-md border border-border bg-background/60 px-2 py-0.5 text-xs text-muted-foreground">
                   <Shield className="size-3" />
                   <select
-                    aria-label="Approval mode"
+                    aria-label={te(locale, 'approvalModeLabel')}
                     value={approvalMode}
                     onChange={(e) => onChangeApprovalMode(e.target.value as ApprovalMode)}
                     className="bg-transparent text-xs text-foreground outline-none"
                   >
-                    <option value="ask">Ask</option>
-                    <option value="trust_session">Trust Session</option>
-                    <option value="full_auto">Full Auto</option>
+                    <option value="ask">{te(locale, 'approvalModeAsk')}</option>
+                    <option value="trust_session">{te(locale, 'approvalModeTrustSession')}</option>
+                    <option value="full_auto">{te(locale, 'approvalModeFullAuto')}</option>
                   </select>
                 </div>
               )}
@@ -1410,7 +1449,10 @@ export function ChatWorkbench({
                   )
                   return
                 }
-                if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+                if (
+                  e.key === 'Tab' ||
+                  (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing)
+                ) {
                   e.preventDefault()
                   const chosen =
                     filteredContextItems[Math.min(atSelectedIdx, filteredContextItems.length - 1)]
@@ -1436,7 +1478,13 @@ export function ChatWorkbench({
                   )
                   return
                 }
-                if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && slashOpenedByTyping)) {
+                if (
+                  e.key === 'Tab' ||
+                  (e.key === 'Enter' &&
+                    !e.shiftKey &&
+                    !e.nativeEvent.isComposing &&
+                    slashOpenedByTyping)
+                ) {
                   e.preventDefault()
                   const chosen =
                     filteredSlashItems[Math.min(slashSelectedIdx, filteredSlashItems.length - 1)]

@@ -156,6 +156,7 @@ export interface DesktopMemberStripProps {
   conversationId: string | null
   apiClient?: ApiClient | null
   participants?: ConversationParticipant[]
+  onParticipantsLoaded?: (participants: ConversationParticipant[]) => void
   baseUrl?: string | null
   locale?: DesktopLocale
   className?: string
@@ -165,6 +166,7 @@ export function DesktopMemberStrip({
   conversationId,
   apiClient,
   participants: externalParticipants,
+  onParticipantsLoaded,
   baseUrl,
   locale = 'en',
   className = '',
@@ -173,20 +175,32 @@ export function DesktopMemberStrip({
   const [open, setOpen] = useState(false)
   const [fetchedParticipants, setFetchedParticipants] = useState<ConversationParticipant[]>([])
   const containerRef = useRef<HTMLDivElement>(null)
+  const onParticipantsLoadedRef = useRef(onParticipantsLoaded)
+  useEffect(() => {
+    onParticipantsLoadedRef.current = onParticipantsLoaded
+  }, [onParticipantsLoaded])
 
   useEffect(() => {
     if (externalParticipants !== undefined) return
     if (!conversationId || !apiClient) {
       setFetchedParticipants([])
+      onParticipantsLoadedRef.current?.([])
       return
     }
     let cancelled = false
     void listConversationParticipants(apiClient, conversationId)
       .then((res) => {
-        if (!cancelled) setFetchedParticipants(res.items ?? [])
+        if (!cancelled) {
+          const items = res.items ?? []
+          setFetchedParticipants(items)
+          onParticipantsLoadedRef.current?.(items)
+        }
       })
       .catch(() => {
-        if (!cancelled) setFetchedParticipants([])
+        if (!cancelled) {
+          setFetchedParticipants([])
+          onParticipantsLoadedRef.current?.([])
+        }
       })
     return () => {
       cancelled = true
@@ -261,7 +275,7 @@ export function DesktopMemberStrip({
       {open && (
         <div
           data-testid="desktop-member-popover"
-          className="absolute right-0 top-full z-40 mt-1.5 w-64 rounded-lg border border-border bg-popover p-3 shadow-lg"
+          className="absolute left-0 top-full z-40 mt-1.5 w-64 rounded-lg border border-border bg-popover p-3 shadow-lg"
         >
           <div className="mb-2 flex items-center justify-between">
             <span className="text-xs font-semibold text-foreground">
@@ -406,9 +420,13 @@ export function DesktopShareModal({
 
   const handleCopy = useCallback(
     async (share: ConversationShare) => {
-      const fullUrl = buildShareUrl(share.url, baseUrl)
-      await copyTextToClipboard(fullUrl)
-      markCopied(share.id)
+      try {
+        const fullUrl = buildShareUrl(share.url, baseUrl)
+        await copyTextToClipboard(fullUrl)
+        markCopied(share.id)
+      } catch {
+        // Ignore clipboard errors; the URL remains visible for manual copy.
+      }
     },
     [baseUrl, markCopied],
   )
@@ -420,9 +438,13 @@ export function DesktopShareModal({
     try {
       const created = await createShare(apiClient, conversationId, scope)
       setShares((prev) => [created, ...prev])
-      const fullUrl = buildShareUrl(created.url, baseUrl)
-      await copyTextToClipboard(fullUrl)
-      markCopied(created.id)
+      try {
+        const fullUrl = buildShareUrl(created.url, baseUrl)
+        await copyTextToClipboard(fullUrl)
+        markCopied(created.id)
+      } catch {
+        // Share was created; ignore clipboard permission failures.
+      }
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : copy.createError)
     } finally {

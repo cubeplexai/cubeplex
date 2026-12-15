@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import {
   AlertCircle,
   Bot,
@@ -7,7 +7,6 @@ import {
   ChevronRight,
   Code2,
   Download,
-  ExternalLink,
   Eye,
   FileCode2,
   FileImage,
@@ -81,18 +80,40 @@ const COPY = {
   },
 } as const
 
+function resolveWidgetThemeStyle(): string {
+  const fallback = {
+    bg: '#ffffff',
+    fg: '#18181b',
+    muted: '#71717a',
+    border: '#e4e4e7',
+    accent: '#2563eb',
+  }
+  if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+    const cs = window.getComputedStyle(document.documentElement)
+    const read = (v: string, fb: string) => cs.getPropertyValue(v).trim() || fb
+    fallback.bg = read('--background', fallback.bg)
+    fallback.fg = read('--foreground', fallback.fg)
+    fallback.muted = read('--muted-foreground', fallback.muted)
+    fallback.border = read('--border', fallback.border)
+    fallback.accent = read('--primary', fallback.accent)
+  }
+  return (
+    `<style>:root{--bg:${fallback.bg};--fg:${fallback.fg};` +
+    `--muted:${fallback.muted};--border:${fallback.border};--accent:${fallback.accent};}` +
+    'html,body{margin:0;padding:12px;font-family:system-ui,-apple-system,sans-serif;' +
+    'background:var(--bg);color:var(--fg);box-sizing:border-box;}</style>'
+  )
+}
+
 function wrapSandboxedWidgetHtml(code: string): string {
-  const cspMeta =
-    "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:;\">"
-  const baseStyle =
-    '<style>html,body{margin:0;padding:12px;font-family:system-ui,-apple-system,sans-serif;background:transparent;color:inherit;box-sizing:border-box;}</style>'
+  const themeStyle = resolveWidgetThemeStyle()
   if (/<head\b[^>]*>/i.test(code)) {
-    return code.replace(/<head\b[^>]*>/i, `$&${cspMeta}`)
+    return code.replace(/<head\b[^>]*>/i, `$&${themeStyle}`)
   }
   if (/<html\b[^>]*>/i.test(code)) {
-    return code.replace(/<html\b[^>]*>/i, `$&<head>${cspMeta}</head>`)
+    return code.replace(/<html\b[^>]*>/i, `$&<head>${themeStyle}</head>`)
   }
-  return `<!doctype html><html><head>${cspMeta}${baseStyle}</head><body>${code}</body></html>`
+  return `<!doctype html><html><head>${themeStyle}</head><body>${code}</body></html>`
 }
 
 function useAuthenticatedBlobUrl(
@@ -484,32 +505,19 @@ function PresentFileToolCard({
 
         <div className="flex shrink-0 items-center gap-1.5">
           {resolvedUrl && card.status !== 'error' ? (
-            <>
-              <button
-                type="button"
-                onClick={() => void handleDownload()}
-                disabled={downloading}
-                className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-muted disabled:opacity-50"
-              >
-                {downloading ? (
-                  <Loader2 className="size-3 animate-spin" aria-hidden />
-                ) : (
-                  <Download className="size-3" aria-hidden />
-                )}
-                <span>{c.download}</span>
-              </button>
-              {onOpenExternalUrl && (
-                <button
-                  type="button"
-                  onClick={() => onOpenExternalUrl(resolvedUrl)}
-                  title={c.open}
-                  aria-label={c.open}
-                  className="grid size-7 place-items-center rounded-md border border-border bg-background text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-                >
-                  <ExternalLink className="size-3.5" />
-                </button>
+            <button
+              type="button"
+              onClick={() => void handleDownload()}
+              disabled={downloading}
+              className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-muted disabled:opacity-50"
+            >
+              {downloading ? (
+                <Loader2 className="size-3 animate-spin" aria-hidden />
+              ) : (
+                <Download className="size-3" aria-hidden />
               )}
-            </>
+              <span>{c.download}</span>
+            </button>
           ) : (
             <StatusPill status={card.status} locale={locale} />
           )}
@@ -528,8 +536,36 @@ function ShowWidgetToolCard({
 }) {
   const c = COPY[locale] ?? COPY.en
   const [mode, setMode] = useState<'preview' | 'source'>('preview')
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null)
   const hasCode = card.widgetCode.trim().length > 0
   const frameHeight = card.height ? Math.min(Math.max(card.height, 140), 560) : 280
+  const wrappedHtml = useMemo(
+    () => (hasCode ? wrapSandboxedWidgetHtml(card.widgetCode) : ''),
+    [hasCode, card.widgetCode],
+  )
+
+  useEffect(() => {
+    if (!hasCode) {
+      setPreviewUrl(null)
+      return
+    }
+    const registerHtml = window.cubeplexDesktop?.preview?.registerHtml
+    if (!registerHtml) {
+      setPreviewUrl(null)
+      return
+    }
+    let cancelled = false
+    void registerHtml(wrappedHtml)
+      .then((url) => {
+        if (!cancelled) setPreviewUrl(url)
+      })
+      .catch(() => {
+        if (!cancelled) setPreviewUrl(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [hasCode, wrappedHtml])
 
   return (
     <div
@@ -582,13 +618,23 @@ function ShowWidgetToolCard({
           <span>{c.preparingWidget}</span>
         </div>
       ) : mode === 'preview' ? (
-        <iframe
-          title={card.title}
-          sandbox="allow-scripts"
-          srcDoc={wrapSandboxedWidgetHtml(card.widgetCode)}
-          style={{ height: frameHeight }}
-          className="block w-full border-0 bg-background"
-        />
+        previewUrl ? (
+          <iframe
+            title={card.title}
+            sandbox="allow-scripts"
+            src={previewUrl}
+            style={{ height: frameHeight }}
+            className="block w-full border-0 bg-background"
+          />
+        ) : (
+          <iframe
+            title={card.title}
+            sandbox="allow-scripts"
+            srcDoc={wrappedHtml}
+            style={{ height: frameHeight }}
+            className="block w-full border-0 bg-background"
+          />
+        )
       ) : (
         <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words bg-background/70 p-3 font-mono text-[11px] text-foreground">
           {card.widgetCode}

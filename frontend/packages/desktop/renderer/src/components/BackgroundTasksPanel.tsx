@@ -256,15 +256,13 @@ export function BackgroundTasksPanel({
 
   const handleToggleExpand = useCallback(
     (task: BackgroundTask) => {
-      setExpandedIds((prev) => {
-        const nextOpen = !prev[task.id]
-        if (nextOpen && task.capabilities.logs_supported && !outputs[task.id]) {
-          void loadOutput(task.id)
-        }
-        return { ...prev, [task.id]: nextOpen }
-      })
+      const nextOpen = !expandedIds[task.id]
+      setExpandedIds((prev) => ({ ...prev, [task.id]: nextOpen }))
+      if (nextOpen && task.capabilities.logs_supported && !outputs[task.id]) {
+        void loadOutput(task.id)
+      }
     },
-    [loadOutput, outputs],
+    [expandedIds, loadOutput, outputs],
   )
 
   const handleStopTask = useCallback(
@@ -274,14 +272,16 @@ export function BackgroundTasksPanel({
       setError(null)
       try {
         const res = await stopBackgroundTask(apiClient, conversationId, taskId)
-        setTasks((prev) => prev.map((t) => (t.id === taskId ? res.task : t)))
+        const nextTasks = tasks.map((t) => (t.id === taskId ? res.task : t))
+        setTasks(nextTasks)
+        onTasksChangedRef.current?.(nextTasks)
       } catch {
         setError(copy.stopError)
       } finally {
         setStoppingIds((prev) => ({ ...prev, [taskId]: false }))
       }
     },
-    [apiClient, conversationId, copy.stopError],
+    [apiClient, conversationId, copy.stopError, tasks],
   )
 
   const handleStopAll = useCallback(async () => {
@@ -289,10 +289,7 @@ export function BackgroundTasksPanel({
     setStoppingAll(true)
     setError(null)
     try {
-      let generation = tasks.reduce((max, t) => Math.max(max, t.execution_generation), 0)
-      if (generation === 0) {
-        generation = await getConversationExecutionGeneration(apiClient, conversationId)
-      }
+      const generation = await getConversationExecutionGeneration(apiClient, conversationId)
       await stopAllConversationWork(apiClient, conversationId, generation)
       await loadTasks(true)
     } catch {
@@ -300,7 +297,7 @@ export function BackgroundTasksPanel({
     } finally {
       setStoppingAll(false)
     }
-  }, [apiClient, conversationId, copy.stopAllError, loadTasks, tasks])
+  }, [apiClient, conversationId, copy.stopAllError, loadTasks])
 
   const sortedTasks = useMemo(() => {
     return [...tasks].sort((a, b) => {

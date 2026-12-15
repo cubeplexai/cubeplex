@@ -15,6 +15,7 @@ import {
 } from 'lucide-react'
 import type { ApiClient, BackgroundTask, ExecutionTargetType, Message } from '@cubeplex/core'
 import type { BridgeStateSnapshot, DesktopLocale, DesktopPlatform } from '@shared/types'
+import { t } from '../lib/i18n'
 import { te } from '../lib/i18nExtended'
 import { extractTaskFileChanges } from '../lib/taskFileChanges'
 import { ArtifactsPanel } from './ArtifactsPanel'
@@ -49,6 +50,7 @@ interface RightPanelProps {
   baseUrl: string
   conversationId: string | null
   artifactsRefreshKey: number
+  selectedArtifactId?: string | null
   backgroundTasksCount?: number
   onBackgroundTasksChanged?: (tasks: BackgroundTask[]) => void
   locale?: DesktopLocale
@@ -83,6 +85,7 @@ export function RightPanel({
   baseUrl,
   conversationId,
   artifactsRefreshKey,
+  selectedArtifactId = null,
   backgroundTasksCount = 0,
   onBackgroundTasksChanged,
   locale = 'en',
@@ -115,7 +118,25 @@ export function RightPanel({
     }
   }, [])
 
-  const taskFileChanges = useMemo(() => extractTaskFileChanges(messages), [messages])
+  const taskFileChanges = useMemo(() => {
+    const allChanges = extractTaskFileChanges(messages)
+    const rootPaths = bridgeState.roots.map((r) => r.path.replace(/[\\/]+$/, ''))
+    const caseInsensitive = platform === 'macos' || platform === 'windows'
+    const norm = (p: string) => (caseInsensitive ? p.toLowerCase() : p)
+    const hasWorkspaceRoot = rootPaths.some((r) => norm(r) === '/workspace')
+    return allChanges.filter((item) => {
+      const p = item.path
+      if (!hasWorkspaceRoot && (p === '/workspace' || p.startsWith('/workspace/'))) {
+        return false
+      }
+      if (rootPaths.length === 0) return true
+      const np = norm(p)
+      return rootPaths.some((root) => {
+        const nr = norm(root)
+        return np === nr || np.startsWith(`${nr}/`) || np.startsWith(`${nr}\\`)
+      })
+    })
+  }, [messages, bridgeState.roots, platform])
 
   const statusColor =
     bridgeState.status === 'connected'
@@ -179,7 +200,7 @@ export function RightPanel({
                 : 'text-muted-foreground hover:text-foreground'
             }`}
           >
-            {locale === 'zh' ? '产物' : 'Artifacts'}
+            {t(locale, 'artifacts')}
           </button>
           <button
             type="button"
@@ -224,6 +245,7 @@ export function RightPanel({
             baseUrl={baseUrl}
             conversationId={conversationId}
             refreshKey={artifactsRefreshKey}
+            selectedArtifactId={selectedArtifactId}
             locale={locale}
             onOpenExternalUrl={onOpenExternalUrl}
           />

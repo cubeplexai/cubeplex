@@ -115,12 +115,16 @@ function buildWebConversationUrl(
   return cleanBase
 }
 
-function parentPathOf(currentPath: string): string {
+function parentPathOf(currentPath: string | null): string | null {
+  if (!currentPath) return null
   const normalized = currentPath.replace(/\/+$/, '')
-  if (!normalized || normalized === '.' || normalized === '/') return '.'
+  if (!normalized || normalized === '.' || normalized === '/' || normalized === '/workspace') {
+    return null
+  }
   const idx = normalized.lastIndexOf('/')
-  if (idx <= 0) return '.'
-  return normalized.slice(0, idx)
+  if (idx <= 0) return null
+  const parent = normalized.slice(0, idx)
+  return parent === '/workspace' ? null : parent
 }
 
 function formatFileSize(bytes: number): string {
@@ -147,10 +151,11 @@ export function CloudSandboxPanel({
 }: CloudSandboxPanelProps) {
   const copy = COPY[locale] ?? COPY.en
   const [subTab, setSubTab] = useState<CloudSandboxTab>(initialTab)
-  const [currentPath, setCurrentPath] = useState<string>('.')
+  const [currentPath, setCurrentPath] = useState<string | null>(null)
   const [entries, setEntries] = useState<SandboxFileEntry[]>([])
   const [filesLoading, setFilesLoading] = useState(false)
   const [sandboxUnavailable, setSandboxUnavailable] = useState(false)
+  const [filesError, setFilesError] = useState<string | null>(null)
 
   const [selectedFile, setSelectedFile] = useState<SandboxFileEntry | null>(null)
   const [fileContent, setFileContent] = useState<SandboxFileContent | null>(null)
@@ -161,24 +166,33 @@ export function CloudSandboxPanel({
   const hasSession = Boolean(workspaceId && conversationId)
 
   const loadFiles = useCallback(
-    async (targetPath: string) => {
+    async (targetPath: string | null) => {
       if (!apiClient || !workspaceId) {
         setEntries([])
         setSandboxUnavailable(true)
+        setFilesError(null)
         return
       }
       setFilesLoading(true)
       setSandboxUnavailable(false)
+      setFilesError(null)
       try {
-        const convQs = conversationId
-          ? `&conversation_id=${encodeURIComponent(conversationId)}`
-          : ''
-        const res = await apiClient.get(
-          `/api/v1/sandbox/files?path=${encodeURIComponent(targetPath)}${convQs}`,
-        )
+        const params = new URLSearchParams()
+        if (targetPath) {
+          params.set('path', targetPath)
+        }
+        if (conversationId) {
+          params.set('conversation_id', conversationId)
+        }
+        const qs = params.toString()
+        const res = await apiClient.get(`/api/v1/sandbox/files${qs ? `?${qs}` : ''}`)
         if (!res.ok) {
           setEntries([])
-          setSandboxUnavailable(true)
+          if (res.status === 404 || res.status === 501 || res.status === 503) {
+            setSandboxUnavailable(true)
+          } else {
+            setFilesError(`HTTP ${res.status}`)
+          }
           return
         }
         const data = (await res.json()) as SandboxFileEntry[]
@@ -198,7 +212,7 @@ export function CloudSandboxPanel({
   )
 
   useEffect(() => {
-    setCurrentPath('.')
+    setCurrentPath(null)
     setSelectedFile(null)
     setFileContent(null)
     setPreviewError(null)
@@ -336,7 +350,7 @@ export function CloudSandboxPanel({
           <div className="space-y-2">
             <div className="flex items-center justify-between gap-1.5 rounded-md border border-border bg-card px-2 py-1.5">
               <div className="flex min-w-0 items-center gap-1.5">
-                {currentPath !== '.' && (
+                {currentPath !== null && (
                   <button
                     type="button"
                     onClick={() => setCurrentPath(parentPathOf(currentPath))}
@@ -347,7 +361,7 @@ export function CloudSandboxPanel({
                   </button>
                 )}
                 <span className="truncate font-mono text-[11px] text-muted-foreground">
-                  {currentPath === '.' ? '/workspace' : currentPath}
+                  {currentPath ?? '/workspace'}
                 </span>
               </div>
               <button
@@ -382,6 +396,10 @@ export function CloudSandboxPanel({
                     <span>{copy.openInWeb}</span>
                   </button>
                 )}
+              </div>
+            ) : filesError ? (
+              <div className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2.5 text-destructive">
+                {copy.previewFailed} ({filesError})
               </div>
             ) : entries.length === 0 ? (
               <div className="rounded-md border border-dashed border-border px-3 py-4 text-center text-muted-foreground">

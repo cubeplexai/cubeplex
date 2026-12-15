@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { AgentEvent, Message } from '@cubeplex/core'
 import {
+  applyInjectedMessageToMessages,
   applyStreamEvent,
   extractStreamEffects,
   isActiveRunReconnectable,
@@ -194,5 +195,29 @@ describe('streamReducer', () => {
     expect(msgs[0].content).toHaveLength(1)
     msgs = applyStreamEvent(msgs, 'a1', ev('error', { message: 'boom' })).messages
     expect(msgs[0].content).toHaveLength(0)
+  })
+
+  it('commits assistant bubble and rotates assistant ID on injected_message', () => {
+    let msgs: Message[] = []
+    msgs = applyStreamEvent(msgs, 'a1', ev('text_delta', { content: 'Before steer' })).messages
+    msgs = applyInjectedMessageToMessages(
+      msgs,
+      'a1',
+      'a2',
+      ev('injected_message' as AgentEvent['type'], {
+        steer_id: 's-1',
+        content: 'Focus on tests',
+        sender_user_id: 'u-1',
+        sender_display_name: 'Alice',
+      }),
+      1000,
+    )
+    expect(msgs).toHaveLength(3)
+    expect(msgs[0].id).toBe('a1')
+    expect(msgs[1].role).toBe('user')
+    expect(msgs[1].metadata?.sender_display_name).toBe('Alice')
+    expect(msgs[2].id).toBe('a2')
+    msgs = applyStreamEvent(msgs, 'a2', ev('text_delta', { content: 'After steer' })).messages
+    expect(msgs[2].content[0]).toEqual({ type: 'text', text: 'After steer' })
   })
 })

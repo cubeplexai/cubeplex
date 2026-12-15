@@ -36,16 +36,31 @@ export interface PendingAttachmentItem {
   dto?: AttachmentDto
 }
 
-const THINKING_LABELS: Record<ThinkingLevel, string> = {
-  default: 'Default',
-  off: 'Off',
-  on: 'On',
-  auto: 'Auto',
-  minimal: 'Minimal',
-  low: 'Low',
-  medium: 'Medium',
-  high: 'High',
-  max: 'Max',
+const THINKING_LABEL_KEYS: Record<
+  ThinkingLevel,
+  | 'effortDefault'
+  | 'effortOff'
+  | 'effortOn'
+  | 'effortAuto'
+  | 'effortMinimal'
+  | 'effortLow'
+  | 'effortMedium'
+  | 'effortHigh'
+  | 'effortMax'
+> = {
+  default: 'effortDefault',
+  off: 'effortOff',
+  on: 'effortOn',
+  auto: 'effortAuto',
+  minimal: 'effortMinimal',
+  low: 'effortLow',
+  medium: 'effortMedium',
+  high: 'effortHigh',
+  max: 'effortMax',
+}
+
+function thinkingLabel(locale: DesktopLocale, level: ThinkingLevel): string {
+  return te(locale, THINKING_LABEL_KEYS[level] ?? 'effortDefault')
 }
 
 interface ModelEffortPickerProps {
@@ -105,7 +120,7 @@ export function ModelEffortPicker({
         </span>
         {showEffort && thinkingLevel !== 'default' && (
           <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-[10px] text-muted-foreground">
-            {THINKING_LABELS[thinkingLevel]}
+            {thinkingLabel(locale, thinkingLevel)}
           </span>
         )}
         <ChevronDown className="size-3 shrink-0 opacity-70" />
@@ -140,7 +155,7 @@ export function ModelEffortPicker({
                       <span className="truncate font-medium capitalize">{p.key}</span>
                       {p.is_default && (
                         <span className="rounded bg-primary/10 px-1 text-[10px] text-primary">
-                          default
+                          {te(locale, 'modelDefaultBadge')}
                         </span>
                       )}
                     </div>
@@ -161,7 +176,7 @@ export function ModelEffortPicker({
                   {te(locale, 'reasoningEffort')}
                 </span>
                 <span className="font-mono text-[11px] font-medium text-foreground">
-                  {THINKING_LABELS[thinkingLevel]}
+                  {thinkingLabel(locale, thinkingLevel)}
                 </span>
               </div>
               <input
@@ -178,8 +193,8 @@ export function ModelEffortPicker({
                 className="w-full accent-primary"
               />
               <div className="mt-0.5 flex justify-between text-[10px] text-muted-foreground">
-                <span>{THINKING_LABELS[levels[0]]}</span>
-                <span>{THINKING_LABELS[levels[levels.length - 1]]}</span>
+                <span>{thinkingLabel(locale, levels[0])}</span>
+                <span>{thinkingLabel(locale, levels[levels.length - 1])}</span>
               </div>
             </div>
           )}
@@ -256,6 +271,7 @@ export function SlashCommandMenu({
 interface AttachmentChipsProps {
   items: PendingAttachmentItem[]
   onRemove: (localId: string) => void
+  locale?: DesktopLocale
 }
 
 export function DesktopComposerAddMenu({
@@ -343,7 +359,7 @@ export function DesktopComposerAddMenu({
   )
 }
 
-export function AttachmentChips({ items, onRemove }: AttachmentChipsProps) {
+export function AttachmentChips({ items, onRemove, locale = 'en' }: AttachmentChipsProps) {
   if (items.length === 0) return null
 
   return (
@@ -374,7 +390,7 @@ export function AttachmentChips({ items, onRemove }: AttachmentChipsProps) {
               {item.status === 'uploading'
                 ? `${Math.round(item.progress * 100)}%`
                 : item.status === 'error'
-                  ? item.error || 'Failed'
+                  ? item.error || te(locale, 'uploadFailed')
                   : formatFileSize(item.sizeBytes)}
             </div>
           </div>

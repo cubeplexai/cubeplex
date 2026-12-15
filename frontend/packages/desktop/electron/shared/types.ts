@@ -109,7 +109,7 @@ export interface DesktopUpdateState {
 }
 
 export interface DesktopNotificationRequest {
-  kind: 'hitl_approval' | 'local_approval' | 'run_completed'
+  kind: 'hitl_approval' | 'local_approval' | 'run_completed' | 'run_failed'
   title: string
   body: string
 }
@@ -169,6 +169,7 @@ export interface CubeplexDesktopBridge {
     quitAndInstall(opts: {
       hasActiveRuns: boolean
     }): Promise<{ installed: boolean; deferred: boolean }>
+    notifyActiveRunsIdle?(): Promise<void>
     onStateChanged(cb: (state: DesktopUpdateState) => void): () => void
   }
   killBar?: {
