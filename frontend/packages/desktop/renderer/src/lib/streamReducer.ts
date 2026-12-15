@@ -425,15 +425,18 @@ export function applyInjectedMessageToMessages(
   }
 
   const steerId = typeof data.steer_id === 'string' ? data.steer_id : null
+  const noticeId = typeof data.notice_id === 'string' ? data.notice_id : null
+  const dedupNoticeId = noticeId ?? steerId
   const messageId =
-    typeof data.message_id === 'string' ? data.message_id : `injected-${steerId ?? now}`
+    typeof data.message_id === 'string' ? data.message_id : `injected-${steerId ?? noticeId ?? now}`
 
-  // Deduplicate if this injected message was already hydrated via bootstrap or replay.
+  // Deduplicate if this injected message or background-task notice was already hydrated.
   const alreadyPresent = messages.some((m) => {
     if (m.id === messageId) return true
-    if (steerId && m.role === 'user') {
+    if (m.role === 'user') {
       const meta = m.metadata as Record<string, unknown> | undefined
-      if (meta?.steer_id === steerId) return true
+      if (steerId && meta?.steer_id === steerId) return true
+      if (dedupNoticeId && meta?.notice_id === dedupNoticeId) return true
     }
     return false
   })
@@ -441,7 +444,7 @@ export function applyInjectedMessageToMessages(
 
   const metadata: Record<string, unknown> = {}
   if (steerId) metadata.steer_id = steerId
-  if (typeof data.notice_id === 'string') metadata.notice_id = data.notice_id
+  if (noticeId) metadata.notice_id = noticeId
   if (typeof data.execution_generation === 'number') {
     metadata.execution_generation = data.execution_generation
   }

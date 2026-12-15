@@ -126,27 +126,52 @@ export function RightPanel({
     const hasWorkspaceRoot = rootPaths.some((r) => norm(r) === '/workspace')
     const isAbs = (p: string) => p.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(p)
     const sep = platform === 'windows' ? '\\' : '/'
+    const normalizeResolved = (raw: string): string => {
+      const parts = raw.replace(/\\/g, '/').split('/')
+      const stack: string[] = []
+      const hasLeadingSlash = raw.startsWith('/')
+      for (const seg of parts) {
+        if (!seg || seg === '.') continue
+        if (seg === '..') {
+          if (stack.length > 0 && !(stack.length === 1 && /^[a-zA-Z]:$/.test(stack[0]))) {
+            stack.pop()
+          }
+        } else {
+          stack.push(seg)
+        }
+      }
+      const joined = stack.join(sep)
+      return hasLeadingSlash ? `${sep}${joined}` : joined
+    }
+    const isWithinRoots = (candidate: string): boolean => {
+      if (rootPaths.length === 0) return true
+      const nc = norm(candidate)
+      return rootPaths.some((root) => {
+        const nr = norm(normalizeResolved(root))
+        return nc === nr || nc.startsWith(`${nr}${sep}`)
+      })
+    }
+
+    const seen = new Set<string>()
     const result = []
     for (const item of allChanges) {
       const p = item.path
       if (!hasWorkspaceRoot && (p === '/workspace' || p.startsWith('/workspace/'))) {
         continue
       }
+      let resolvedPath: string
       if (isAbs(p)) {
-        if (rootPaths.length === 0) {
-          result.push(item)
-          continue
-        }
-        const np = norm(p)
-        const within = rootPaths.some((root) => {
-          const nr = norm(root)
-          return np === nr || np.startsWith(`${nr}/`) || np.startsWith(`${nr}\\`)
-        })
-        if (within) result.push(item)
+        resolvedPath = normalizeResolved(p)
       } else if (rootPaths.length > 0) {
-        const cleaned = p.replace(/^\.[\\/]/, '')
-        result.push({ ...item, path: `${rootPaths[0]}${sep}${cleaned}` })
+        resolvedPath = normalizeResolved(`${rootPaths[0]}/${p}`)
+      } else {
+        continue
       }
+      if (!isWithinRoots(resolvedPath)) continue
+      const key = norm(resolvedPath)
+      if (seen.has(key)) continue
+      seen.add(key)
+      result.push(resolvedPath === item.path ? item : { ...item, path: resolvedPath })
     }
     return result
   }, [messages, bridgeState.roots, platform])

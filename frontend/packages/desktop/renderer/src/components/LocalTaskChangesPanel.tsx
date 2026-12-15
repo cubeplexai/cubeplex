@@ -71,12 +71,21 @@ export function LocalTaskChangesPanel({
   const [expandedPaths, setExpandedPaths] = useState<Record<string, boolean>>({})
 
   const mergedChanges = useMemo<TaskFileChange[]>(() => {
-    const seen = new Set(changes.map((c) => c.path))
-    const extras: TaskFileChange[] = []
+    const caseInsensitive = platform === 'macos' || platform === 'windows'
+    const norm = (p: string) => (caseInsensitive ? p.toLowerCase() : p)
+    const seen = new Set<string>()
+    const deduped: TaskFileChange[] = []
+    for (const change of changes) {
+      const key = norm(change.path)
+      if (!change.path || seen.has(key)) continue
+      seen.add(key)
+      deduped.push(change)
+    }
     for (const path of fallbackPaths) {
-      if (!path || seen.has(path)) continue
-      seen.add(path)
-      extras.push({
+      const key = norm(path)
+      if (!path || seen.has(key)) continue
+      seen.add(key)
+      deduped.push({
         path,
         operation: 'modified',
         addedLines: 0,
@@ -84,8 +93,8 @@ export function LocalTaskChangesPanel({
         toolCallCount: 0,
       })
     }
-    return [...changes, ...extras]
-  }, [changes, fallbackPaths])
+    return deduped
+  }, [changes, fallbackPaths, platform])
 
   return (
     <div className="space-y-1.5 text-xs">

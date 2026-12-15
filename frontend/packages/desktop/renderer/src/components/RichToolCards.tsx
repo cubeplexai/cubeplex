@@ -641,11 +641,18 @@ function ShowWidgetToolCard({
         )}
       </div>
 
-      {!hasCode || (running && mode === 'preview') ? (
+      {card.status === 'error' ? (
+        <div className="flex items-center gap-2 px-3 py-3 text-destructive">
+          <AlertCircle className="size-3.5 shrink-0" aria-hidden />
+          <span>{card.errorMessage || c.error}</span>
+        </div>
+      ) : running && (!hasCode || mode === 'preview') ? (
         <div className="flex items-center gap-2 px-3 py-4 text-muted-foreground">
           <Loader2 className="size-3.5 animate-spin" aria-hidden />
           <span>{c.preparingWidget}</span>
         </div>
+      ) : !hasCode ? (
+        <div className="px-3 py-3 text-muted-foreground">{c.error}</div>
       ) : mode === 'preview' ? (
         hasDesktopPreview ? (
           previewUrl ? (

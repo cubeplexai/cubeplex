@@ -745,6 +745,18 @@ async function bootstrap(): Promise<void> {
       }
     })
 
+    mainWindow.webContents.on('will-frame-navigate', (details) => {
+      if (details.isMainFrame) {
+        if (!isAllowedAppNavigation(details.url)) {
+          details.preventDefault()
+        }
+        return
+      }
+      if (!details.url.startsWith('cubeplex-preview://') && details.url !== 'about:srcdoc') {
+        details.preventDefault()
+      }
+    })
+
     mainWindow.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
       if (isMainFrame && !isInPlace) {
         resolveAllPendingApprovalsAsDeny()

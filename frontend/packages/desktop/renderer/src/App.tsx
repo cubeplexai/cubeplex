@@ -252,6 +252,7 @@ export function App() {
     setStreamBanners(EMPTY_STREAM_BANNER_STATE)
     setStreamDisconnected(false)
     setStreamDisconnectedMessage(null)
+    setRetryingConnection(false)
     disconnectedRunIdRef.current = null
     setSelectedArtifactId(null)
     setBackgroundTasksCount(0)
@@ -264,6 +265,7 @@ export function App() {
     abortRef.current = null
     activeRunIdRef.current = null
     setIsStreaming(false)
+    setRetryingConnection(false)
   }, [])
 
   const resetWorkbenchState = useCallback(() => {
@@ -1251,6 +1253,7 @@ export function App() {
     setStreamBanners(EMPTY_STREAM_BANNER_STATE)
     setStreamDisconnected(false)
     setStreamDisconnectedMessage(null)
+    setRetryingConnection(false)
     disconnectedRunIdRef.current = null
     const assistantId = `local-assistant-${Date.now()}`
     const assistantPlaceholder: Message = {
@@ -1705,17 +1708,20 @@ export function App() {
 
   const handleCancelSteer = useCallback(
     (steerId: string) => {
+      const targetConvId = activeConversationId
       const removed = pendingSteers.find((item) => item.id === steerId)
       if (!removed) return
       setPendingSteers((prev) => removeSteer(prev, steerId))
-      if (!apiClient || !activeConversationId || removed.status === 'error') return
-      void cancelSteer(apiClient, activeConversationId, steerId)
+      if (!apiClient || !targetConvId || removed.status === 'error') return
+      void cancelSteer(apiClient, targetConvId, steerId)
         .then((res) => {
+          if (activeConvIdRef.current !== targetConvId) return
           if (res.status === 'injected') {
             setPendingSteers((prev) => removeSteer(prev, steerId))
           }
         })
         .catch(() => {
+          if (activeConvIdRef.current !== targetConvId) return
           setPendingSteers((prev) =>
             prev.some((item) => item.id === steerId) ? prev : [...prev, removed],
           )
@@ -1759,17 +1765,45 @@ export function App() {
         }
         // Run already completed on the server while disconnected: hydrate final transcript.
         if (err instanceof ApiError && err.status === 404) {
-          disconnectedRunIdRef.current = null
           void getConversationBootstrap(apiClient, targetConvId)
             .then(({ bootstrap }) => {
               if (!bootstrap || activeConvIdRef.current !== targetConvId) return
+              disconnectedRunIdRef.current = null
               setMessages(normalizeHistoryMessages(targetConvId, bootstrap.messages))
               setPendingHitl(bootstrap.pending_hitl ?? null)
+              pausedRunIdRef.current = bootstrap.pending_hitl?.run_id ?? null
               setTodos(bootstrap.todos ?? [])
+              setPendingSteers(
+                (bootstrap.pending_steers ?? []).map((s) => ({
+                  id: s.steer_id,
+                  content: s.content,
+                  createdAt: Date.parse(s.created_at) || Date.now(),
+                  status: s.state === 'failed' ? 'error' : 'queued',
+                })),
+              )
+              if (bootstrap.usage_summary) {
+                setUsageSummary({
+                  turn: bootstrap.usage_summary.turn ?? {
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                  },
+                  session: bootstrap.usage_summary.session,
+                  context_window: bootstrap.usage_summary.context_window,
+                  context_tokens: bootstrap.usage_summary.context_tokens,
+                })
+              }
               setStreamDisconnected(false)
               setStreamDisconnectedMessage(null)
             })
-            .catch(() => {})
+            .catch((bootErr: unknown) => {
+              if (activeConvIdRef.current !== targetConvId) return
+              setStreamDisconnected(true)
+              setStreamDisconnectedMessage(
+                bootErr instanceof Error ? bootErr.message : 'Failed to sync conversation',
+              )
+            })
           return
         }
         setStreamDisconnected(true)
