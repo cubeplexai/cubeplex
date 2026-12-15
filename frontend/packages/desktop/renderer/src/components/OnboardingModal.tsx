@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   ArrowLeft,
   ArrowRight,
@@ -75,6 +75,10 @@ export function OnboardingModal({
   onComplete,
 }: OnboardingModalProps) {
   const [step, setStep] = useState(0)
+  const onRefreshGuiStatusRef = useRef(onRefreshGuiStatus)
+  useEffect(() => {
+    onRefreshGuiStatusRef.current = onRefreshGuiStatus
+  }, [onRefreshGuiStatus])
 
   useEffect(() => {
     if (open) setStep(0)
@@ -82,11 +86,11 @@ export function OnboardingModal({
 
   useEffect(() => {
     if (!open || step !== 1) return
-    onRefreshGuiStatus()
-    const handleFocus = () => onRefreshGuiStatus()
+    onRefreshGuiStatusRef.current()
+    const handleFocus = () => onRefreshGuiStatusRef.current()
     window.addEventListener('focus', handleFocus)
     return () => window.removeEventListener('focus', handleFocus)
-  }, [open, step, onRefreshGuiStatus])
+  }, [open, step])
 
   if (!open) return null
 

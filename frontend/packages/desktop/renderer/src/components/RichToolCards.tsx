@@ -80,22 +80,37 @@ const COPY = {
   },
 } as const
 
+const FALLBACK_WIDGET_CSP_META =
+  '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; ' +
+  "script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; " +
+  "font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none';\">"
+
 function resolveWidgetThemeStyle(): string {
-  const fallback = {
-    bg: '#ffffff',
-    fg: '#18181b',
-    muted: '#71717a',
-    border: '#e4e4e7',
-    accent: '#2563eb',
-  }
+  const isDark =
+    typeof document !== 'undefined' && document.documentElement.classList.contains('dark')
+  const fallback = isDark
+    ? {
+        bg: '#16161a',
+        fg: '#f4f4f5',
+        muted: '#222228',
+        border: '#2e2e36',
+        accent: '#60a5fa',
+      }
+    : {
+        bg: '#ffffff',
+        fg: '#18181b',
+        muted: '#f4f4f5',
+        border: '#e4e4e7',
+        accent: '#2563eb',
+      }
   if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     const cs = window.getComputedStyle(document.documentElement)
     const read = (v: string, fb: string) => cs.getPropertyValue(v).trim() || fb
-    fallback.bg = read('--background', fallback.bg)
-    fallback.fg = read('--foreground', fallback.fg)
-    fallback.muted = read('--muted-foreground', fallback.muted)
-    fallback.border = read('--border', fallback.border)
-    fallback.accent = read('--primary', fallback.accent)
+    fallback.bg = read('--color-background', fallback.bg)
+    fallback.fg = read('--color-foreground', fallback.fg)
+    fallback.muted = read('--color-raised', fallback.muted)
+    fallback.border = read('--color-border', fallback.border)
+    fallback.accent = read('--color-primary', fallback.accent)
   }
   return (
     `<style>:root{--bg:${fallback.bg};--fg:${fallback.fg};` +
@@ -105,15 +120,15 @@ function resolveWidgetThemeStyle(): string {
   )
 }
 
-function wrapSandboxedWidgetHtml(code: string): string {
-  const themeStyle = resolveWidgetThemeStyle()
+function wrapSandboxedWidgetHtml(code: string, includeFallbackCsp = false): string {
+  const headInject = `${includeFallbackCsp ? FALLBACK_WIDGET_CSP_META : ''}${resolveWidgetThemeStyle()}`
   if (/<head\b[^>]*>/i.test(code)) {
-    return code.replace(/<head\b[^>]*>/i, `$&${themeStyle}`)
+    return code.replace(/<head\b[^>]*>/i, `$&${headInject}`)
   }
   if (/<html\b[^>]*>/i.test(code)) {
-    return code.replace(/<html\b[^>]*>/i, `$&<head>${themeStyle}</head>`)
+    return code.replace(/<html\b[^>]*>/i, `$&<head>${headInject}</head>`)
   }
-  return `<!doctype html><html><head>${themeStyle}</head><body>${code}</body></html>`
+  return `<!doctype html><html><head>${headInject}</head><body>${code}</body></html>`
 }
 
 function useAuthenticatedBlobUrl(
@@ -530,23 +545,36 @@ function PresentFileToolCard({
 function ShowWidgetToolCard({
   card,
   locale,
+  running = false,
 }: {
   card: ParsedShowWidgetCard
   locale: DesktopLocale
+  running?: boolean
 }) {
   const c = COPY[locale] ?? COPY.en
   const [mode, setMode] = useState<'preview' | 'source'>('preview')
   const [previewUrl, setPreviewUrl] = useState<string | null>(null)
+  const [themeTick, setThemeTick] = useState(0)
   const hasCode = card.widgetCode.trim().length > 0
-  const frameHeight = card.height ? Math.min(Math.max(card.height, 140), 560) : 280
-  const wrappedHtml = useMemo(
-    () => (hasCode ? wrapSandboxedWidgetHtml(card.widgetCode) : ''),
-    [hasCode, card.widgetCode],
+  const hasDesktopPreview = Boolean(
+    typeof window !== 'undefined' && window.cubeplexDesktop?.preview?.registerHtml,
   )
+  const frameHeight = card.height ? Math.min(Math.max(card.height, 140), 560) : 280
 
   useEffect(() => {
-    if (!hasCode) {
-      setPreviewUrl(null)
+    if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return
+    const observer = new MutationObserver(() => setThemeTick((n) => n + 1))
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] })
+    return () => observer.disconnect()
+  }, [])
+
+  const wrappedHtml = useMemo(() => {
+    void themeTick
+    return hasCode ? wrapSandboxedWidgetHtml(card.widgetCode, !hasDesktopPreview) : ''
+  }, [hasCode, card.widgetCode, hasDesktopPreview, themeTick])
+
+  useEffect(() => {
+    if (!hasCode || running || mode !== 'preview') {
       return
     }
     const registerHtml = window.cubeplexDesktop?.preview?.registerHtml
@@ -555,6 +583,7 @@ function ShowWidgetToolCard({
       return
     }
     let cancelled = false
+    setPreviewUrl(null)
     void registerHtml(wrappedHtml)
       .then((url) => {
         if (!cancelled) setPreviewUrl(url)
@@ -565,7 +594,7 @@ function ShowWidgetToolCard({
     return () => {
       cancelled = true
     }
-  }, [hasCode, wrappedHtml])
+  }, [hasCode, running, mode, wrappedHtml])
 
   return (
     <div
@@ -612,20 +641,27 @@ function ShowWidgetToolCard({
         )}
       </div>
 
-      {!hasCode ? (
+      {!hasCode || (running && mode === 'preview') ? (
         <div className="flex items-center gap-2 px-3 py-4 text-muted-foreground">
           <Loader2 className="size-3.5 animate-spin" aria-hidden />
           <span>{c.preparingWidget}</span>
         </div>
       ) : mode === 'preview' ? (
-        previewUrl ? (
-          <iframe
-            title={card.title}
-            sandbox="allow-scripts"
-            src={previewUrl}
-            style={{ height: frameHeight }}
-            className="block w-full border-0 bg-background"
-          />
+        hasDesktopPreview ? (
+          previewUrl ? (
+            <iframe
+              title={card.title}
+              sandbox="allow-scripts"
+              src={previewUrl}
+              style={{ height: frameHeight }}
+              className="block w-full border-0 bg-background"
+            />
+          ) : (
+            <div className="flex items-center gap-2 px-3 py-4 text-muted-foreground">
+              <Loader2 className="size-3.5 animate-spin" aria-hidden />
+              <span>{c.preparingWidget}</span>
+            </div>
+          )
         ) : (
           <iframe
             title={card.title}
@@ -709,6 +745,12 @@ export function RichToolCard({
         />
       )
     case 'show_widget':
-      return <ShowWidgetToolCard card={parseShowWidgetCard(args, result, ctx)} locale={locale} />
+      return (
+        <ShowWidgetToolCard
+          card={parseShowWidgetCard(args, result, ctx)}
+          locale={locale}
+          running={running}
+        />
+      )
   }
 }

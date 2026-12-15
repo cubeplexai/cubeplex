@@ -197,6 +197,8 @@ async function bootstrap(): Promise<void> {
     'img-src data: blob:',
     'font-src data:',
     "connect-src 'none'",
+    "base-uri 'none'",
+    "form-action 'none'",
   ].join('; ')
 
   const previewHtmlStore = new Map<string, string>()
@@ -218,7 +220,7 @@ async function bootstrap(): Promise<void> {
   ipcMain.handle('cubeplex:preview:register-html', (_ev, html: string) => {
     const id = crypto.randomUUID()
     previewHtmlStore.set(id, typeof html === 'string' ? html : '')
-    if (previewHtmlStore.size > 30) {
+    if (previewHtmlStore.size > 100) {
       const oldest = previewHtmlStore.keys().next().value
       if (oldest) previewHtmlStore.delete(oldest)
     }

@@ -324,7 +324,9 @@ export function App() {
       let receivedServerEvent = false
       for await (const ev of events) {
         if (streamTokenRef.current !== myStreamToken || activeConvIdRef.current !== convId) break
-        receivedServerEvent = true
+        if (ev.run_id || ev.event_id || ev.type !== 'error') {
+          receivedServerEvent = true
+        }
         setStreamDisconnected(false)
         setStreamDisconnectedMessage(null)
         if (ev.run_id && !activeRunIdRef.current) {
@@ -1722,9 +1724,14 @@ export function App() {
     [apiClient, activeConversationId, pendingSteers],
   )
 
+  const handleRefreshGuiStatus = useCallback(() => {
+    void bridge.bridge.refreshGuiStatus().catch(() => {})
+  }, [bridge])
+
   const handleRetryConnection = useCallback(() => {
     const runId = disconnectedRunIdRef.current
     if (!apiClient || !activeConversationId || !runId || retryingConnection) return
+    const targetConvId = activeConversationId
     setRetryingConnection(true)
     setStreamDisconnected(false)
     setStreamDisconnectedMessage(null)
@@ -1735,24 +1742,40 @@ export function App() {
     setIsStreaming(true)
     const assistantId = `reconnect-assistant-${runId}-${Date.now()}`
     void consumeEventStream(
-      activeConversationId,
+      targetConvId,
       assistantId,
       myStreamToken,
       streamRun(
         apiClient,
-        activeConversationId,
+        targetConvId,
         runId,
         lastEventIdRef.current ?? undefined,
         controller.signal,
       ),
     )
       .catch((err: unknown) => {
-        if (streamTokenRef.current === myStreamToken && (err as Error).name !== 'AbortError') {
-          setStreamDisconnected(true)
-          setStreamDisconnectedMessage(
-            err instanceof Error ? err.message : 'Lost connection to active run',
-          )
+        if (streamTokenRef.current !== myStreamToken || (err as Error).name === 'AbortError') {
+          return
         }
+        // Run already completed on the server while disconnected: hydrate final transcript.
+        if (err instanceof ApiError && err.status === 404) {
+          disconnectedRunIdRef.current = null
+          void getConversationBootstrap(apiClient, targetConvId)
+            .then(({ bootstrap }) => {
+              if (!bootstrap || activeConvIdRef.current !== targetConvId) return
+              setMessages(normalizeHistoryMessages(targetConvId, bootstrap.messages))
+              setPendingHitl(bootstrap.pending_hitl ?? null)
+              setTodos(bootstrap.todos ?? [])
+              setStreamDisconnected(false)
+              setStreamDisconnectedMessage(null)
+            })
+            .catch(() => {})
+          return
+        }
+        setStreamDisconnected(true)
+        setStreamDisconnectedMessage(
+          err instanceof Error ? err.message : 'Lost connection to active run',
+        )
       })
       .finally(() => {
         if (streamTokenRef.current === myStreamToken) {
@@ -2039,7 +2062,7 @@ export function App() {
           onToggleGuiEnabled={(enabled) =>
             void bridge.bridge.setGuiEnabled(enabled).catch(() => {})
           }
-          onRefreshGuiStatus={() => void bridge.bridge.refreshGuiStatus().catch(() => {})}
+          onRefreshGuiStatus={handleRefreshGuiStatus}
           onOpenPrivacySettings={(pane) =>
             void bridge.bridge.openPrivacySettings(pane).catch(() => {})
           }
@@ -2121,7 +2144,7 @@ export function App() {
         approvalMode={approvalMode}
         onAddRoot={() => void bridge.bridge.addRootDialog().catch(() => {})}
         onRemoveRoot={(id) => void bridge.bridge.removeRoot(id).catch(() => {})}
-        onRefreshGuiStatus={() => void bridge.bridge.refreshGuiStatus().catch(() => {})}
+        onRefreshGuiStatus={handleRefreshGuiStatus}
         onOpenPrivacySettings={(pane) =>
           void bridge.bridge.openPrivacySettings(pane).catch(() => {})
         }

@@ -74,7 +74,10 @@ export class BridgeWsClient {
     this.opts.shellRunner.killAll()
     this.opts.guiAdapter?.killAll()
     this.activeRunIds.clear()
-    this.inFlightRequestIds.clear()
+    if (this.inFlightRequestIds.size > 0) {
+      this.inFlightRequestIds.clear()
+      this.opts.onRpcActivityChanged?.({ inFlightCount: 0, activeAction: null })
+    }
     this.opts.onCancel?.(true)
     if (this.ws) {
       const old = this.ws
@@ -253,7 +256,10 @@ export class BridgeWsClient {
       this.opts.guiAdapter?.killAll()
       this.opts.onCancel?.(true)
       this.activeRunIds.clear()
-      this.inFlightRequestIds.clear()
+      if (this.inFlightRequestIds.size > 0) {
+        this.inFlightRequestIds.clear()
+        this.opts.onRpcActivityChanged?.({ inFlightCount: 0, activeAction: null })
+      }
       this.setStatus('disconnected')
       if (this.stopped || myGen !== this.connectGen) return
       // Permanent revocation/mismatch or superseded connection stops auto-reconnect.

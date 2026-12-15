@@ -212,8 +212,9 @@ function updateAssistant(
   const { list, index } = ensureAssistantMessage(messages, assistantId, now, runId)
   const target = list[index]
   if (target.role !== 'assistant') return list
+  const stamped = runId && !target.run_id ? { ...target, run_id: runId } : target
   const next = list.slice()
-  next[index] = updater(target)
+  next[index] = updater(stamped)
   return next
 }
 
@@ -423,7 +424,27 @@ export function applyInjectedMessageToMessages(
     }
   }
 
+  const steerId = typeof data.steer_id === 'string' ? data.steer_id : null
+  const messageId =
+    typeof data.message_id === 'string' ? data.message_id : `injected-${steerId ?? now}`
+
+  // Deduplicate if this injected message was already hydrated via bootstrap or replay.
+  const alreadyPresent = messages.some((m) => {
+    if (m.id === messageId) return true
+    if (steerId && m.role === 'user') {
+      const meta = m.metadata as Record<string, unknown> | undefined
+      if (meta?.steer_id === steerId) return true
+    }
+    return false
+  })
+  if (alreadyPresent) return messages
+
   const metadata: Record<string, unknown> = {}
+  if (steerId) metadata.steer_id = steerId
+  if (typeof data.notice_id === 'string') metadata.notice_id = data.notice_id
+  if (typeof data.execution_generation === 'number') {
+    metadata.execution_generation = data.execution_generation
+  }
   if (typeof data.sender_user_id === 'string') metadata.sender_user_id = data.sender_user_id
   if (typeof data.sender_display_name === 'string') {
     metadata.sender_display_name = data.sender_display_name
@@ -434,10 +455,7 @@ export function applyInjectedMessageToMessages(
   if (typeof data.source === 'string') metadata.source = data.source
 
   const injectedMsg: Message = {
-    id:
-      typeof data.message_id === 'string'
-        ? data.message_id
-        : `injected-${typeof data.steer_id === 'string' ? data.steer_id : now}`,
+    id: messageId,
     role: 'user',
     content: [{ type: 'text', text }],
     timestamp: Math.floor(now / 1000),

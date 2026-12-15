@@ -124,18 +124,31 @@ export function RightPanel({
     const caseInsensitive = platform === 'macos' || platform === 'windows'
     const norm = (p: string) => (caseInsensitive ? p.toLowerCase() : p)
     const hasWorkspaceRoot = rootPaths.some((r) => norm(r) === '/workspace')
-    return allChanges.filter((item) => {
+    const isAbs = (p: string) => p.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(p)
+    const sep = platform === 'windows' ? '\\' : '/'
+    const result = []
+    for (const item of allChanges) {
       const p = item.path
       if (!hasWorkspaceRoot && (p === '/workspace' || p.startsWith('/workspace/'))) {
-        return false
+        continue
       }
-      if (rootPaths.length === 0) return true
-      const np = norm(p)
-      return rootPaths.some((root) => {
-        const nr = norm(root)
-        return np === nr || np.startsWith(`${nr}/`) || np.startsWith(`${nr}\\`)
-      })
-    })
+      if (isAbs(p)) {
+        if (rootPaths.length === 0) {
+          result.push(item)
+          continue
+        }
+        const np = norm(p)
+        const within = rootPaths.some((root) => {
+          const nr = norm(root)
+          return np === nr || np.startsWith(`${nr}/`) || np.startsWith(`${nr}\\`)
+        })
+        if (within) result.push(item)
+      } else if (rootPaths.length > 0) {
+        const cleaned = p.replace(/^\.[\\/]/, '')
+        result.push({ ...item, path: `${rootPaths[0]}${sep}${cleaned}` })
+      }
+    }
+    return result
   }, [messages, bridgeState.roots, platform])
 
   const statusColor =

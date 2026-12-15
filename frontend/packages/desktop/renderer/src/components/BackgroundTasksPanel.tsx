@@ -272,16 +272,18 @@ export function BackgroundTasksPanel({
       setError(null)
       try {
         const res = await stopBackgroundTask(apiClient, conversationId, taskId)
-        const nextTasks = tasks.map((t) => (t.id === taskId ? res.task : t))
-        setTasks(nextTasks)
-        onTasksChangedRef.current?.(nextTasks)
+        setTasks((prev) => {
+          const nextTasks = prev.map((t) => (t.id === taskId ? res.task : t))
+          queueMicrotask(() => onTasksChangedRef.current?.(nextTasks))
+          return nextTasks
+        })
       } catch {
         setError(copy.stopError)
       } finally {
         setStoppingIds((prev) => ({ ...prev, [taskId]: false }))
       }
     },
-    [apiClient, conversationId, copy.stopError, tasks],
+    [apiClient, conversationId, copy.stopError],
   )
 
   const handleStopAll = useCallback(async () => {
