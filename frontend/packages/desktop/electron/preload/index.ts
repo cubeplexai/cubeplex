@@ -77,6 +77,7 @@ const bridge: CubeplexDesktopBridge = {
   },
   preview: {
     registerHtml: (html: string) => ipcRenderer.invoke('cubeplex:preview:register-html', html),
+    registerPdf: (bytes: Uint8Array) => ipcRenderer.invoke('cubeplex:preview:register-pdf', bytes),
   },
   settings: {
     get: () => ipcRenderer.invoke('cubeplex:settings:get'),

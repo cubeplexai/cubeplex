@@ -202,13 +202,29 @@ async function bootstrap(): Promise<void> {
   ].join('; ')
 
   const previewHtmlStore = new Map<string, string>()
+  const previewPdfStore = new Map<string, Uint8Array>()
   protocol.handle('cubeplex-preview', (request) => {
+    let host = ''
     let id = ''
     try {
       const parsed = new URL(request.url)
+      host = parsed.hostname
       id = parsed.pathname.replace(/^\/+/, '')
     } catch {
       return new Response('Invalid preview URL', { status: 400 })
+    }
+    if (host === 'pdf') {
+      const pdfBytes = previewPdfStore.get(id)
+      if (!pdfBytes) {
+        return new Response('Preview expired', { status: 404 })
+      }
+      return new Response(Buffer.from(pdfBytes), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/pdf',
+          'Content-Security-Policy': "default-src 'none'; connect-src 'none'",
+        },
+      })
     }
     const html = previewHtmlStore.get(id)
     if (html === undefined) {
@@ -230,6 +246,21 @@ async function bootstrap(): Promise<void> {
       if (oldest) previewHtmlStore.delete(oldest)
     }
     return `cubeplex-preview://html/${id}`
+  })
+  ipcMain.handle('cubeplex:preview:register-pdf', (_ev, bytes: Uint8Array | ArrayBuffer) => {
+    const id = crypto.randomUUID()
+    const buf =
+      bytes instanceof Uint8Array
+        ? bytes
+        : bytes instanceof ArrayBuffer
+          ? new Uint8Array(bytes)
+          : new Uint8Array(0)
+    previewPdfStore.set(id, buf)
+    if (previewPdfStore.size > 30) {
+      const oldest = previewPdfStore.keys().next().value
+      if (oldest) previewPdfStore.delete(oldest)
+    }
+    return `cubeplex-preview://pdf/${id}`
   })
 
   ipcMain.on('cubeplex:app:get-version', (event) => {
@@ -757,9 +788,25 @@ async function bootstrap(): Promise<void> {
         }
         return
       }
-      if (!details.url.startsWith('cubeplex-preview://') && details.url !== 'about:srcdoc') {
-        details.preventDefault()
+      if (
+        details.url.startsWith('cubeplex-preview://') ||
+        details.url === 'about:srcdoc' ||
+        details.url.startsWith('https://view.officeapps.live.com/')
+      ) {
+        return
       }
+      // Allow embedded Cloud Sandbox live browser / terminal panels on the active server origin.
+      try {
+        const activeBase = profiles.getActive().baseUrl
+        const activeOrigin = new URL(activeBase).origin
+        const target = new URL(details.url)
+        if (target.origin === activeOrigin && target.pathname.startsWith('/sandbox-panel/')) {
+          return
+        }
+      } catch {
+        // Fall through to deny on malformed URL.
+      }
+      details.preventDefault()
     })
 
     mainWindow.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {

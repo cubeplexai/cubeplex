@@ -22,6 +22,11 @@ import {
   type Artifact,
 } from '@cubeplex/core'
 import { resolveServerMediaUrl } from '../lib/avatar'
+import {
+  classifyFileByNameAndMime,
+  parseCsvRows,
+  type DesktopPreviewKind,
+} from '../lib/filePreviewHelpers'
 import { t } from '../lib/i18n'
 import { MarkdownContent } from './MarkdownContent'
 import type { DesktopLocale } from '@shared/types'
@@ -36,7 +41,7 @@ interface ArtifactsPanelProps {
   onOpenExternalUrl: (url: string) => void
 }
 
-export type ArtifactPreviewKind = 'image' | 'html' | 'markdown' | 'code' | 'office' | 'other'
+export type ArtifactPreviewKind = DesktopPreviewKind
 
 const OFFICE_EXT_RE = /\.(docx|xlsx|pptx)$/i
 
@@ -89,30 +94,13 @@ export function buildArtifactDownloadPath(conversationId: string, artifact: Arti
 }
 
 export function classifyArtifact(artifact: Artifact): ArtifactPreviewKind {
-  const mime = (artifact.mime_type ?? '').toLowerCase()
-  const name = artifactEntryFile(artifact).toLowerCase()
   if (isOfficeArtifact(artifact)) return 'office'
-  if (artifact.artifact_type === 'image' || mime.startsWith('image/')) return 'image'
-  if (
-    artifact.artifact_type === 'website' ||
-    mime === 'text/html' ||
-    name.endsWith('.html') ||
-    name.endsWith('.htm')
-  ) {
-    return 'html'
-  }
+  if (artifact.artifact_type === 'image') return 'image'
+  if (artifact.artifact_type === 'website') return 'html'
   if (isMarkdownArtifact(artifact)) return 'markdown'
-  if (
-    artifact.artifact_type === 'code' ||
-    artifact.artifact_type === 'data' ||
-    mime.startsWith('text/') ||
-    mime.includes('json') ||
-    mime.includes('javascript') ||
-    mime.includes('xml') ||
-    /\.(ts|tsx|js|jsx|py|go|rs|java|c|cpp|h|css|scss|json|yaml|yml|toml|sh|sql|txt|csv|svg)$/i.test(
-      name,
-    )
-  ) {
+  const byFile = classifyFileByNameAndMime(artifactEntryFile(artifact), artifact.mime_type)
+  if (byFile !== 'other') return byFile
+  if (artifact.artifact_type === 'code' || artifact.artifact_type === 'data') {
     return 'code'
   }
   return 'other'
@@ -159,7 +147,9 @@ export function ArtifactsPanel({
   const [previewError, setPreviewError] = useState<string | null>(null)
   const [previewText, setPreviewText] = useState<string | null>(null)
   const [previewHtmlUrl, setPreviewHtmlUrl] = useState<string | null>(null)
+  const [previewPdfUrl, setPreviewPdfUrl] = useState<string | null>(null)
   const [previewBlobUrl, setPreviewBlobUrl] = useState<string | null>(null)
+  const [resolvedKind, setResolvedKind] = useState<ArtifactPreviewKind | null>(null)
   const [officeViewerUrl, setOfficeViewerUrl] = useState<string | null>(null)
   const [downloadError, setDownloadError] = useState<string | null>(null)
   const [viewMode, setViewMode] = useState<'preview' | 'code'>('preview')
@@ -208,7 +198,9 @@ export function ArtifactsPanel({
     if (!apiClient || !conversationId || !selected || !previewKind) {
       setPreviewText(null)
       setPreviewHtmlUrl(null)
+      setPreviewPdfUrl(null)
       setPreviewBlobUrl(null)
+      setResolvedKind(null)
       setOfficeViewerUrl(null)
       setPreviewError(null)
       setDownloadError(null)
@@ -223,7 +215,9 @@ export function ArtifactsPanel({
     setDownloadError(null)
     setPreviewText(null)
     setPreviewHtmlUrl(null)
+    setPreviewPdfUrl(null)
     setPreviewBlobUrl(null)
+    setResolvedKind(previewKind)
     setOfficeViewerUrl(null)
     setViewMode('preview')
 
@@ -237,11 +231,11 @@ export function ArtifactsPanel({
             selected.version,
           )
           if (cancelled) return
-          setOfficeViewerUrl(resolveServerMediaUrl(token.viewer_url, baseUrl))
-          return
-        }
-
-        if (previewKind === 'other') {
+          const msLocale = locale === 'zh' ? 'zh-CN' : 'en-US'
+          const resolved = resolveServerMediaUrl(token.viewer_url, baseUrl)
+          setOfficeViewerUrl(
+            resolved ? `${resolved}${resolved.includes('?') ? '&' : '?'}ui=${msLocale}` : null,
+          )
           return
         }
 
@@ -267,7 +261,29 @@ export function ArtifactsPanel({
           return
         }
 
-        if (previewKind === 'image') {
+        const effectiveKind: ArtifactPreviewKind =
+          previewKind === 'other'
+            ? classifyFileByNameAndMime(artifactEntryFile(selected), contentType)
+            : previewKind
+        setResolvedKind(effectiveKind)
+
+        if (effectiveKind === 'other') {
+          return
+        }
+
+        if (effectiveKind === 'pdf') {
+          const buf = new Uint8Array(await res.arrayBuffer())
+          if (cancelled) return
+          const registerPdf = window.cubeplexDesktop?.preview?.registerPdf
+          if (registerPdf) {
+            const pdfUrl = await registerPdf(buf)
+            if (cancelled) return
+            setPreviewPdfUrl(pdfUrl)
+          }
+          return
+        }
+
+        if (effectiveKind === 'image' || effectiveKind === 'video' || effectiveKind === 'audio') {
           const blob = await res.blob()
           if (cancelled) return
           createdBlobUrl = URL.createObjectURL(blob)
@@ -275,7 +291,7 @@ export function ArtifactsPanel({
         } else {
           const text = await res.text()
           if (cancelled) return
-          if (previewKind === 'html' && window.cubeplexDesktop?.preview?.registerHtml) {
+          if (effectiveKind === 'html' && window.cubeplexDesktop?.preview?.registerHtml) {
             const url = await window.cubeplexDesktop.preview.registerHtml(text)
             if (cancelled) return
             setPreviewHtmlUrl(url)
@@ -296,7 +312,7 @@ export function ArtifactsPanel({
       ac.abort()
       if (createdBlobUrl) URL.revokeObjectURL(createdBlobUrl)
     }
-  }, [apiClient, baseUrl, conversationId, selected, previewKind])
+  }, [apiClient, baseUrl, conversationId, selected, previewKind, locale])
 
   const handleDownload = async () => {
     if (!apiClient || !conversationId || !selected) return
@@ -345,7 +361,8 @@ export function ArtifactsPanel({
   }
 
   if (selected && previewKind) {
-    const canToggleCode = previewKind === 'html' || previewKind === 'markdown'
+    const activeKind = resolvedKind ?? previewKind
+    const canToggleCode = activeKind === 'html' || activeKind === 'markdown' || activeKind === 'csv'
     return (
       <div className="flex h-full flex-col space-y-3">
         <div className="flex items-center justify-between gap-1.5 border-b border-border pb-2">
@@ -423,7 +440,7 @@ export function ArtifactsPanel({
             <div className="rounded-md border border-destructive/40 bg-destructive/5 p-3 text-destructive">
               {previewError}
             </div>
-          ) : previewKind === 'image' && previewBlobUrl ? (
+          ) : (resolvedKind ?? previewKind) === 'image' && previewBlobUrl ? (
             <div className="flex justify-center rounded-md border border-border bg-card p-2">
               <img
                 src={previewBlobUrl}
@@ -431,7 +448,31 @@ export function ArtifactsPanel({
                 className="max-h-[480px] max-w-full rounded object-contain"
               />
             </div>
-          ) : previewKind === 'html' && previewText != null && viewMode === 'preview' ? (
+          ) : (resolvedKind ?? previewKind) === 'video' && previewBlobUrl ? (
+            <video
+              controls
+              src={previewBlobUrl}
+              className="max-h-[480px] w-full rounded-md border border-border bg-black"
+            />
+          ) : (resolvedKind ?? previewKind) === 'audio' && previewBlobUrl ? (
+            <div className="rounded-md border border-border bg-card p-4">
+              <audio controls src={previewBlobUrl} className="w-full" />
+            </div>
+          ) : (resolvedKind ?? previewKind) === 'pdf' && previewPdfUrl ? (
+            <iframe
+              title={selected.name}
+              src={previewPdfUrl}
+              className="h-[520px] w-full rounded-md border border-border bg-white"
+            />
+          ) : (resolvedKind ?? previewKind) === 'office' && officeViewerUrl ? (
+            <iframe
+              title={selected.name}
+              src={officeViewerUrl}
+              className="h-[520px] w-full rounded-md border border-border bg-white"
+            />
+          ) : (resolvedKind ?? previewKind) === 'html' &&
+            previewText != null &&
+            viewMode === 'preview' ? (
             previewHtmlUrl ? (
               <iframe
                 title={selected.name}
@@ -447,7 +488,9 @@ export function ArtifactsPanel({
                 className="h-[480px] w-full rounded-md border border-border bg-white"
               />
             )
-          ) : previewKind === 'markdown' && previewText != null && viewMode === 'preview' ? (
+          ) : (resolvedKind ?? previewKind) === 'markdown' &&
+            previewText != null &&
+            viewMode === 'preview' ? (
             <div className="rounded-md border border-border bg-card p-3">
               <MarkdownContent
                 content={previewText}
@@ -456,6 +499,46 @@ export function ArtifactsPanel({
                 apiClient={apiClient}
               />
             </div>
+          ) : (resolvedKind ?? previewKind) === 'csv' &&
+            previewText != null &&
+            viewMode === 'preview' ? (
+            (() => {
+              const rows = parseCsvRows(previewText)
+              if (rows.length === 0) return null
+              const [header, ...body] = rows
+              return (
+                <div className="max-h-[480px] overflow-auto rounded-md border border-border bg-card">
+                  <table className="w-full border-collapse text-left text-[11px]">
+                    <thead className="sticky top-0 bg-muted/80 font-medium text-foreground">
+                      <tr>
+                        {header.map((cell, idx) => (
+                          <th
+                            key={idx}
+                            className="border-b border-border px-2 py-1.5 whitespace-nowrap"
+                          >
+                            {cell}
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {body.map((r, rIdx) => (
+                        <tr key={rIdx} className="border-b border-border/50 last:border-b-0">
+                          {header.map((_, cIdx) => (
+                            <td
+                              key={cIdx}
+                              className="px-2 py-1 text-foreground/90 whitespace-nowrap"
+                            >
+                              {r[cIdx] ?? ''}
+                            </td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )
+            })()
           ) : previewText != null ? (
             <pre className="overflow-auto rounded-md border border-border bg-card p-3 font-mono text-[11px] leading-relaxed text-foreground">
               {previewText}

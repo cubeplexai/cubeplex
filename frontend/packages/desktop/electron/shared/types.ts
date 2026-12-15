@@ -149,6 +149,7 @@ export interface CubeplexDesktopBridge {
   }
   preview?: {
     registerHtml(html: string): Promise<string>
+    registerPdf?(bytes: Uint8Array): Promise<string>
   }
   settings: {
     get(): Promise<DesktopSettings>
