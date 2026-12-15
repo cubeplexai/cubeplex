@@ -220,4 +220,44 @@ describe('streamReducer', () => {
     msgs = applyStreamEvent(msgs, 'a2', ev('text_delta', { content: 'After steer' })).messages
     expect(msgs[2].content[0]).toEqual({ type: 'text', text: 'After steer' })
   })
+
+  it('deduplicates background notices by notice_id and handles empty steer_id', () => {
+    let msgs: Message[] = [
+      {
+        id: 'existing-1',
+        role: 'user',
+        content: [{ type: 'text', text: 'Task 1 done' }],
+        timestamp: 1000,
+        metadata: { notice_id: 'n-1' },
+      },
+    ]
+    // Replay of already-hydrated notice_id should be ignored
+    msgs = applyInjectedMessageToMessages(
+      msgs,
+      'a1',
+      'a2',
+      ev('injected_message' as AgentEvent['type'], {
+        steer_id: '',
+        notice_id: 'n-1',
+        content: 'Task 1 done',
+      }),
+      2000,
+    )
+    expect(msgs).toHaveLength(1)
+
+    // New notice with empty steer_id should use notice_id (not collapse to 'injected-')
+    msgs = applyInjectedMessageToMessages(
+      msgs,
+      'a1',
+      'a2',
+      ev('injected_message' as AgentEvent['type'], {
+        steer_id: '',
+        notice_id: 'n-2',
+        content: 'Task 2 done',
+      }),
+      3000,
+    )
+    expect(msgs).toHaveLength(3)
+    expect(msgs[1].id).toBe('injected-n-2')
+  })
 })

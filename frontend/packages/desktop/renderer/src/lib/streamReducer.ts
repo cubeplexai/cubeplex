@@ -424,11 +424,13 @@ export function applyInjectedMessageToMessages(
     }
   }
 
-  const steerId = typeof data.steer_id === 'string' ? data.steer_id : null
-  const noticeId = typeof data.notice_id === 'string' ? data.notice_id : null
+  const steerId = typeof data.steer_id === 'string' && data.steer_id ? data.steer_id : null
+  const noticeId = typeof data.notice_id === 'string' && data.notice_id ? data.notice_id : null
   const dedupNoticeId = noticeId ?? steerId
   const messageId =
-    typeof data.message_id === 'string' ? data.message_id : `injected-${steerId ?? noticeId ?? now}`
+    typeof data.message_id === 'string' && data.message_id
+      ? data.message_id
+      : `injected-${steerId ?? noticeId ?? now}`
 
   // Deduplicate if this injected message or background-task notice was already hydrated.
   const alreadyPresent = messages.some((m) => {

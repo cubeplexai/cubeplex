@@ -1765,11 +1765,20 @@ export function App() {
         }
         // Run already completed on the server while disconnected: hydrate final transcript.
         if (err instanceof ApiError && err.status === 404) {
-          void getConversationBootstrap(apiClient, targetConvId)
+          return getConversationBootstrap(apiClient, targetConvId)
             .then(({ bootstrap }) => {
-              if (!bootstrap || activeConvIdRef.current !== targetConvId) return
+              if (
+                !bootstrap ||
+                streamTokenRef.current !== myStreamToken ||
+                activeConvIdRef.current !== targetConvId
+              ) {
+                return
+              }
               disconnectedRunIdRef.current = null
               setMessages(normalizeHistoryMessages(targetConvId, bootstrap.messages))
+              setOldestSeq(bootstrap.oldest_seq ?? null)
+              setHasOlderMessages(Boolean(bootstrap.has_more))
+              lastEventIdRef.current = bootstrap.active_run?.last_event_id ?? null
               setPendingHitl(bootstrap.pending_hitl ?? null)
               pausedRunIdRef.current = bootstrap.pending_hitl?.run_id ?? null
               setTodos(bootstrap.todos ?? [])
@@ -1798,13 +1807,17 @@ export function App() {
               setStreamDisconnectedMessage(null)
             })
             .catch((bootErr: unknown) => {
-              if (activeConvIdRef.current !== targetConvId) return
+              if (
+                streamTokenRef.current !== myStreamToken ||
+                activeConvIdRef.current !== targetConvId
+              ) {
+                return
+              }
               setStreamDisconnected(true)
               setStreamDisconnectedMessage(
                 bootErr instanceof Error ? bootErr.message : 'Failed to sync conversation',
               )
             })
-          return
         }
         setStreamDisconnected(true)
         setStreamDisconnectedMessage(

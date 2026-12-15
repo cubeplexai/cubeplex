@@ -203,8 +203,13 @@ async function bootstrap(): Promise<void> {
 
   const previewHtmlStore = new Map<string, string>()
   protocol.handle('cubeplex-preview', (request) => {
-    const parsed = new URL(request.url)
-    const id = parsed.pathname.replace(/^\/+/, '')
+    let id = ''
+    try {
+      const parsed = new URL(request.url)
+      id = parsed.pathname.replace(/^\/+/, '')
+    } catch {
+      return new Response('Invalid preview URL', { status: 400 })
+    }
     const html = previewHtmlStore.get(id)
     if (html === undefined) {
       return new Response('Preview expired', { status: 404 })
