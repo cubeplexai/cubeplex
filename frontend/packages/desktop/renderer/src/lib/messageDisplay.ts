@@ -7,6 +7,7 @@ import {
   type Message,
   type UserMessage,
 } from '@cubeplex/core'
+import { isRichToolCard } from './streamSteerAndRetry'
 
 const NOTICE_PREFIX = 'Background task result:\n'
 
@@ -249,6 +250,12 @@ export function foldDesktopToolActivity(blocks: ContentBlock[]): DesktopFoldPiec
     }
 
     if (block.type === 'tool_call' || block.type === 'tool_call_streaming') {
+      if (isRichToolCard(block.name)) {
+        flushActivity()
+        flushThinking()
+        pieces.push({ kind: 'block', block })
+        continue
+      }
       if (!activity) {
         activity = [...pendingThinking]
         pendingThinking = []

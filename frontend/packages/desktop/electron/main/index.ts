@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -20,8 +21,11 @@ import {
 } from 'electron'
 import { DesktopAuthManager, type TokenCipher } from './auth'
 import { buildContentSecurityPolicy } from './csp'
+import { FloatingKillBarController } from './floatingKillBar'
 import { LocalApprovalManager } from './localApprovalManager'
+import { DesktopNotificationService } from './notifications'
 import { ProfileStore } from './profiles'
+import { DesktopUpdateManager } from './updater'
 import { BrowserAdapter } from '../bridge/browserAdapter'
 import { FsRunner } from '../bridge/fsRunner'
 import { GuiAutomationAdapter } from '../bridge/guiAdapter'
@@ -440,6 +444,7 @@ async function bootstrap(): Promise<void> {
     emitBridgeState()
   })
   ipcMain.handle('cubeplex:bridge:kill-switch', () => {
+    floatingKillBar.hide()
     bridgeClient.triggerEmergencyStop()
     emitBridgeState()
   })
@@ -540,6 +545,78 @@ async function bootstrap(): Promise<void> {
     const allowedDirs = [app.getPath('home'), ...policy.listRoots().map((r) => r.path)]
     const safePath = validateSafeLocalPath(targetPath, allowedDirs)
     shell.showItemInFolder(safePath)
+  })
+  ipcMain.handle('cubeplex:shell:open-in-terminal', (_ev, targetPath: string) => {
+    const allowedDirs = [app.getPath('home'), ...policy.listRoots().map((r) => r.path)]
+    const safePath = validateSafeLocalPath(targetPath, allowedDirs)
+    const dirPath =
+      fs.existsSync(safePath) && fs.statSync(safePath).isDirectory()
+        ? safePath
+        : path.dirname(safePath)
+    if (process.platform === 'darwin') {
+      execFile('open', ['-a', 'Terminal', dirPath], () => {})
+    } else if (process.platform === 'win32') {
+      execFile('cmd.exe', ['/c', 'start', 'cmd.exe', '/K', `cd /d "${dirPath}"`], () => {})
+    }
+  })
+
+  const notificationService = new DesktopNotificationService({
+    isWindowFocused: () =>
+      Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused()),
+    focusMainWindow: () => {
+      if (!mainWindow || mainWindow.isDestroyed()) return
+      if (mainWindow.isMinimized()) mainWindow.restore()
+      mainWindow.show()
+      mainWindow.focus()
+    },
+  })
+
+  const floatingKillBar = new FloatingKillBarController({
+    onEmergencyStop: () => {
+      floatingKillBar.hide()
+      bridgeClient.triggerEmergencyStop()
+      emitBridgeState()
+    },
+  })
+
+  const updateManager = new DesktopUpdateManager({
+    currentVersion: app.getVersion(),
+    isPackaged: app.isPackaged,
+    onStateChanged: (state) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('cubeplex:updater-changed', state)
+      }
+    },
+  })
+
+  ipcMain.handle(
+    'cubeplex:notifications:notify',
+    (
+      _ev,
+      payload: {
+        kind: 'hitl_approval' | 'local_approval' | 'run_completed'
+        title: string
+        body: string
+      },
+    ) => {
+      notificationService.notify({
+        kind: payload.kind === 'hitl_approval' ? 'ask_user' : payload.kind,
+        title: payload.title,
+        body: payload.body,
+      })
+    },
+  )
+  ipcMain.handle('cubeplex:updater:get-state', () => updateManager.getState())
+  ipcMain.handle('cubeplex:updater:check', () => updateManager.checkForUpdates())
+  ipcMain.handle('cubeplex:updater:download', () => updateManager.downloadUpdate())
+  ipcMain.handle('cubeplex:updater:quit-and-install', (_ev, opts: { hasActiveRuns: boolean }) =>
+    updateManager.quitAndInstall(opts),
+  )
+  ipcMain.handle('cubeplex:killbar:show', (_ev, actionText: string) => {
+    floatingKillBar.show(actionText)
+  })
+  ipcMain.handle('cubeplex:killbar:hide', () => {
+    floatingKillBar.hide()
   })
 
   const rawDevServerUrl = !app.isPackaged ? process.env.VITE_DEV_SERVER_URL : undefined
@@ -717,6 +794,7 @@ async function bootstrap(): Promise<void> {
   app.on('before-quit', () => {
     isQuitting = true
     resolveAllPendingApprovalsAsDeny()
+    floatingKillBar.dispose()
     globalShortcut.unregisterAll()
     bridgeClient.stop()
     shellRunner.killAll()

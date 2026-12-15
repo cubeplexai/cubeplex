@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react'
 import type { AttachmentDto, ThinkingLevel } from '@cubeplex/core'
+import type { DesktopLocale } from '@shared/types'
 import {
   formatFileSize,
   presetDisplayLabel,
@@ -21,6 +22,7 @@ import {
   type SlashCommandItem,
   type WorkspacePresetSummary,
 } from '../lib/composerHelpers'
+import { te } from '../lib/i18nExtended'
 
 export interface PendingAttachmentItem {
   localId: string
@@ -52,6 +54,7 @@ interface ModelEffortPickerProps {
   onSelectModelKey: (key: string | null) => void
   thinkingLevel: ThinkingLevel
   onChangeThinkingLevel: (level: ThinkingLevel) => void
+  locale?: DesktopLocale
 }
 
 export function ModelEffortPicker({
@@ -60,6 +63,7 @@ export function ModelEffortPicker({
   onSelectModelKey,
   thinkingLevel,
   onChangeThinkingLevel,
+  locale = 'en',
 }: ModelEffortPickerProps) {
   const [open, setOpen] = useState(false)
   const containerRef = useRef<HTMLDivElement>(null)
@@ -110,7 +114,7 @@ export function ModelEffortPicker({
       {open && (
         <div className="absolute bottom-9 right-0 z-40 w-72 rounded-lg border border-border bg-popover p-2 text-xs shadow-lg">
           <div className="mb-1 px-1.5 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
-            Model
+            {te(locale, 'composerModel')}
           </div>
           <div className="max-h-52 space-y-0.5 overflow-y-auto">
             {presets.map((p) => {
@@ -154,7 +158,7 @@ export function ModelEffortPicker({
             <div className="mt-2 border-t border-border pt-2">
               <div className="mb-1.5 flex items-center justify-between px-1">
                 <span className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
-                  Reasoning Effort
+                  {te(locale, 'reasoningEffort')}
                 </span>
                 <span className="font-mono text-[11px] font-medium text-foreground">
                   {THINKING_LABELS[thinkingLevel]}
@@ -190,6 +194,7 @@ interface SlashCommandMenuProps {
   selectedIndex: number
   onSelect: (item: SlashCommandItem) => void
   onClose: () => void
+  locale?: DesktopLocale
 }
 
 export function SlashCommandMenu({
@@ -197,17 +202,18 @@ export function SlashCommandMenu({
   selectedIndex,
   onSelect,
   onClose,
+  locale = 'en',
 }: SlashCommandMenuProps) {
   if (items.length === 0) return null
 
   return (
     <div className="absolute bottom-full left-0 right-0 z-40 mb-1.5 max-h-60 overflow-y-auto rounded-lg border border-border bg-card p-1.5 text-xs shadow-lg">
       <div className="flex items-center justify-between px-2 py-1 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
-        <span>Skills &amp; Tools</span>
+        <span>{te(locale, 'composerSkillsAndTools')}</span>
         <button
           type="button"
           onClick={onClose}
-          aria-label="Close menu"
+          aria-label={te(locale, 'closeMenu')}
           className="rounded p-0.5 hover:bg-muted"
         >
           <X className="size-3" />
