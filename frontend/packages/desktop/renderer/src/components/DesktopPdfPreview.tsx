@@ -1,13 +1,21 @@
 import { useEffect, useRef, useState } from 'react'
 import { Loader2, ZoomIn, ZoomOut } from 'lucide-react'
-import * as pdfjsLib from 'pdfjs-dist'
 import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist/types/src/display/api'
 import type { DesktopLocale } from '@shared/types'
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
-  'pdfjs-dist/build/pdf.worker.min.mjs',
-  import.meta.url,
-).toString()
+let workerConfigured = false
+
+async function loadPdfjs() {
+  const pdfjsLib = await import('pdfjs-dist')
+  if (!workerConfigured) {
+    pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
+      'pdfjs-dist/build/pdf.worker.min.mjs',
+      import.meta.url,
+    ).toString()
+    workerConfigured = true
+  }
+  return pdfjsLib
+}
 
 interface DesktopPdfPreviewProps {
   data: Uint8Array
@@ -89,21 +97,25 @@ export function DesktopPdfPreview({ data, locale = 'en' }: DesktopPdfPreviewProp
 
   useEffect(() => {
     let cancelled = false
+    let loadingTask: { destroy: () => Promise<void> } | null = null
     setLoading(true)
     setError(null)
     setPdf(null)
     setNumPages(0)
 
-    // Pass a copy so pdfjs worker transfer does not detach the caller's Uint8Array.
-    const loadingTask = pdfjsLib.getDocument({ data: data.slice() })
-    void loadingTask.promise
-      .then((doc) => {
+    void (async () => {
+      try {
+        const pdfjsLib = await loadPdfjs()
+        if (cancelled) return
+        // Pass a copy so pdfjs worker transfer does not detach the caller's Uint8Array.
+        const task = pdfjsLib.getDocument({ data: data.slice() })
+        loadingTask = task
+        const doc = await task.promise
         if (cancelled) return
         setPdf(doc)
         setNumPages(doc.numPages)
         setLoading(false)
-      })
-      .catch((err: unknown) => {
+      } catch (err: unknown) {
         if (!cancelled) {
           setError(
             err instanceof Error
@@ -114,11 +126,12 @@ export function DesktopPdfPreview({ data, locale = 'en' }: DesktopPdfPreviewProp
           )
           setLoading(false)
         }
-      })
+      }
+    })()
 
     return () => {
       cancelled = true
-      void loadingTask.destroy()
+      if (loadingTask) void loadingTask.destroy()
     }
   }, [data, locale])
 
