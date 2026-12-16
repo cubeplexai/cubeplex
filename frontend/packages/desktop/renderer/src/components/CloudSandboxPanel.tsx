@@ -26,6 +26,7 @@ import {
   resolveServerPanelUrl,
   type DesktopPreviewKind,
 } from '../lib/filePreviewHelpers'
+import { DesktopPdfPreview } from './DesktopPdfPreview'
 import { MarkdownContent } from './MarkdownContent'
 
 export type CloudSandboxTab = 'files' | 'browser' | 'terminal'
@@ -206,6 +207,7 @@ export function CloudSandboxPanel({
   const [previewKind, setPreviewKind] = useState<DesktopPreviewKind>('other')
   const [previewText, setPreviewText] = useState<string | null>(null)
   const [previewBlobUrl, setPreviewBlobUrl] = useState<string | null>(null)
+  const [previewPdfBytes, setPreviewPdfBytes] = useState<Uint8Array | null>(null)
   const [previewFrameUrl, setPreviewFrameUrl] = useState<string | null>(null)
   const [previewLoading, setPreviewLoading] = useState(false)
   const [previewError, setPreviewError] = useState<string | null>(null)
@@ -293,6 +295,7 @@ export function CloudSandboxPanel({
     revokePreviewBlob()
     setPreviewText(null)
     setPreviewBlobUrl(null)
+    setPreviewPdfBytes(null)
     setPreviewFrameUrl(null)
     setPreviewError(null)
     setBrowserUrl(null)
@@ -354,14 +357,7 @@ export function CloudSandboxPanel({
           if (kind === 'pdf') {
             const buf = new Uint8Array(await res.arrayBuffer())
             if (previewReqIdRef.current !== reqId) return
-            const registerPdf = window.cubeplexDesktop?.preview?.registerPdf
-            if (registerPdf) {
-              const pdfUrl = await registerPdf(buf)
-              if (previewReqIdRef.current !== reqId) return
-              setPreviewFrameUrl(pdfUrl)
-            } else {
-              setPreviewError(copy.unsupportedPreview)
-            }
+            setPreviewPdfBytes(buf)
             return
           }
           const blob = await res.blob()
@@ -582,6 +578,7 @@ export function CloudSandboxPanel({
                   setSelectedFile(null)
                   setPreviewText(null)
                   setPreviewBlobUrl(null)
+                  setPreviewPdfBytes(null)
                   setPreviewFrameUrl(null)
                   setPreviewError(null)
                 }}
@@ -687,7 +684,9 @@ export function CloudSandboxPanel({
               <div className="rounded-md border border-border bg-card p-4">
                 <audio controls src={previewBlobUrl} className="w-full" />
               </div>
-            ) : (previewKind === 'pdf' || previewKind === 'office') && previewFrameUrl ? (
+            ) : previewKind === 'pdf' && previewPdfBytes ? (
+              <DesktopPdfPreview data={previewPdfBytes} locale={locale} />
+            ) : previewKind === 'office' && previewFrameUrl ? (
               <iframe
                 title={selectedFile.name}
                 src={previewFrameUrl}

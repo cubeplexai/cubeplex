@@ -329,6 +329,7 @@ export function PdfPreview({ fileUrl }: PdfPreviewProps) {
           <Document
             file={fileUrl}
             onLoadSuccess={onDocumentLoadSuccess}
+            onLoadError={() => setLoading(false)}
             error={
               <div className="p-4 text-sm text-destructive text-center">{t('loadFailed')}</div>
             }

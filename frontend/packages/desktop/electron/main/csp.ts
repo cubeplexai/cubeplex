@@ -6,6 +6,9 @@ export function buildContentSecurityPolicy(devServerOrigin: string | null): stri
     ? `media-src 'self' blob: data: ${devServerOrigin}`
     : "media-src 'self' blob: data:"
   const frameSrc = "frame-src 'self' cubeplex-preview: https: http://127.0.0.1:* http://localhost:*"
+  const workerSrc = devServerOrigin
+    ? `worker-src 'self' blob: ${devServerOrigin}`
+    : "worker-src 'self' blob:"
 
   if (devServerOrigin) {
     return [
@@ -17,6 +20,7 @@ export function buildContentSecurityPolicy(devServerOrigin: string | null): stri
       `font-src 'self' data: ${devServerOrigin}`,
       `connect-src 'self' ${devServerOrigin} https: http://127.0.0.1:* http://localhost:* wss: ws://127.0.0.1:* ws://localhost:*`,
       frameSrc,
+      workerSrc,
       "object-src 'none'",
       "base-uri 'self'",
       "frame-ancestors 'none'",
@@ -31,6 +35,7 @@ export function buildContentSecurityPolicy(devServerOrigin: string | null): stri
     "font-src 'self' data:",
     "connect-src 'self' https: http://127.0.0.1:* http://localhost:* wss: ws://127.0.0.1:* ws://localhost:*",
     frameSrc,
+    workerSrc,
     "object-src 'none'",
     "base-uri 'self'",
     "frame-ancestors 'none'",

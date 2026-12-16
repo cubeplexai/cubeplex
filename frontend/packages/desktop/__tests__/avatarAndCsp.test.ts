@@ -15,6 +15,7 @@ describe('buildContentSecurityPolicy', () => {
       "frame-src 'self' cubeplex-preview: https: http://127.0.0.1:* http://localhost:*",
     )
     expect(csp).toContain("media-src 'self' blob: data:")
+    expect(csp).toContain("worker-src 'self' blob:")
     expect(csp).not.toContain("frame-src 'self' blob:")
 
     const metaCsp = buildMetaContentSecurityPolicy()

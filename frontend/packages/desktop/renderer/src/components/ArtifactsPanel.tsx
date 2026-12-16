@@ -28,6 +28,7 @@ import {
   type DesktopPreviewKind,
 } from '../lib/filePreviewHelpers'
 import { t } from '../lib/i18n'
+import { DesktopPdfPreview } from './DesktopPdfPreview'
 import { MarkdownContent } from './MarkdownContent'
 import type { DesktopLocale } from '@shared/types'
 
@@ -147,7 +148,7 @@ export function ArtifactsPanel({
   const [previewError, setPreviewError] = useState<string | null>(null)
   const [previewText, setPreviewText] = useState<string | null>(null)
   const [previewHtmlUrl, setPreviewHtmlUrl] = useState<string | null>(null)
-  const [previewPdfUrl, setPreviewPdfUrl] = useState<string | null>(null)
+  const [previewPdfBytes, setPreviewPdfBytes] = useState<Uint8Array | null>(null)
   const [previewBlobUrl, setPreviewBlobUrl] = useState<string | null>(null)
   const [resolvedKind, setResolvedKind] = useState<ArtifactPreviewKind | null>(null)
   const [officeViewerUrl, setOfficeViewerUrl] = useState<string | null>(null)
@@ -198,7 +199,7 @@ export function ArtifactsPanel({
     if (!apiClient || !conversationId || !selected || !previewKind) {
       setPreviewText(null)
       setPreviewHtmlUrl(null)
-      setPreviewPdfUrl(null)
+      setPreviewPdfBytes(null)
       setPreviewBlobUrl(null)
       setResolvedKind(null)
       setOfficeViewerUrl(null)
@@ -215,7 +216,7 @@ export function ArtifactsPanel({
     setDownloadError(null)
     setPreviewText(null)
     setPreviewHtmlUrl(null)
-    setPreviewPdfUrl(null)
+    setPreviewPdfBytes(null)
     setPreviewBlobUrl(null)
     setResolvedKind(previewKind)
     setOfficeViewerUrl(null)
@@ -274,12 +275,7 @@ export function ArtifactsPanel({
         if (effectiveKind === 'pdf') {
           const buf = new Uint8Array(await res.arrayBuffer())
           if (cancelled) return
-          const registerPdf = window.cubeplexDesktop?.preview?.registerPdf
-          if (registerPdf) {
-            const pdfUrl = await registerPdf(buf)
-            if (cancelled) return
-            setPreviewPdfUrl(pdfUrl)
-          }
+          setPreviewPdfBytes(buf)
           return
         }
 
@@ -458,12 +454,8 @@ export function ArtifactsPanel({
             <div className="rounded-md border border-border bg-card p-4">
               <audio controls src={previewBlobUrl} className="w-full" />
             </div>
-          ) : (resolvedKind ?? previewKind) === 'pdf' && previewPdfUrl ? (
-            <iframe
-              title={selected.name}
-              src={previewPdfUrl}
-              className="h-[520px] w-full rounded-md border border-border bg-white"
-            />
+          ) : (resolvedKind ?? previewKind) === 'pdf' && previewPdfBytes ? (
+            <DesktopPdfPreview data={previewPdfBytes} locale={locale} />
           ) : (resolvedKind ?? previewKind) === 'office' && officeViewerUrl ? (
             <iframe
               title={selected.name}
