@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Check,
   ChevronDown,
-  Cpu,
   FileText,
   Image as ImageIcon,
   Loader2,
@@ -14,6 +13,8 @@ import {
   X,
 } from 'lucide-react'
 import type { AttachmentDto, ThinkingLevel } from '@cubeplex/core'
+import { ModelBrandLogo, inferModelBrand, modelIdFromPrimary } from '@cubeplex/ui'
+import type { DesktopLocale } from '@shared/types'
 import {
   formatFileSize,
   presetDisplayLabel,
@@ -21,6 +22,7 @@ import {
   type SlashCommandItem,
   type WorkspacePresetSummary,
 } from '../lib/composerHelpers'
+import { te } from '../lib/i18nExtended'
 
 export interface PendingAttachmentItem {
   localId: string
@@ -34,16 +36,31 @@ export interface PendingAttachmentItem {
   dto?: AttachmentDto
 }
 
-const THINKING_LABELS: Record<ThinkingLevel, string> = {
-  default: 'Default',
-  off: 'Off',
-  on: 'On',
-  auto: 'Auto',
-  minimal: 'Minimal',
-  low: 'Low',
-  medium: 'Medium',
-  high: 'High',
-  max: 'Max',
+const THINKING_LABEL_KEYS: Record<
+  ThinkingLevel,
+  | 'effortDefault'
+  | 'effortOff'
+  | 'effortOn'
+  | 'effortAuto'
+  | 'effortMinimal'
+  | 'effortLow'
+  | 'effortMedium'
+  | 'effortHigh'
+  | 'effortMax'
+> = {
+  default: 'effortDefault',
+  off: 'effortOff',
+  on: 'effortOn',
+  auto: 'effortAuto',
+  minimal: 'effortMinimal',
+  low: 'effortLow',
+  medium: 'effortMedium',
+  high: 'effortHigh',
+  max: 'effortMax',
+}
+
+function thinkingLabel(locale: DesktopLocale, level: ThinkingLevel): string {
+  return te(locale, THINKING_LABEL_KEYS[level] ?? 'effortDefault')
 }
 
 interface ModelEffortPickerProps {
@@ -52,6 +69,13 @@ interface ModelEffortPickerProps {
   onSelectModelKey: (key: string | null) => void
   thinkingLevel: ThinkingLevel
   onChangeThinkingLevel: (level: ThinkingLevel) => void
+  locale?: DesktopLocale
+}
+
+function brandForPreset(preset: WorkspacePresetSummary | null): string | null {
+  if (!preset) return null
+  const modelId = preset.model_id ?? modelIdFromPrimary(preset.primary)
+  return inferModelBrand(modelId, preset.model_display_name)
 }
 
 export function ModelEffortPicker({
@@ -60,6 +84,7 @@ export function ModelEffortPicker({
   onSelectModelKey,
   thinkingLevel,
   onChangeThinkingLevel,
+  locale = 'en',
 }: ModelEffortPickerProps) {
   const [open, setOpen] = useState(false)
   const containerRef = useRef<HTMLDivElement>(null)
@@ -95,13 +120,17 @@ export function ModelEffortPicker({
         aria-expanded={open}
         className="inline-flex h-7 max-w-[200px] items-center gap-1 rounded-md px-2 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
       >
-        <Cpu className="size-3 shrink-0 opacity-75" />
+        <ModelBrandLogo
+          brand={brandForPreset(activePreset)}
+          label={presetDisplayLabel(activePreset)}
+          size="xs"
+        />
         <span className="truncate font-medium text-foreground/90">
           {presetDisplayLabel(activePreset)}
         </span>
         {showEffort && thinkingLevel !== 'default' && (
           <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-[10px] text-muted-foreground">
-            {THINKING_LABELS[thinkingLevel]}
+            {thinkingLabel(locale, thinkingLevel)}
           </span>
         )}
         <ChevronDown className="size-3 shrink-0 opacity-70" />
@@ -110,7 +139,7 @@ export function ModelEffortPicker({
       {open && (
         <div className="absolute bottom-9 right-0 z-40 w-72 rounded-lg border border-border bg-popover p-2 text-xs shadow-lg">
           <div className="mb-1 px-1.5 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
-            Model
+            {te(locale, 'composerModel')}
           </div>
           <div className="max-h-52 space-y-0.5 overflow-y-auto">
             {presets.map((p) => {
@@ -131,17 +160,25 @@ export function ModelEffortPicker({
                     selected ? 'bg-muted text-foreground' : 'text-foreground/90 hover:bg-muted/60'
                   }`}
                 >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
-                      <span className="truncate font-medium capitalize">{p.key}</span>
-                      {p.is_default && (
-                        <span className="rounded bg-primary/10 px-1 text-[10px] text-primary">
-                          default
-                        </span>
-                      )}
-                    </div>
-                    <div className="truncate text-[11px] text-muted-foreground">
-                      {presetDisplayLabel(p)}
+                  <div className="flex min-w-0 flex-1 items-start gap-2">
+                    <ModelBrandLogo
+                      brand={brandForPreset(p)}
+                      label={presetDisplayLabel(p)}
+                      size="sm"
+                      className="mt-0.5"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate font-medium capitalize">{p.key}</span>
+                        {p.is_default && (
+                          <span className="rounded bg-primary/10 px-1 text-[10px] text-primary">
+                            {te(locale, 'modelDefaultBadge')}
+                          </span>
+                        )}
+                      </div>
+                      <div className="truncate text-[11px] text-muted-foreground">
+                        {presetDisplayLabel(p)}
+                      </div>
                     </div>
                   </div>
                   {selected && <Check className="mt-0.5 size-3.5 shrink-0 text-primary" />}
@@ -154,10 +191,10 @@ export function ModelEffortPicker({
             <div className="mt-2 border-t border-border pt-2">
               <div className="mb-1.5 flex items-center justify-between px-1">
                 <span className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
-                  Reasoning Effort
+                  {te(locale, 'reasoningEffort')}
                 </span>
                 <span className="font-mono text-[11px] font-medium text-foreground">
-                  {THINKING_LABELS[thinkingLevel]}
+                  {thinkingLabel(locale, thinkingLevel)}
                 </span>
               </div>
               <input
@@ -174,8 +211,8 @@ export function ModelEffortPicker({
                 className="w-full accent-primary"
               />
               <div className="mt-0.5 flex justify-between text-[10px] text-muted-foreground">
-                <span>{THINKING_LABELS[levels[0]]}</span>
-                <span>{THINKING_LABELS[levels[levels.length - 1]]}</span>
+                <span>{thinkingLabel(locale, levels[0])}</span>
+                <span>{thinkingLabel(locale, levels[levels.length - 1])}</span>
               </div>
             </div>
           )}
@@ -190,6 +227,7 @@ interface SlashCommandMenuProps {
   selectedIndex: number
   onSelect: (item: SlashCommandItem) => void
   onClose: () => void
+  locale?: DesktopLocale
 }
 
 export function SlashCommandMenu({
@@ -197,17 +235,18 @@ export function SlashCommandMenu({
   selectedIndex,
   onSelect,
   onClose,
+  locale = 'en',
 }: SlashCommandMenuProps) {
   if (items.length === 0) return null
 
   return (
     <div className="absolute bottom-full left-0 right-0 z-40 mb-1.5 max-h-60 overflow-y-auto rounded-lg border border-border bg-card p-1.5 text-xs shadow-lg">
       <div className="flex items-center justify-between px-2 py-1 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
-        <span>Skills &amp; Tools</span>
+        <span>{te(locale, 'composerSkillsAndTools')}</span>
         <button
           type="button"
           onClick={onClose}
-          aria-label="Close menu"
+          aria-label={te(locale, 'closeMenu')}
           className="rounded p-0.5 hover:bg-muted"
         >
           <X className="size-3" />
@@ -250,6 +289,7 @@ export function SlashCommandMenu({
 interface AttachmentChipsProps {
   items: PendingAttachmentItem[]
   onRemove: (localId: string) => void
+  locale?: DesktopLocale
 }
 
 export function DesktopComposerAddMenu({
@@ -337,7 +377,7 @@ export function DesktopComposerAddMenu({
   )
 }
 
-export function AttachmentChips({ items, onRemove }: AttachmentChipsProps) {
+export function AttachmentChips({ items, onRemove, locale = 'en' }: AttachmentChipsProps) {
   if (items.length === 0) return null
 
   return (
@@ -368,7 +408,7 @@ export function AttachmentChips({ items, onRemove }: AttachmentChipsProps) {
               {item.status === 'uploading'
                 ? `${Math.round(item.progress * 100)}%`
                 : item.status === 'error'
-                  ? item.error || 'Failed'
+                  ? item.error || te(locale, 'uploadFailed')
                   : formatFileSize(item.sizeBytes)}
             </div>
           </div>

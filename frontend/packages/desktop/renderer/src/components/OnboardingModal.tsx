@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   ArrowLeft,
   ArrowRight,
@@ -15,14 +15,17 @@ import {
 import type {
   BridgeStateSnapshot,
   DesktopApprovalMode,
+  DesktopLocale,
   DesktopPlatform,
   GuiPermissionStatus,
 } from '@shared/types'
+import { te } from '../lib/i18nExtended'
 import { CubePlexMark } from './CubePlexMark'
 
 interface OnboardingModalProps {
   open: boolean
   platform: DesktopPlatform
+  locale?: DesktopLocale
   bridgeState: BridgeStateSnapshot
   approvalMode: DesktopApprovalMode
   onAddRoot: () => void
@@ -35,19 +38,25 @@ interface OnboardingModalProps {
 
 const TOTAL_STEPS = 3
 
-function PermissionBadge({ status }: { status: GuiPermissionStatus }) {
+function PermissionBadge({
+  status,
+  locale,
+}: {
+  status: GuiPermissionStatus
+  locale: DesktopLocale
+}) {
   if (status === 'granted') {
     return (
       <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
         <CheckCircle2 className="size-3" />
-        Granted
+        {te(locale, 'permissionGranted')}
       </span>
     )
   }
   return (
     <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-600 dark:text-amber-400">
       <ShieldAlert className="size-3" />
-      {status === 'denied' ? 'Not granted' : 'Unknown'}
+      {status === 'denied' ? te(locale, 'permissionNotGranted') : te(locale, 'permissionUnknown')}
     </span>
   )
 }
@@ -55,6 +64,7 @@ function PermissionBadge({ status }: { status: GuiPermissionStatus }) {
 export function OnboardingModal({
   open,
   platform,
+  locale = 'en',
   bridgeState,
   approvalMode,
   onAddRoot,
@@ -65,6 +75,10 @@ export function OnboardingModal({
   onComplete,
 }: OnboardingModalProps) {
   const [step, setStep] = useState(0)
+  const onRefreshGuiStatusRef = useRef(onRefreshGuiStatus)
+  useEffect(() => {
+    onRefreshGuiStatusRef.current = onRefreshGuiStatus
+  }, [onRefreshGuiStatus])
 
   useEffect(() => {
     if (open) setStep(0)
@@ -72,16 +86,15 @@ export function OnboardingModal({
 
   useEffect(() => {
     if (!open || step !== 1) return
-    onRefreshGuiStatus()
-    const handleFocus = () => onRefreshGuiStatus()
+    onRefreshGuiStatusRef.current()
+    const handleFocus = () => onRefreshGuiStatusRef.current()
     window.addEventListener('focus', handleFocus)
     return () => window.removeEventListener('focus', handleFocus)
-  }, [open, step, onRefreshGuiStatus])
+  }, [open, step])
 
   if (!open) return null
 
   const shortcut = platform === 'windows' ? 'Ctrl+Shift+.' : '⌘⇧.'
-  const deviceLabel = platform === 'windows' ? 'This PC' : 'This Mac'
 
   return (
     <div
@@ -97,10 +110,11 @@ export function OnboardingModal({
             <CubePlexMark className="size-5 text-foreground" />
             <div>
               <h2 id="onboarding-title" className="text-sm font-semibold text-foreground">
-                Set up CubePlex Desktop
+                {te(locale, 'onboardingTitle')}
               </h2>
               <p className="text-[11px] text-muted-foreground">
-                Step {step + 1} of {TOTAL_STEPS}
+                {te(locale, 'onboardingStepLabel')} {step + 1} {te(locale, 'onboardingOfLabel')}{' '}
+                {TOTAL_STEPS}
               </p>
             </div>
           </div>
@@ -126,20 +140,19 @@ export function OnboardingModal({
             <div className="space-y-3">
               <div>
                 <h3 className="text-sm font-medium text-foreground">
-                  Authorize local folders (optional)
+                  {te(locale, 'onboardingAuthorizeFoldersTitle')}
                 </h3>
                 <p className="mt-1 leading-relaxed text-muted-foreground">
-                  When you run a turn on{' '}
-                  <span className="font-medium text-foreground">{deviceLabel}</span>, agents can
-                  only read, edit, or execute commands inside folders you explicitly allow. You can
-                  add or remove folders anytime from the right panel.
+                  {platform === 'windows'
+                    ? te(locale, 'onboardingAuthorizeFoldersDescWin')
+                    : te(locale, 'onboardingAuthorizeFoldersDescMac')}
                 </p>
               </div>
 
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-                    Authorized Folders ({bridgeState.roots.length})
+                    {te(locale, 'authorizedFolders')} ({bridgeState.roots.length})
                   </span>
                   <button
                     type="button"
@@ -147,15 +160,13 @@ export function OnboardingModal({
                     className="inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-muted"
                   >
                     <FolderPlus className="size-3.5 text-primary" />
-                    <span>Add Folder</span>
+                    <span>{te(locale, 'addFolder')}</span>
                   </button>
                 </div>
 
                 {bridgeState.roots.length === 0 ? (
                   <div className="rounded-lg border border-dashed border-border bg-muted/20 px-4 py-5 text-center text-muted-foreground">
-                    No folders added yet. Click{' '}
-                    <span className="font-medium text-foreground">Add Folder</span> to grant access
-                    to a project directory, or skip to use Cloud Sandbox first.
+                    {te(locale, 'onboardingNoFoldersDesc')}
                   </div>
                 ) : (
                   <div className="max-h-36 space-y-1.5 overflow-y-auto">
@@ -194,12 +205,14 @@ export function OnboardingModal({
               <div className="flex items-start justify-between gap-2">
                 <div>
                   <h3 className="text-sm font-medium text-foreground">
-                    {platform === 'macos' ? 'macOS System Permissions' : 'System Permissions'}
+                    {platform === 'macos'
+                      ? te(locale, 'onboardingMacosPermissionsTitle')
+                      : te(locale, 'systemPermissions')}
                   </h3>
                   <p className="mt-1 leading-relaxed text-muted-foreground">
                     {platform === 'macos'
-                      ? 'Grant Accessibility and Screen Recording permissions if you want agents to inspect or control desktop apps. Status refreshes automatically when you return.'
-                      : 'CubePlex Desktop uses your standard Windows user session for local execution and optional desktop automation.'}
+                      ? te(locale, 'onboardingMacosPermissionsDesc')
+                      : te(locale, 'onboardingWindowsPermissionsDesc')}
                   </p>
                 </div>
                 <button
@@ -208,7 +221,7 @@ export function OnboardingModal({
                   className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border px-2 py-1 text-[11px] font-medium text-foreground hover:bg-muted"
                 >
                   <RefreshCw className="size-3" />
-                  <span>Refresh</span>
+                  <span>{te(locale, 'refreshStatus')}</span>
                 </button>
               </div>
 
@@ -218,11 +231,16 @@ export function OnboardingModal({
                     <div className="min-w-0 space-y-1">
                       <div className="flex items-center gap-2">
                         <ShieldCheck className="size-4 text-primary" />
-                        <span className="font-medium text-foreground">Accessibility</span>
-                        <PermissionBadge status={bridgeState.gui.permissions.accessibility} />
+                        <span className="font-medium text-foreground">
+                          {te(locale, 'permissionAccessibility')}
+                        </span>
+                        <PermissionBadge
+                          status={bridgeState.gui.permissions.accessibility}
+                          locale={locale}
+                        />
                       </div>
                       <p className="text-[11px] text-muted-foreground">
-                        Allows background UI inspection and clicks without stealing focus.
+                        {te(locale, 'onboardingAccessibilityDesc')}
                       </p>
                     </div>
                     <button
@@ -230,7 +248,7 @@ export function OnboardingModal({
                       onClick={() => onOpenPrivacySettings('accessibility')}
                       className="shrink-0 rounded-md border border-border px-2.5 py-1.5 text-[11px] font-medium text-foreground hover:bg-muted"
                     >
-                      Open Settings
+                      {te(locale, 'openSettings')}
                     </button>
                   </div>
 
@@ -238,11 +256,16 @@ export function OnboardingModal({
                     <div className="min-w-0 space-y-1">
                       <div className="flex items-center gap-2">
                         <ShieldCheck className="size-4 text-primary" />
-                        <span className="font-medium text-foreground">Screen Recording</span>
-                        <PermissionBadge status={bridgeState.gui.permissions.screenRecording} />
+                        <span className="font-medium text-foreground">
+                          {te(locale, 'permissionScreenRecording')}
+                        </span>
+                        <PermissionBadge
+                          status={bridgeState.gui.permissions.screenRecording}
+                          locale={locale}
+                        />
                       </div>
                       <p className="text-[11px] text-muted-foreground">
-                        Allows taking screenshots when visual context is needed for desktop tasks.
+                        {te(locale, 'onboardingScreenRecordingDesc')}
                       </p>
                     </div>
                     <button
@@ -250,7 +273,7 @@ export function OnboardingModal({
                       onClick={() => onOpenPrivacySettings('screen')}
                       className="shrink-0 rounded-md border border-border px-2.5 py-1.5 text-[11px] font-medium text-foreground hover:bg-muted"
                     >
-                      Open Settings
+                      {te(locale, 'openSettings')}
                     </button>
                   </div>
                 </div>
@@ -258,14 +281,17 @@ export function OnboardingModal({
                 <div className="rounded-lg border border-border bg-background p-3.5 text-muted-foreground">
                   <div className="flex items-center gap-2 font-medium text-foreground">
                     <CheckCircle2 className="size-4 text-emerald-500" />
-                    <span>No extra OS privacy toggles required</span>
+                    <span>{te(locale, 'onboardingWindowsNoExtraToggles')}</span>
                   </div>
                   <p className="mt-1 text-[11px]">
-                    GUI automation helper ({' '}
+                    {te(locale, 'onboardingWindowsGuiHint')} (
                     <span className="font-mono">
-                      agent-desktop: {bridgeState.gui.available ? 'ready' : 'not found'}
-                    </span>{' '}
-                    ) can be toggled later in the right panel&apos;s Computer tab.
+                      agent-desktop:{' '}
+                      {bridgeState.gui.available
+                        ? te(locale, 'guiHelperReady')
+                        : te(locale, 'guiHelperNotFound')}
+                    </span>
+                    )
                   </p>
                 </div>
               )}
@@ -276,11 +302,10 @@ export function OnboardingModal({
             <div className="space-y-3">
               <div>
                 <h3 className="text-sm font-medium text-foreground">
-                  Local execution safety &amp; controls
+                  {te(locale, 'onboardingSafetyTitle')}
                 </h3>
                 <p className="mt-1 leading-relaxed text-muted-foreground">
-                  Choose how CubePlex asks for confirmation before modifying local files or running
-                  commands on {deviceLabel}.
+                  {te(locale, 'onboardingSafetyDesc')}
                 </p>
               </div>
 
@@ -289,18 +314,18 @@ export function OnboardingModal({
                   [
                     {
                       id: 'ask',
-                      title: 'Ask every time (Recommended)',
-                      desc: 'Prompt before each local write or shell command.',
+                      title: te(locale, 'approvalAskTitle'),
+                      desc: te(locale, 'approvalAskDesc'),
                     },
                     {
                       id: 'trust_session',
-                      title: 'Trust session (L1 auto-approved)',
-                      desc: 'Auto-approve low-risk edits in authorized folders; still ask for higher risk.',
+                      title: te(locale, 'approvalTrustSessionTitle'),
+                      desc: te(locale, 'approvalTrustSessionDesc'),
                     },
                     {
                       id: 'full_auto',
-                      title: 'Full Auto',
-                      desc: 'Run local actions inside authorized folders without confirmation prompts.',
+                      title: te(locale, 'approvalFullAutoTitle'),
+                      desc: te(locale, 'approvalFullAutoDesc'),
                     },
                   ] as const
                 ).map((opt) => {
@@ -333,11 +358,10 @@ export function OnboardingModal({
               <div className="flex items-center gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-[11px] text-foreground">
                 <OctagonX className="size-4 shrink-0 text-destructive" />
                 <span>
-                  Press{' '}
-                  <kbd className="rounded border border-border bg-background px-1 py-0.5 font-mono text-[10px]">
+                  <kbd className="mr-1.5 rounded border border-border bg-background px-1 py-0.5 font-mono text-[10px]">
                     {shortcut}
-                  </kbd>{' '}
-                  at any time to immediately halt all local agent activity.
+                  </kbd>
+                  {te(locale, 'onboardingKillSwitchHint')}
                 </span>
               </div>
             </div>
@@ -351,7 +375,7 @@ export function OnboardingModal({
             onClick={onComplete}
             className="text-xs text-muted-foreground transition-colors hover:text-foreground"
           >
-            Skip for now
+            {te(locale, 'skipForNow')}
           </button>
 
           <div className="flex items-center gap-2">
@@ -362,7 +386,7 @@ export function OnboardingModal({
                 className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium text-foreground hover:bg-muted"
               >
                 <ArrowLeft className="size-3.5" />
-                <span>Back</span>
+                <span>{te(locale, 'stepBack')}</span>
               </button>
             )}
             {step < TOTAL_STEPS - 1 ? (
@@ -371,7 +395,7 @@ export function OnboardingModal({
                 onClick={() => setStep((s) => Math.min(TOTAL_STEPS - 1, s + 1))}
                 className="inline-flex items-center gap-1 rounded-md bg-primary px-3.5 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90"
               >
-                <span>Next</span>
+                <span>{te(locale, 'stepNext')}</span>
                 <ArrowRight className="size-3.5" />
               </button>
             ) : (
@@ -380,7 +404,7 @@ export function OnboardingModal({
                 onClick={onComplete}
                 className="inline-flex items-center gap-1 rounded-md bg-primary px-3.5 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90"
               >
-                <span>Get Started</span>
+                <span>{te(locale, 'getStarted')}</span>
                 <ArrowRight className="size-3.5" />
               </button>
             )}

@@ -11,13 +11,21 @@ describe('buildContentSecurityPolicy', () => {
   it('allows https and localhost images in packaged mode and meta CSP', () => {
     const csp = buildContentSecurityPolicy(null)
     expect(csp).toContain("img-src 'self' data: blob: https: http://127.0.0.1:* http://localhost:*")
-    expect(csp).toContain("frame-src 'self' blob: data: cubeplex-preview:")
+    expect(csp).toContain(
+      "frame-src 'self' cubeplex-preview: https: http://127.0.0.1:* http://localhost:*",
+    )
+    expect(csp).toContain("media-src 'self' blob: data:")
+    expect(csp).toContain("worker-src 'self' blob:")
+    expect(csp).not.toContain("frame-src 'self' blob:")
 
     const metaCsp = buildMetaContentSecurityPolicy()
     expect(metaCsp).toContain(
       "img-src 'self' data: blob: https: http://127.0.0.1:* http://localhost:*",
     )
-    expect(metaCsp).toContain("frame-src 'self' blob: data: cubeplex-preview:")
+    expect(metaCsp).toContain(
+      "frame-src 'self' cubeplex-preview: https: http://127.0.0.1:* http://localhost:*",
+    )
+    expect(metaCsp).toContain("media-src 'self' blob: data:")
     expect(metaCsp).not.toContain('frame-ancestors')
   })
 

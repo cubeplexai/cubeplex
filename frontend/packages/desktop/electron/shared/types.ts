@@ -89,6 +89,31 @@ export interface LocalApprovalRequest {
   allowTrustL1: boolean
 }
 
+export type DesktopUpdateStatus =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'downloading'
+  | 'downloaded'
+  | 'up_to_date'
+  | 'error'
+  | 'unsupported'
+
+export interface DesktopUpdateState {
+  status: DesktopUpdateStatus
+  currentVersion: string
+  availableVersion?: string | null
+  progress?: number | null
+  error?: string | null
+  deferredForActiveRun?: boolean
+}
+
+export interface DesktopNotificationRequest {
+  kind: 'hitl_approval' | 'local_approval' | 'run_completed' | 'run_failed'
+  title: string
+  body: string
+}
+
 export interface CubeplexDesktopBridge {
   profiles: {
     list(): Promise<{ profiles: ServerProfile[]; activeProfileId: string }>
@@ -124,6 +149,7 @@ export interface CubeplexDesktopBridge {
   }
   preview?: {
     registerHtml(html: string): Promise<string>
+    registerPdf?(bytes: Uint8Array): Promise<string>
   }
   settings: {
     get(): Promise<DesktopSettings>
@@ -132,6 +158,24 @@ export interface CubeplexDesktopBridge {
   shell: {
     openExternal(url: string): Promise<void>
     revealInFileManager(targetPath: string): Promise<void>
+    openInTerminal?(targetPath: string): Promise<void>
+  }
+  notifications?: {
+    notify(payload: DesktopNotificationRequest): Promise<void>
+  }
+  updater?: {
+    getState(): Promise<DesktopUpdateState>
+    checkForUpdates(): Promise<DesktopUpdateState>
+    downloadUpdate(): Promise<DesktopUpdateState>
+    quitAndInstall(opts: {
+      hasActiveRuns: boolean
+    }): Promise<{ installed: boolean; deferred: boolean }>
+    notifyActiveRunsIdle?(): Promise<void>
+    onStateChanged(cb: (state: DesktopUpdateState) => void): () => void
+  }
+  killBar?: {
+    show(actionText: string): Promise<void>
+    hide(): Promise<void>
   }
   platform: DesktopPlatform
   appVersion: string

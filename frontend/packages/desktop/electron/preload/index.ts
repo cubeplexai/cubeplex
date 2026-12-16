@@ -4,7 +4,9 @@ import type {
   BridgeStateSnapshot,
   CubeplexDesktopBridge,
   DesktopApprovalMode,
+  DesktopNotificationRequest,
   DesktopSettings,
+  DesktopUpdateState,
   LocalApprovalDecision,
   LocalApprovalRequest,
 } from '../shared/types'
@@ -75,6 +77,7 @@ const bridge: CubeplexDesktopBridge = {
   },
   preview: {
     registerHtml: (html: string) => ipcRenderer.invoke('cubeplex:preview:register-html', html),
+    registerPdf: (bytes: Uint8Array) => ipcRenderer.invoke('cubeplex:preview:register-pdf', bytes),
   },
   settings: {
     get: () => ipcRenderer.invoke('cubeplex:settings:get'),
@@ -85,9 +88,34 @@ const bridge: CubeplexDesktopBridge = {
     openExternal: (url: string) => ipcRenderer.invoke('cubeplex:shell:open-external', url),
     revealInFileManager: (targetPath: string) =>
       ipcRenderer.invoke('cubeplex:shell:reveal-in-file-manager', targetPath),
+    openInTerminal: (targetPath: string) =>
+      ipcRenderer.invoke('cubeplex:shell:open-in-terminal', targetPath),
+  },
+  notifications: {
+    notify: (payload: DesktopNotificationRequest) =>
+      ipcRenderer.invoke('cubeplex:notifications:notify', payload),
+  },
+  updater: {
+    getState: () => ipcRenderer.invoke('cubeplex:updater:get-state'),
+    checkForUpdates: () => ipcRenderer.invoke('cubeplex:updater:check'),
+    downloadUpdate: () => ipcRenderer.invoke('cubeplex:updater:download'),
+    quitAndInstall: (opts: { hasActiveRuns: boolean }) =>
+      ipcRenderer.invoke('cubeplex:updater:quit-and-install', opts),
+    notifyActiveRunsIdle: () => ipcRenderer.invoke('cubeplex:updater:notify-idle'),
+    onStateChanged: (cb: (state: DesktopUpdateState) => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, state: DesktopUpdateState) => cb(state)
+      ipcRenderer.on('cubeplex:updater-changed', listener)
+      return () => {
+        ipcRenderer.removeListener('cubeplex:updater-changed', listener)
+      }
+    },
+  },
+  killBar: {
+    show: (actionText: string) => ipcRenderer.invoke('cubeplex:killbar:show', actionText),
+    hide: () => ipcRenderer.invoke('cubeplex:killbar:hide'),
   },
   platform: process.platform === 'win32' ? 'windows' : 'macos',
-  appVersion: '0.11.0',
+  appVersion: (ipcRenderer.sendSync('cubeplex:app:get-version') as string | undefined) || '0.11.0',
 }
 
 contextBridge.exposeInMainWorld('cubeplexDesktop', bridge)

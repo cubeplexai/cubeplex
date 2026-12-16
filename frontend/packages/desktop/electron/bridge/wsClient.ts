@@ -24,6 +24,7 @@ interface BridgeWsClientOptions {
   refreshAccessToken: () => Promise<boolean>
   onStatusChanged?: (status: BridgeConnectionStatus) => void
   onCancel?: (all: boolean) => void
+  onRpcActivityChanged?: (info: { inFlightCount: number; activeAction: string | null }) => void
 }
 
 const INITIAL_BACKOFF_MS = 1_000
@@ -41,7 +42,7 @@ export class BridgeWsClient {
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null
   private backoffMs = INITIAL_BACKOFF_MS
   private activeRunIds = new Map<string, number>()
-  private inFlightRequestIds = new Set<string>()
+  private inFlightRequestIds = new Map<string, string>()
 
   constructor(opts: BridgeWsClientOptions) {
     this.opts = opts
@@ -73,7 +74,10 @@ export class BridgeWsClient {
     this.opts.shellRunner.killAll()
     this.opts.guiAdapter?.killAll()
     this.activeRunIds.clear()
-    this.inFlightRequestIds.clear()
+    if (this.inFlightRequestIds.size > 0) {
+      this.inFlightRequestIds.clear()
+      this.opts.onRpcActivityChanged?.({ inFlightCount: 0, activeAction: null })
+    }
     this.opts.onCancel?.(true)
     if (this.ws) {
       const old = this.ws
@@ -252,7 +256,10 @@ export class BridgeWsClient {
       this.opts.guiAdapter?.killAll()
       this.opts.onCancel?.(true)
       this.activeRunIds.clear()
-      this.inFlightRequestIds.clear()
+      if (this.inFlightRequestIds.size > 0) {
+        this.inFlightRequestIds.clear()
+        this.opts.onRpcActivityChanged?.({ inFlightCount: 0, activeAction: null })
+      }
       this.setStatus('disconnected')
       if (this.stopped || myGen !== this.connectGen) return
       // Permanent revocation/mismatch or superseded connection stops auto-reconnect.
@@ -301,7 +308,12 @@ export class BridgeWsClient {
       })
       return
     }
-    this.inFlightRequestIds.add(requestId)
+    const actionLabel = `${namespace}.${method}`
+    this.inFlightRequestIds.set(requestId, actionLabel)
+    this.opts.onRpcActivityChanged?.({
+      inFlightCount: this.inFlightRequestIds.size,
+      activeAction: actionLabel,
+    })
     if (runId) {
       this.activeRunIds.set(runId, (this.activeRunIds.get(runId) ?? 0) + 1)
     }
@@ -345,6 +357,11 @@ export class BridgeWsClient {
       })
     } finally {
       this.inFlightRequestIds.delete(requestId)
+      const remaining = Array.from(this.inFlightRequestIds.values())
+      this.opts.onRpcActivityChanged?.({
+        inFlightCount: remaining.length,
+        activeAction: remaining.length > 0 ? remaining[remaining.length - 1] : null,
+      })
       if (runId) {
         const nextCount = (this.activeRunIds.get(runId) ?? 1) - 1
         if (nextCount <= 0) {

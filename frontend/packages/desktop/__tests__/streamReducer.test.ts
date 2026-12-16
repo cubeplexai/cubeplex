@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { AgentEvent, Message } from '@cubeplex/core'
 import {
+  applyInjectedMessageToMessages,
   applyStreamEvent,
   extractStreamEffects,
   isActiveRunReconnectable,
@@ -194,5 +195,69 @@ describe('streamReducer', () => {
     expect(msgs[0].content).toHaveLength(1)
     msgs = applyStreamEvent(msgs, 'a1', ev('error', { message: 'boom' })).messages
     expect(msgs[0].content).toHaveLength(0)
+  })
+
+  it('commits assistant bubble and rotates assistant ID on injected_message', () => {
+    let msgs: Message[] = []
+    msgs = applyStreamEvent(msgs, 'a1', ev('text_delta', { content: 'Before steer' })).messages
+    msgs = applyInjectedMessageToMessages(
+      msgs,
+      'a1',
+      'a2',
+      ev('injected_message' as AgentEvent['type'], {
+        steer_id: 's-1',
+        content: 'Focus on tests',
+        sender_user_id: 'u-1',
+        sender_display_name: 'Alice',
+      }),
+      1000,
+    )
+    expect(msgs).toHaveLength(3)
+    expect(msgs[0].id).toBe('a1')
+    expect(msgs[1].role).toBe('user')
+    expect(msgs[1].metadata?.sender_display_name).toBe('Alice')
+    expect(msgs[2].id).toBe('a2')
+    msgs = applyStreamEvent(msgs, 'a2', ev('text_delta', { content: 'After steer' })).messages
+    expect(msgs[2].content[0]).toEqual({ type: 'text', text: 'After steer' })
+  })
+
+  it('deduplicates background notices by notice_id and handles empty steer_id', () => {
+    let msgs: Message[] = [
+      {
+        id: 'existing-1',
+        role: 'user',
+        content: [{ type: 'text', text: 'Task 1 done' }],
+        timestamp: 1000,
+        metadata: { notice_id: 'n-1' },
+      },
+    ]
+    // Replay of already-hydrated notice_id should be ignored
+    msgs = applyInjectedMessageToMessages(
+      msgs,
+      'a1',
+      'a2',
+      ev('injected_message' as AgentEvent['type'], {
+        steer_id: '',
+        notice_id: 'n-1',
+        content: 'Task 1 done',
+      }),
+      2000,
+    )
+    expect(msgs).toHaveLength(1)
+
+    // New notice with empty steer_id should use notice_id (not collapse to 'injected-')
+    msgs = applyInjectedMessageToMessages(
+      msgs,
+      'a1',
+      'a2',
+      ev('injected_message' as AgentEvent['type'], {
+        steer_id: '',
+        notice_id: 'n-2',
+        content: 'Task 2 done',
+      }),
+      3000,
+    )
+    expect(msgs).toHaveLength(3)
+    expect(msgs[1].id).toBe('injected-n-2')
   })
 })

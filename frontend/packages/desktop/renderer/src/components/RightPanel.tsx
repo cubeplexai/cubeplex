@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   FolderOpen,
   FolderPlus,
@@ -8,16 +8,22 @@ import {
   Play,
   RefreshCw,
   ShieldCheck,
+  Terminal,
   Trash2,
-  ExternalLink,
   Unplug,
   X,
 } from 'lucide-react'
-import type { ApiClient, ExecutionTargetType } from '@cubeplex/core'
+import type { ApiClient, BackgroundTask, ExecutionTargetType, Message } from '@cubeplex/core'
 import type { BridgeStateSnapshot, DesktopLocale, DesktopPlatform } from '@shared/types'
+import { t } from '../lib/i18n'
+import { te } from '../lib/i18nExtended'
+import { extractTaskFileChanges } from '../lib/taskFileChanges'
 import { ArtifactsPanel } from './ArtifactsPanel'
+import { BackgroundTasksPanel } from './BackgroundTasksPanel'
+import { CloudSandboxPanel } from './CloudSandboxPanel'
+import { LocalTaskChangesPanel } from './LocalTaskChangesPanel'
 
-export type RightPanelTab = 'environment' | 'artifacts'
+export type RightPanelTab = 'environment' | 'artifacts' | 'tasks'
 
 interface RightPanelProps {
   tab: RightPanelTab
@@ -26,9 +32,12 @@ interface RightPanelProps {
   executionTarget: ExecutionTargetType
   deviceId: string | null
   bridgeState: BridgeStateSnapshot
+  messages?: Message[]
+  workspaceId?: string | null
   onAddRoot: () => void
   onRemoveRoot: (rootId: string) => void
   onRevealPath: (targetPath: string) => void
+  onOpenTerminal?: (targetPath: string) => void
   onTriggerKillSwitch: () => void
   onResumeKillSwitch: () => void
   onDisconnectBrowserTab: (tabId: string) => void
@@ -41,9 +50,15 @@ interface RightPanelProps {
   baseUrl: string
   conversationId: string | null
   artifactsRefreshKey: number
+  selectedArtifactId?: string | null
+  backgroundTasksCount?: number
+  onBackgroundTasksChanged?: (tasks: BackgroundTask[]) => void
   locale?: DesktopLocale
   onOpenExternalUrl: (url: string) => void
 }
+
+const MIN_PANEL_WIDTH = 280
+const MAX_PANEL_WIDTH = 640
 
 export function RightPanel({
   tab,
@@ -52,9 +67,12 @@ export function RightPanel({
   executionTarget,
   deviceId,
   bridgeState,
+  messages = [],
+  workspaceId = null,
   onAddRoot,
   onRemoveRoot,
   onRevealPath,
+  onOpenTerminal,
   onTriggerKillSwitch,
   onResumeKillSwitch,
   onDisconnectBrowserTab,
@@ -67,56 +85,182 @@ export function RightPanel({
   baseUrl,
   conversationId,
   artifactsRefreshKey,
+  selectedArtifactId = null,
+  backgroundTasksCount = 0,
+  onBackgroundTasksChanged,
   locale = 'en',
   onOpenExternalUrl,
 }: RightPanelProps) {
   const [envSubTab, setEnvSubTab] = useState<'files' | 'browser' | 'computer'>('files')
+  const [panelWidth, setPanelWidth] = useState<number>(360)
+  const draggingRef = useRef(false)
+
+  useEffect(() => {
+    const onMouseMove = (e: MouseEvent) => {
+      if (!draggingRef.current) return
+      const next = Math.min(
+        MAX_PANEL_WIDTH,
+        Math.max(MIN_PANEL_WIDTH, window.innerWidth - e.clientX),
+      )
+      setPanelWidth(next)
+    }
+    const onMouseUp = () => {
+      if (!draggingRef.current) return
+      draggingRef.current = false
+      document.body.style.cursor = ''
+      document.body.style.userSelect = ''
+    }
+    window.addEventListener('mousemove', onMouseMove)
+    window.addEventListener('mouseup', onMouseUp)
+    return () => {
+      window.removeEventListener('mousemove', onMouseMove)
+      window.removeEventListener('mouseup', onMouseUp)
+    }
+  }, [])
+
+  const taskFileChanges = useMemo(() => {
+    const allChanges = extractTaskFileChanges(messages)
+    const rootPaths = bridgeState.roots.map((r) => r.path.replace(/[\\/]+$/, ''))
+    const caseInsensitive = platform === 'macos' || platform === 'windows'
+    const norm = (p: string) => (caseInsensitive ? p.toLowerCase() : p)
+    const hasWorkspaceRoot = rootPaths.some((r) => norm(r) === '/workspace')
+    const isAbs = (p: string) => p.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(p)
+    const sep = platform === 'windows' ? '\\' : '/'
+    const normalizeResolved = (raw: string): string => {
+      const parts = raw.replace(/\\/g, '/').split('/')
+      const stack: string[] = []
+      const hasLeadingSlash = raw.startsWith('/')
+      for (const seg of parts) {
+        if (!seg || seg === '.') continue
+        if (seg === '..') {
+          if (stack.length > 0 && !(stack.length === 1 && /^[a-zA-Z]:$/.test(stack[0]))) {
+            stack.pop()
+          }
+        } else {
+          stack.push(seg)
+        }
+      }
+      const joined = stack.join(sep)
+      return hasLeadingSlash ? `${sep}${joined}` : joined
+    }
+    const isWithinRoots = (candidate: string): boolean => {
+      if (rootPaths.length === 0) return true
+      const nc = norm(candidate)
+      return rootPaths.some((root) => {
+        const nr = norm(normalizeResolved(root))
+        return nc === nr || nc.startsWith(`${nr}${sep}`)
+      })
+    }
+
+    const seen = new Set<string>()
+    const result = []
+    for (const item of allChanges) {
+      const p = item.path
+      if (!hasWorkspaceRoot && (p === '/workspace' || p.startsWith('/workspace/'))) {
+        continue
+      }
+      let resolvedPath: string
+      if (isAbs(p)) {
+        resolvedPath = normalizeResolved(p)
+      } else if (rootPaths.length > 0) {
+        resolvedPath = normalizeResolved(`${rootPaths[0]}/${p}`)
+      } else {
+        continue
+      }
+      if (!isWithinRoots(resolvedPath)) continue
+      const key = norm(resolvedPath)
+      if (seen.has(key)) continue
+      seen.add(key)
+      result.push(resolvedPath === item.path ? item : { ...item, path: resolvedPath })
+    }
+    return result
+  }, [messages, bridgeState.roots, platform])
+
   const statusColor =
     bridgeState.status === 'connected'
-      ? 'bg-emerald-500'
+      ? 'bg-success-solid'
       : bridgeState.status === 'connecting'
-        ? 'bg-amber-500'
+        ? 'bg-warning-solid'
         : 'bg-muted-foreground'
+
+  const statusLabel =
+    bridgeState.status === 'connected'
+      ? te(locale, 'statusConnected')
+      : bridgeState.status === 'connecting'
+        ? te(locale, 'statusConnecting')
+        : te(locale, 'statusDisconnected')
+
+  const envLabel =
+    executionTarget === 'desktop_device'
+      ? platform === 'windows'
+        ? te(locale, 'thisPc')
+        : te(locale, 'thisMac')
+      : te(locale, 'cloudSandbox')
 
   return (
     <aside
-      className={`flex shrink-0 flex-col border-l border-border bg-sidebar transition-[width] ${
-        tab === 'artifacts' ? 'w-[380px]' : 'w-[320px]'
-      }`}
+      style={{ width: `${panelWidth}px` }}
+      className="relative flex shrink-0 flex-col border-l border-border bg-sidebar"
     >
+      {/* Left-edge drag resize handle */}
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize panel"
+        onMouseDown={(e) => {
+          e.preventDefault()
+          draggingRef.current = true
+          document.body.style.cursor = 'col-resize'
+          document.body.style.userSelect = 'none'
+        }}
+        className="absolute bottom-0 left-0 top-0 z-20 w-1 cursor-col-resize transition-colors hover:bg-primary/40"
+      />
+
       <div className="flex h-11 shrink-0 items-center justify-between border-b border-border px-3">
         <div className="flex items-center gap-1">
           <button
             type="button"
             onClick={() => onChangeTab('environment')}
-            className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+            className={`rounded-md px-2 py-1 text-xs font-medium transition-colors ${
               tab === 'environment'
                 ? 'bg-muted text-foreground'
                 : 'text-muted-foreground hover:text-foreground'
             }`}
           >
-            {executionTarget === 'desktop_device'
-              ? platform === 'windows'
-                ? 'This PC'
-                : 'This Mac'
-              : 'Cloud Sandbox'}
+            {envLabel}
           </button>
           <button
             type="button"
             onClick={() => onChangeTab('artifacts')}
-            className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+            className={`rounded-md px-2 py-1 text-xs font-medium transition-colors ${
               tab === 'artifacts'
                 ? 'bg-muted text-foreground'
                 : 'text-muted-foreground hover:text-foreground'
             }`}
           >
-            Artifacts
+            {t(locale, 'artifacts')}
+          </button>
+          <button
+            type="button"
+            onClick={() => onChangeTab('tasks')}
+            className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-colors ${
+              tab === 'tasks'
+                ? 'bg-muted text-foreground'
+                : 'text-muted-foreground hover:text-foreground'
+            }`}
+          >
+            <span>{te(locale, 'backgroundTasks')}</span>
+            {backgroundTasksCount > 0 && (
+              <span className="rounded-full bg-primary/15 px-1.5 font-mono text-[10px] text-primary">
+                {backgroundTasksCount}
+              </span>
+            )}
           </button>
         </div>
         <button
           type="button"
           onClick={onClose}
-          aria-label="Close panel"
+          aria-label={te(locale, 'closePanel')}
           className="grid size-7 place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
         >
           <X className="size-4" />
@@ -124,21 +268,48 @@ export function RightPanel({
       </div>
 
       <div className="flex-1 overflow-y-auto p-4 text-xs">
-        {tab === 'environment' ? (
+        {tab === 'tasks' ? (
+          <BackgroundTasksPanel
+            apiClient={apiClient}
+            conversationId={conversationId}
+            refreshKey={artifactsRefreshKey}
+            locale={locale}
+            onTasksChanged={onBackgroundTasksChanged}
+          />
+        ) : tab === 'artifacts' ? (
+          <ArtifactsPanel
+            key={conversationId ?? 'none'}
+            apiClient={apiClient}
+            baseUrl={baseUrl}
+            conversationId={conversationId}
+            refreshKey={artifactsRefreshKey}
+            selectedArtifactId={selectedArtifactId}
+            locale={locale}
+            onOpenExternalUrl={onOpenExternalUrl}
+          />
+        ) : executionTarget === 'cloud_sandbox' ? (
+          <CloudSandboxPanel
+            apiClient={apiClient}
+            baseUrl={baseUrl}
+            workspaceId={workspaceId}
+            conversationId={conversationId}
+            refreshKey={artifactsRefreshKey}
+            locale={locale}
+            onOpenExternalUrl={onOpenExternalUrl}
+          />
+        ) : (
           <div className="space-y-4">
             {/* Local Bridge connection + Emergency Kill Switch */}
             <div className="space-y-2.5 rounded-md border border-border bg-card p-3">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2 font-medium text-foreground">
                   <span className={`size-2 rounded-full ${statusColor}`} />
-                  <span>Local Bridge</span>
+                  <span>{te(locale, 'localBridge')}</span>
                 </div>
-                <span className="font-mono text-[11px] capitalize text-muted-foreground">
-                  {bridgeState.status}
-                </span>
+                <span className="font-mono text-[11px] text-muted-foreground">{statusLabel}</span>
               </div>
               <div className="truncate font-mono text-[11px] text-muted-foreground">
-                Device: {deviceId ?? 'unpaired'}
+                {te(locale, 'deviceLabel')}: {deviceId ?? te(locale, 'deviceUnpaired')}
               </div>
               {bridgeState.killSwitchActive ? (
                 <button
@@ -147,7 +318,7 @@ export function RightPanel({
                   className="flex w-full items-center justify-center gap-1.5 rounded-md bg-primary px-2.5 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90"
                 >
                   <Play className="size-3.5" />
-                  <span>Resume Local Access</span>
+                  <span>{te(locale, 'resumeLocalAccess')}</span>
                 </button>
               ) : (
                 <button
@@ -156,7 +327,10 @@ export function RightPanel({
                   className="flex w-full items-center justify-center gap-1.5 rounded-md border border-destructive/40 bg-destructive/5 px-2.5 py-1.5 text-xs font-medium text-destructive hover:bg-destructive/10"
                 >
                   <OctagonX className="size-3.5" />
-                  <span>Emergency Stop ({platform === 'windows' ? 'Ctrl+Shift+.' : '⌘⇧.'})</span>
+                  <span>
+                    {te(locale, 'emergencyStop')} ({platform === 'windows' ? 'Ctrl+Shift+.' : '⌘⇧.'}
+                    )
+                  </span>
                 </button>
               )}
             </div>
@@ -172,7 +346,7 @@ export function RightPanel({
                     : 'text-muted-foreground hover:text-foreground'
                 }`}
               >
-                Files
+                {te(locale, 'envTabFiles')}
               </button>
               <button
                 type="button"
@@ -183,7 +357,7 @@ export function RightPanel({
                     : 'text-muted-foreground hover:text-foreground'
                 }`}
               >
-                Browser ({bridgeState.browser.authorizedTabs.length})
+                {te(locale, 'envTabBrowser')} ({bridgeState.browser.authorizedTabs.length})
               </button>
               <button
                 type="button"
@@ -194,7 +368,7 @@ export function RightPanel({
                     : 'text-muted-foreground hover:text-foreground'
                 }`}
               >
-                Computer
+                {te(locale, 'envTabComputer')}
               </button>
             </div>
 
@@ -204,7 +378,7 @@ export function RightPanel({
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-1.5 font-medium text-foreground">
                       <Monitor className="size-3.5" />
-                      <span>Desktop GUI Control</span>
+                      <span>{te(locale, 'desktopGuiControl')}</span>
                     </div>
                     <button
                       type="button"
@@ -217,16 +391,18 @@ export function RightPanel({
                           : 'border border-border bg-muted text-foreground hover:bg-muted/80'
                       }`}
                     >
-                      {bridgeState.gui.enabled ? 'Enabled' : 'Disabled'}
+                      {bridgeState.gui.enabled ? te(locale, 'enabled') : te(locale, 'disabled')}
                     </button>
                   </div>
                   <p className="text-[11px] leading-relaxed text-muted-foreground">
-                    Uses background accessibility automation by default without stealing your mouse
-                    cursor or window focus.
+                    {te(locale, 'desktopGuiDesc')}
                   </p>
                   <div className="flex items-center justify-between border-t border-border pt-2">
                     <span className="font-mono text-[11px] text-muted-foreground">
-                      agent-desktop: {bridgeState.gui.available ? 'ready' : 'not found'}
+                      agent-desktop:{' '}
+                      {bridgeState.gui.available
+                        ? te(locale, 'guiHelperReady')
+                        : te(locale, 'guiHelperNotFound')}
                     </span>
                     <button
                       type="button"
@@ -234,7 +410,7 @@ export function RightPanel({
                       className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline"
                     >
                       <RefreshCw className="size-3" />
-                      <span>Refresh</span>
+                      <span>{te(locale, 'refreshStatus')}</span>
                     </button>
                   </div>
                 </div>
@@ -243,11 +419,13 @@ export function RightPanel({
                   <div className="space-y-2 rounded-md border border-border bg-card p-3">
                     <div className="flex items-center gap-1.5 font-medium text-foreground">
                       <ShieldCheck className="size-3.5" />
-                      <span>macOS Permissions</span>
+                      <span>{te(locale, 'macosPermissions')}</span>
                     </div>
                     <div className="flex items-center justify-between">
                       <div>
-                        <div className="font-medium text-foreground">Accessibility</div>
+                        <div className="font-medium text-foreground">
+                          {te(locale, 'permissionAccessibility')}
+                        </div>
                         <div className="font-mono text-[10px] text-muted-foreground">
                           {bridgeState.gui.permissions.accessibility}
                         </div>
@@ -257,12 +435,14 @@ export function RightPanel({
                         onClick={() => onOpenPrivacySettings('accessibility')}
                         className="rounded-md border border-border px-2 py-1 text-[11px] hover:bg-muted"
                       >
-                        Open Settings
+                        {te(locale, 'openSettings')}
                       </button>
                     </div>
                     <div className="flex items-center justify-between">
                       <div>
-                        <div className="font-medium text-foreground">Screen Recording</div>
+                        <div className="font-medium text-foreground">
+                          {te(locale, 'permissionScreenRecording')}
+                        </div>
                         <div className="font-mono text-[10px] text-muted-foreground">
                           {bridgeState.gui.permissions.screenRecording}
                         </div>
@@ -272,7 +452,7 @@ export function RightPanel({
                         onClick={() => onOpenPrivacySettings('screen')}
                         className="rounded-md border border-border px-2 py-1 text-[11px] hover:bg-muted"
                       >
-                        Open Settings
+                        {te(locale, 'openSettings')}
                       </button>
                     </div>
                   </div>
@@ -282,16 +462,21 @@ export function RightPanel({
               <div className="space-y-3">
                 <div className="space-y-1.5 rounded-md border border-border bg-card p-3">
                   <div className="flex items-center justify-between">
-                    <span className="font-medium text-foreground">Extension Relay</span>
+                    <span className="font-medium text-foreground">
+                      {te(locale, 'extensionRelay')}
+                    </span>
                     <span className="font-mono text-[11px] text-muted-foreground">
-                      {bridgeState.browser.connected ? 'connected' : 'waiting'}
+                      {bridgeState.browser.connected
+                        ? te(locale, 'statusConnected')
+                        : te(locale, 'relayWaiting')}
                     </span>
                   </div>
                   <div className="font-mono text-[11px] text-muted-foreground">
-                    Port: {bridgeState.browser.relayPort ?? 'starting…'}
+                    {te(locale, 'relayPort')}:{' '}
+                    {bridgeState.browser.relayPort ?? te(locale, 'relayStarting')}
                   </div>
                   <div className="truncate font-mono text-[10px] text-muted-foreground">
-                    Token: {bridgeState.browser.pairingToken}
+                    {te(locale, 'relayToken')}: {bridgeState.browser.pairingToken}
                   </div>
                   {bridgeState.browser.authorizedTabs.length > 0 && (
                     <button
@@ -300,41 +485,40 @@ export function RightPanel({
                       className="mt-1 flex w-full items-center justify-center gap-1.5 rounded-md border border-border px-2 py-1 text-xs text-destructive hover:bg-muted"
                     >
                       <Unplug className="size-3.5" />
-                      <span>Disconnect All Tabs</span>
+                      <span>{te(locale, 'disconnectAllTabs')}</span>
                     </button>
                   )}
                 </div>
 
                 <div className="space-y-1.5">
                   <div className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-                    Authorized Tabs
+                    {te(locale, 'authorizedTabs')}
                   </div>
                   {bridgeState.browser.authorizedTabs.length === 0 ? (
                     <p className="rounded-md border border-dashed border-border px-3 py-3 text-muted-foreground">
-                      No browser tabs authorized. Pair the CubePlex Browser Relay extension and
-                      approve a tab to let agents inspect or interact with it.
+                      {te(locale, 'noBrowserTabsAuthorized')}
                     </p>
                   ) : (
-                    bridgeState.browser.authorizedTabs.map((t) => (
+                    bridgeState.browser.authorizedTabs.map((item) => (
                       <div
-                        key={t.tabId}
+                        key={item.tabId}
                         className="flex items-center justify-between gap-2 rounded-md border border-border bg-card px-2.5 py-2"
                       >
                         <div className="flex min-w-0 flex-1 items-center gap-2">
                           <Globe className="size-3.5 shrink-0 text-muted-foreground" />
                           <div className="min-w-0">
                             <div className="truncate font-medium text-foreground">
-                              {t.title || t.url}
+                              {item.title || item.url}
                             </div>
                             <div className="truncate font-mono text-[10px] text-muted-foreground">
-                              {t.url}
+                              {item.url}
                             </div>
                           </div>
                         </div>
                         <button
                           type="button"
-                          onClick={() => onDisconnectBrowserTab(t.tabId)}
-                          aria-label={`Disconnect ${t.title || t.tabId}`}
+                          onClick={() => onDisconnectBrowserTab(item.tabId)}
+                          aria-label={`${te(locale, 'disconnect')} ${item.title || item.tabId}`}
                           className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-destructive"
                         >
                           <Unplug className="size-3.5" />
@@ -346,39 +530,20 @@ export function RightPanel({
               </div>
             ) : (
               <>
-                {/* Changed in this task (prioritized above Authorized Folders per spec) */}
-                <div className="space-y-1.5">
-                  <div className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-                    Changed in this task
-                  </div>
-                  {bridgeState.changedFiles.length === 0 ? (
-                    <p className="rounded-md border border-border px-3 py-2 text-muted-foreground">
-                      No local files modified yet.
-                    </p>
-                  ) : (
-                    <div className="space-y-1">
-                      {bridgeState.changedFiles.slice(0, 10).map((f) => (
-                        <button
-                          key={f.path}
-                          type="button"
-                          onClick={() => onRevealPath(f.path)}
-                          className="flex w-full items-center justify-between gap-2 rounded-md border border-border bg-card px-2.5 py-1.5 text-left hover:bg-muted"
-                        >
-                          <span className="truncate font-mono text-[11px] text-foreground">
-                            {f.path}
-                          </span>
-                          <ExternalLink className="size-3 shrink-0 text-muted-foreground" />
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
+                <LocalTaskChangesPanel
+                  changes={taskFileChanges}
+                  fallbackPaths={bridgeState.changedFiles.map((f) => f.path)}
+                  platform={platform}
+                  locale={locale}
+                  onRevealPath={onRevealPath}
+                  onOpenTerminal={onOpenTerminal}
+                />
 
                 {/* Authorized Folders */}
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between">
                     <span className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-                      Authorized Folders
+                      {te(locale, 'authorizedFolders')}
                     </span>
                     <button
                       type="button"
@@ -386,20 +551,19 @@ export function RightPanel({
                       className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
                     >
                       <FolderPlus className="size-3.5" />
-                      <span>Add Folder</span>
+                      <span>{te(locale, 'addFolder')}</span>
                     </button>
                   </div>
                   {bridgeState.roots.length === 0 ? (
                     <p className="rounded-md border border-dashed border-border px-3 py-3 text-muted-foreground">
-                      No folders authorized yet. Add a folder to let agents read, edit, and run
-                      commands inside it.
+                      {te(locale, 'noFoldersAuthorizedDesc')}
                     </p>
                   ) : (
                     <div className="space-y-1.5">
                       {bridgeState.roots.map((root) => (
                         <div
                           key={root.id}
-                          className="flex items-center justify-between gap-2 rounded-md border border-border bg-card px-2.5 py-2"
+                          className="flex items-center justify-between gap-1.5 rounded-md border border-border bg-card px-2.5 py-2"
                         >
                           <button
                             type="button"
@@ -416,10 +580,21 @@ export function RightPanel({
                               </div>
                             </div>
                           </button>
+                          {onOpenTerminal && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenTerminal(root.path)}
+                              title={te(locale, 'openInTerminal')}
+                              aria-label={`${te(locale, 'openInTerminal')} ${root.label}`}
+                              className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
+                            >
+                              <Terminal className="size-3.5" />
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => onRemoveRoot(root.id)}
-                            aria-label={`Remove ${root.label}`}
+                            aria-label={`${te(locale, 'removeItem')} ${root.label}`}
                             className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-destructive"
                           >
                             <Trash2 className="size-3.5" />
@@ -432,16 +607,6 @@ export function RightPanel({
               </>
             )}
           </div>
-        ) : (
-          <ArtifactsPanel
-            key={conversationId ?? 'none'}
-            apiClient={apiClient}
-            baseUrl={baseUrl}
-            conversationId={conversationId}
-            refreshKey={artifactsRefreshKey}
-            locale={locale}
-            onOpenExternalUrl={onOpenExternalUrl}
-          />
         )}
       </div>
     </aside>

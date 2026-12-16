@@ -212,8 +212,9 @@ function updateAssistant(
   const { list, index } = ensureAssistantMessage(messages, assistantId, now, runId)
   const target = list[index]
   if (target.role !== 'assistant') return list
+  const stamped = runId && !target.run_id ? { ...target, run_id: runId } : target
   const next = list.slice()
-  next[index] = updater(target)
+  next[index] = updater(stamped)
   return next
 }
 
@@ -388,6 +389,93 @@ export function applyStreamEventToMessages(
   }
 
   return messages
+}
+
+/**
+ * Commit the current assistant bubble on an `injected_message` SSE event,
+ * insert the injected user/system message (preserving sender & background-task
+ * metadata), and open a fresh assistant placeholder with `nextAssistantId`.
+ */
+export function applyInjectedMessageToMessages(
+  messages: Message[],
+  currentAssistantId: string,
+  nextAssistantId: string,
+  event: AgentEvent,
+  now: number,
+): Message[] {
+  const data = (event.data ?? {}) as Record<string, unknown>
+  const runId = event.run_id
+  const text =
+    typeof data.content === 'string' ? data.content : typeof data.text === 'string' ? data.text : ''
+
+  // Finalize current assistant bubble; drop it if it never produced content.
+  const finalized: Message[] = []
+  for (const m of messages) {
+    if (m.id === currentAssistantId && m.role === 'assistant') {
+      const cleaned = finalizeOpenThinking(
+        m.content.filter((b) => b.type !== 'tool_call_streaming'),
+        now,
+      )
+      if (cleaned.length > 0) {
+        finalized.push({ ...m, content: cleaned })
+      }
+    } else {
+      finalized.push(m)
+    }
+  }
+
+  const steerId = typeof data.steer_id === 'string' && data.steer_id ? data.steer_id : null
+  const noticeId = typeof data.notice_id === 'string' && data.notice_id ? data.notice_id : null
+  const dedupNoticeId = noticeId ?? steerId
+  const messageId =
+    typeof data.message_id === 'string' && data.message_id
+      ? data.message_id
+      : `injected-${steerId ?? noticeId ?? now}`
+
+  // Deduplicate if this injected message or background-task notice was already hydrated.
+  const alreadyPresent = messages.some((m) => {
+    if (m.id === messageId) return true
+    if (m.role === 'user') {
+      const meta = m.metadata as Record<string, unknown> | undefined
+      if (steerId && meta?.steer_id === steerId) return true
+      if (dedupNoticeId && meta?.notice_id === dedupNoticeId) return true
+    }
+    return false
+  })
+  if (alreadyPresent) return messages
+
+  const metadata: Record<string, unknown> = {}
+  if (steerId) metadata.steer_id = steerId
+  if (noticeId) metadata.notice_id = noticeId
+  if (typeof data.execution_generation === 'number') {
+    metadata.execution_generation = data.execution_generation
+  }
+  if (typeof data.sender_user_id === 'string') metadata.sender_user_id = data.sender_user_id
+  if (typeof data.sender_display_name === 'string') {
+    metadata.sender_display_name = data.sender_display_name
+  }
+  if (data.background_task && typeof data.background_task === 'object') {
+    metadata.background_task = data.background_task
+  }
+  if (typeof data.source === 'string') metadata.source = data.source
+
+  const injectedMsg: Message = {
+    id: messageId,
+    role: 'user',
+    content: [{ type: 'text', text }],
+    timestamp: Math.floor(now / 1000),
+    ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
+  }
+
+  const nextAssistant: Message = {
+    id: nextAssistantId,
+    role: 'assistant',
+    content: [],
+    timestamp: Math.floor(now / 1000),
+    run_id: runId,
+  }
+
+  return [...finalized, injectedMsg, nextAssistant]
 }
 
 export function applyStreamEvent(

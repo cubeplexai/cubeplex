@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ApiError,
   cancelActiveRun,
+  cancelSteer,
   compactConversation,
   createConversation,
   createTopic,
@@ -16,6 +17,7 @@ import {
   getMe,
   getTopic,
   listConversations,
+  listRecentBackgroundTasks,
   listTopics,
   listWorkspaceMCPConnectors,
   listWorkspaces,
@@ -23,6 +25,7 @@ import {
   renameConversation,
   setPinConversation,
   setTopicPin,
+  steerRun,
   streamMessages,
   streamRun,
   streamUserEvents,
@@ -31,6 +34,7 @@ import {
   updateTopic,
   uploadAttachment,
   type AgentEvent,
+  type BackgroundTask,
   type Conversation,
   type ExecutionTargetType,
   type MCPEffectiveConnector,
@@ -48,12 +52,14 @@ import type {
   AuthState,
   BridgeStateSnapshot,
   DesktopSettings,
+  DesktopUpdateState,
   LocalApprovalDecision,
   LocalApprovalRequest,
   ServerProfile,
 } from '@shared/types'
 import { createDesktopApiClient, getDesktopBridge } from './lib/desktopBridge'
 import { t } from './lib/i18n'
+import { te } from './lib/i18nExtended'
 import {
   buildSlashCommandItems,
   fetchWorkspacePresets,
@@ -61,10 +67,22 @@ import {
   type WorkspacePresetSummary,
 } from './lib/composerHelpers'
 import {
+  applyInjectedMessageToMessages,
   applyStreamEventToMessages,
   extractStreamEffects,
   isActiveRunReconnectable,
 } from './lib/streamReducer'
+import {
+  EMPTY_STREAM_BANNER_STATE,
+  applyBannerEvent,
+  enqueueSteer,
+  markSteerError,
+  markSteerSending,
+  markSteerSent,
+  removeSteer,
+  type PendingSteerItem,
+  type StreamBannerState,
+} from './lib/streamSteerAndRetry'
 import type { PendingAttachmentItem } from './components/ComposerExtras'
 import { ServerLoginScreen } from './components/ServerLoginScreen'
 import { Sidebar } from './components/Sidebar'
@@ -133,6 +151,17 @@ export function App() {
   const [searchOpen, setSearchOpen] = useState(false)
   const [unreadConversationIds, setUnreadConversationIds] = useState<Record<string, true>>({})
   const [localApprovalQueue, setLocalApprovalQueue] = useState<LocalApprovalRequest[]>([])
+  const [pendingSteers, setPendingSteers] = useState<PendingSteerItem[]>([])
+  const [streamBanners, setStreamBanners] = useState<StreamBannerState>(EMPTY_STREAM_BANNER_STATE)
+  const [streamDisconnected, setStreamDisconnected] = useState(false)
+  const [streamDisconnectedMessage, setStreamDisconnectedMessage] = useState<string | null>(null)
+  const [retryingConnection, setRetryingConnection] = useState(false)
+  const [selectedArtifactId, setSelectedArtifactId] = useState<string | null>(null)
+  const [backgroundTasksCount, setBackgroundTasksCount] = useState(0)
+  const [updateState, setUpdateState] = useState<DesktopUpdateState>({
+    status: 'idle',
+    currentVersion: bridge.appVersion,
+  })
   const [bridgeState, setBridgeState] = useState<BridgeStateSnapshot>({
     status: 'disconnected',
     killSwitchActive: false,
@@ -158,6 +187,7 @@ export function App() {
 
   const abortRef = useRef<AbortController | null>(null)
   const activeRunIdRef = useRef<string | null>(null)
+  const disconnectedRunIdRef = useRef<string | null>(null)
   const pausedRunIdRef = useRef<string | null>(null)
   const lastEventIdRef = useRef<string | null>(null)
   const syncInFlightRef = useRef(false)
@@ -175,6 +205,11 @@ export function App() {
   const conversationsRef = useRef<Conversation[]>([])
   const activeConvIdRef = useRef<string | null>(null)
   const activeWorkspaceIdRef = useRef<string | null>(null)
+  const localeRef = useRef(settings.locale)
+
+  useEffect(() => {
+    localeRef.current = settings.locale
+  }, [settings.locale])
 
   useEffect(() => {
     pendingAttachmentsRef.current = pendingAttachments
@@ -213,6 +248,14 @@ export function App() {
     setPendingHitl(null)
     setStatusPhase(null)
     setStreamError(null)
+    setPendingSteers([])
+    setStreamBanners(EMPTY_STREAM_BANNER_STATE)
+    setStreamDisconnected(false)
+    setStreamDisconnectedMessage(null)
+    setRetryingConnection(false)
+    disconnectedRunIdRef.current = null
+    setSelectedArtifactId(null)
+    setBackgroundTasksCount(0)
   }, [clearPendingAttachments])
 
   const abortActiveStream = useCallback(() => {
@@ -222,6 +265,7 @@ export function App() {
     abortRef.current = null
     activeRunIdRef.current = null
     setIsStreaming(false)
+    setRetryingConnection(false)
   }, [])
 
   const resetWorkbenchState = useCallback(() => {
@@ -277,9 +321,16 @@ export function App() {
       myStreamToken: number,
       events: AsyncIterable<AgentEvent>,
     ) => {
+      let currentAssistantId = assistantId
       let receivedAnyContent = false
+      let receivedServerEvent = false
       for await (const ev of events) {
         if (streamTokenRef.current !== myStreamToken || activeConvIdRef.current !== convId) break
+        if (ev.run_id || ev.event_id || ev.type !== 'error') {
+          receivedServerEvent = true
+        }
+        setStreamDisconnected(false)
+        setStreamDisconnectedMessage(null)
         if (ev.run_id && !activeRunIdRef.current) {
           activeRunIdRef.current = ev.run_id
         }
@@ -296,12 +347,47 @@ export function App() {
         }
         const now = Date.now()
         const effects = extractStreamEffects(ev, now)
-        setMessages((prev) => applyStreamEventToMessages(prev, assistantId, ev, now))
+        setStreamBanners((prev) => applyBannerEvent(prev, ev, now))
+        if (
+          (ev.type as string) === 'injected_message' ||
+          (ev.type as string) === 'steer_injected'
+        ) {
+          const evData = (ev.data ?? {}) as Record<string, unknown>
+          const sid = typeof evData.steer_id === 'string' ? evData.steer_id : null
+          const injectedText =
+            typeof evData.content === 'string'
+              ? evData.content
+              : typeof evData.text === 'string'
+                ? evData.text
+                : null
+          setPendingSteers((prev) => markSteerSent(prev, { id: sid, content: injectedText }))
+          const nextAssistantId = `local-assistant-${now}-${Math.random().toString(36).slice(2, 6)}`
+          const prevAssistantId = currentAssistantId
+          currentAssistantId = nextAssistantId
+          setMessages((prev) =>
+            applyInjectedMessageToMessages(prev, prevAssistantId, nextAssistantId, ev, now),
+          )
+          receivedAnyContent = true
+          continue
+        }
+        setMessages((prev) => applyStreamEventToMessages(prev, currentAssistantId, ev, now))
         if (effects.todos) setTodos(effects.todos)
         if (effects.usage) setUsageSummary(effects.usage)
         if (effects.pendingHitl !== undefined) {
           if (effects.pendingHitl?.run_id) {
             pausedRunIdRef.current = effects.pendingHitl.run_id
+          }
+          if (effects.pendingHitl) {
+            void bridge.notifications
+              ?.notify({
+                kind: 'hitl_approval',
+                title: 'CubePlex',
+                body:
+                  effects.pendingHitl.kind === 'sandbox_confirm'
+                    ? te(localeRef.current, 'notifCommandApproval')
+                    : te(localeRef.current, 'notifAgentInput'),
+              })
+              .catch(() => {})
           }
           setPendingHitl((prev) => {
             if (effects.pendingHitl === null && effects.clearPendingHitlQuestionId) {
@@ -324,22 +410,37 @@ export function App() {
         if (effects.error) {
           setStreamError(effects.error)
           if (!receivedAnyContent) {
-            setMessages((prev) => prev.filter((m) => m.id !== assistantId))
+            setMessages((prev) => prev.filter((m) => m.id !== currentAssistantId))
           }
+          void bridge.notifications
+            ?.notify({
+              kind: 'run_failed',
+              title: 'CubePlex',
+              body: effects.error,
+            })
+            .catch(() => {})
           break
         }
         if (effects.done) {
+          setPendingSteers([])
           if (effects.paused && (ev.run_id || activeRunIdRef.current)) {
             pausedRunIdRef.current = ev.run_id ?? activeRunIdRef.current
           } else {
             pausedRunIdRef.current = null
+            void bridge.notifications
+              ?.notify({
+                kind: 'run_completed',
+                title: 'CubePlex',
+                body: te(localeRef.current, 'notifRunCompleted'),
+              })
+              .catch(() => {})
           }
           break
         }
       }
-      return receivedAnyContent
+      return { receivedAnyContent, receivedServerEvent }
     },
-    [updateConversationTitleInState],
+    [bridge, updateConversationTitleInState],
   )
 
   const refreshProfiles = useCallback(async () => {
@@ -603,6 +704,33 @@ export function App() {
         setPendingHitl(bootstrap.pending_hitl ?? null)
         pausedRunIdRef.current = bootstrap.pending_hitl?.run_id ?? null
         lastEventIdRef.current = bootstrap.active_run?.last_event_id ?? null
+        setPendingSteers(
+          (bootstrap.pending_steers ?? []).map((s) => ({
+            id: s.steer_id,
+            content: s.content,
+            createdAt: Date.parse(s.created_at) || Date.now(),
+            status: s.state === 'failed' ? 'error' : 'queued',
+          })),
+        )
+        if (
+          bootstrap.background_summary?.has_inflight ||
+          bootstrap.background_summary?.has_pending
+        ) {
+          void listRecentBackgroundTasks(apiClient, activeConversationId)
+            .then((tasks) => {
+              if (!active) return
+              const activeCount = tasks.filter(
+                (task) =>
+                  task.state === 'starting' ||
+                  task.state === 'running' ||
+                  task.state === 'waiting_input',
+              ).length
+              setBackgroundTasksCount(activeCount)
+            })
+            .catch(() => {})
+        } else {
+          setBackgroundTasksCount(0)
+        }
         if (bootstrap.usage_summary) {
           setUsageSummary({
             turn: bootstrap.usage_summary.turn ?? {
@@ -642,7 +770,10 @@ export function App() {
                 streamTokenRef.current === myStreamToken &&
                 (err as Error).name !== 'AbortError'
               ) {
-                setStreamError(err instanceof Error ? err.message : 'Lost connection to active run')
+                const msg = err instanceof Error ? err.message : 'Lost connection to active run'
+                disconnectedRunIdRef.current = activeRun.run_id
+                setStreamDisconnected(true)
+                setStreamDisconnectedMessage(msg)
               }
             })
             .finally(() => {
@@ -1105,14 +1236,25 @@ export function App() {
       return false
     }
 
+    const userMetadata: Record<string, unknown> = {}
+    if (sentAttachmentMeta.length > 0) userMetadata.attachments = sentAttachmentMeta
+    if (activeConv?.is_group_chat && user) {
+      userMetadata.sender_user_id = user.id
+      userMetadata.sender_display_name = user.display_name || user.email || user.id
+    }
     const userMsg: Message = {
       id: `local-user-${Date.now()}`,
       role: 'user',
       content: [{ type: 'text', text: content }],
       timestamp: Math.floor(Date.now() / 1000),
-      ...(sentAttachmentMeta.length > 0 ? { metadata: { attachments: sentAttachmentMeta } } : {}),
+      ...(Object.keys(userMetadata).length > 0 ? { metadata: userMetadata } : {}),
     }
     clearPendingAttachments()
+    setStreamBanners(EMPTY_STREAM_BANNER_STATE)
+    setStreamDisconnected(false)
+    setStreamDisconnectedMessage(null)
+    setRetryingConnection(false)
+    disconnectedRunIdRef.current = null
     const assistantId = `local-assistant-${Date.now()}`
     const assistantPlaceholder: Message = {
       id: assistantId,
@@ -1140,8 +1282,9 @@ export function App() {
     }
 
     let receivedAnyContent = false
+    let receivedServerEvent = false
     try {
-      receivedAnyContent = await consumeEventStream(
+      const streamRes = await consumeEventStream(
         convId,
         assistantId,
         myStreamToken,
@@ -1166,16 +1309,25 @@ export function App() {
           },
         ),
       )
+      receivedAnyContent = streamRes.receivedAnyContent
+      receivedServerEvent = streamRes.receivedServerEvent
     } catch (err) {
       if (streamTokenRef.current === myStreamToken && (err as Error).name !== 'AbortError') {
-        setStreamError(err instanceof Error ? err.message : 'Failed to send message')
-        if (!receivedAnyContent) {
+        const msg = err instanceof Error ? err.message : 'Failed to send message'
+        if (activeRunIdRef.current) {
+          disconnectedRunIdRef.current = activeRunIdRef.current
+          setStreamDisconnected(true)
+          setStreamDisconnectedMessage(msg)
+        } else {
+          setStreamError(msg)
+        }
+        if (!receivedAnyContent && !receivedServerEvent) {
           setMessages((prev) => prev.filter((m) => m.id !== assistantId && m.id !== userMsg.id))
         }
       }
     } finally {
       if (streamTokenRef.current === myStreamToken) {
-        if (!receivedAnyContent) {
+        if (!receivedAnyContent && !receivedServerEvent) {
           setMessages((prev) => {
             const hasAssistant = prev.some((m) => m.id === assistantId)
             return hasAssistant ? prev : prev.filter((m) => m.id !== userMsg.id)
@@ -1480,6 +1632,210 @@ export function App() {
     [activeConversationId, abortActiveStream, clearConversationTransientState],
   )
 
+  useEffect(() => {
+    if (!bridge.updater) return
+    void bridge.updater
+      .getState()
+      .then(setUpdateState)
+      .catch(() => {})
+    return bridge.updater.onStateChanged(setUpdateState)
+  }, [bridge])
+
+  useEffect(() => {
+    if (!isStreaming && updateState.deferredForActiveRun) {
+      void bridge.updater?.notifyActiveRunsIdle?.().catch(() => {})
+    }
+  }, [bridge, isStreaming, updateState.deferredForActiveRun])
+
+  const dispatchSteer = useCallback(
+    async (steerId: string, content: string): Promise<boolean> => {
+      if (!apiClient || !activeConversationId || !content.trim()) return false
+      try {
+        const res = await steerRun(apiClient, activeConversationId, content, steerId)
+        if (res.status === 'injected') {
+          setPendingSteers((prev) => markSteerSent(prev, { id: steerId, content }))
+          return true
+        }
+        if (
+          res.status === 'queued' ||
+          res.status === 'steered' ||
+          res.status === 'published' ||
+          res.status === 'dispatched'
+        ) {
+          setPendingSteers((prev) =>
+            prev.map((item) =>
+              item.id === steerId ? { ...item, status: 'queued', error: undefined } : item,
+            ),
+          )
+          return true
+        }
+        const reason =
+          res.status === 'no_active_run'
+            ? te(settings.locale, 'steerNoActiveRun')
+            : `Steer ${res.status}`
+        setPendingSteers((prev) => markSteerError(prev, steerId, reason))
+        return false
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Steer failed'
+        setPendingSteers((prev) => markSteerError(prev, steerId, msg))
+        return false
+      }
+    },
+    [apiClient, activeConversationId, settings.locale],
+  )
+
+  const handleSteer = useCallback(
+    async (content: string): Promise<boolean> => {
+      if (!apiClient || !activeConversationId || !content.trim()) return false
+      const steerId = `steer-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
+      setPendingSteers((prev) =>
+        markSteerSending(enqueueSteer(prev, content, { id: steerId }), steerId),
+      )
+      return dispatchSteer(steerId, content)
+    },
+    [apiClient, activeConversationId, dispatchSteer],
+  )
+
+  const handleRetrySteer = useCallback(
+    (steerId: string) => {
+      const target = pendingSteers.find((item) => item.id === steerId)
+      if (!target) return
+      setPendingSteers((prev) => markSteerSending(prev, steerId))
+      void dispatchSteer(steerId, target.content)
+    },
+    [pendingSteers, dispatchSteer],
+  )
+
+  const handleCancelSteer = useCallback(
+    (steerId: string) => {
+      const targetConvId = activeConversationId
+      const removed = pendingSteers.find((item) => item.id === steerId)
+      if (!removed) return
+      setPendingSteers((prev) => removeSteer(prev, steerId))
+      if (!apiClient || !targetConvId || removed.status === 'error') return
+      void cancelSteer(apiClient, targetConvId, steerId)
+        .then((res) => {
+          if (activeConvIdRef.current !== targetConvId) return
+          if (res.status === 'injected') {
+            setPendingSteers((prev) => removeSteer(prev, steerId))
+          }
+        })
+        .catch(() => {
+          if (activeConvIdRef.current !== targetConvId) return
+          setPendingSteers((prev) =>
+            prev.some((item) => item.id === steerId) ? prev : [...prev, removed],
+          )
+        })
+    },
+    [apiClient, activeConversationId, pendingSteers],
+  )
+
+  const handleRefreshGuiStatus = useCallback(() => {
+    void bridge.bridge.refreshGuiStatus().catch(() => {})
+  }, [bridge])
+
+  const handleRetryConnection = useCallback(() => {
+    const runId = disconnectedRunIdRef.current
+    if (!apiClient || !activeConversationId || !runId || retryingConnection) return
+    const targetConvId = activeConversationId
+    setRetryingConnection(true)
+    setStreamDisconnected(false)
+    setStreamDisconnectedMessage(null)
+    const myStreamToken = ++streamTokenRef.current
+    const controller = new AbortController()
+    abortRef.current = controller
+    activeRunIdRef.current = runId
+    setIsStreaming(true)
+    const assistantId = `reconnect-assistant-${runId}-${Date.now()}`
+    void consumeEventStream(
+      targetConvId,
+      assistantId,
+      myStreamToken,
+      streamRun(
+        apiClient,
+        targetConvId,
+        runId,
+        lastEventIdRef.current ?? undefined,
+        controller.signal,
+      ),
+    )
+      .catch((err: unknown) => {
+        if (streamTokenRef.current !== myStreamToken || (err as Error).name === 'AbortError') {
+          return
+        }
+        // Run already completed on the server while disconnected: hydrate final transcript.
+        if (err instanceof ApiError && err.status === 404) {
+          return getConversationBootstrap(apiClient, targetConvId)
+            .then(({ bootstrap }) => {
+              if (
+                !bootstrap ||
+                streamTokenRef.current !== myStreamToken ||
+                activeConvIdRef.current !== targetConvId
+              ) {
+                return
+              }
+              disconnectedRunIdRef.current = null
+              setMessages(normalizeHistoryMessages(targetConvId, bootstrap.messages))
+              setOldestSeq(bootstrap.oldest_seq ?? null)
+              setHasOlderMessages(Boolean(bootstrap.has_more))
+              lastEventIdRef.current = bootstrap.active_run?.last_event_id ?? null
+              setPendingHitl(bootstrap.pending_hitl ?? null)
+              pausedRunIdRef.current = bootstrap.pending_hitl?.run_id ?? null
+              setTodos(bootstrap.todos ?? [])
+              setPendingSteers(
+                (bootstrap.pending_steers ?? []).map((s) => ({
+                  id: s.steer_id,
+                  content: s.content,
+                  createdAt: Date.parse(s.created_at) || Date.now(),
+                  status: s.state === 'failed' ? 'error' : 'queued',
+                })),
+              )
+              if (bootstrap.usage_summary) {
+                setUsageSummary({
+                  turn: bootstrap.usage_summary.turn ?? {
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                  },
+                  session: bootstrap.usage_summary.session,
+                  context_window: bootstrap.usage_summary.context_window,
+                  context_tokens: bootstrap.usage_summary.context_tokens,
+                })
+              }
+              setStreamDisconnected(false)
+              setStreamDisconnectedMessage(null)
+            })
+            .catch((bootErr: unknown) => {
+              if (
+                streamTokenRef.current !== myStreamToken ||
+                activeConvIdRef.current !== targetConvId
+              ) {
+                return
+              }
+              setStreamDisconnected(true)
+              setStreamDisconnectedMessage(
+                bootErr instanceof Error ? bootErr.message : 'Failed to sync conversation',
+              )
+            })
+        }
+        setStreamDisconnected(true)
+        setStreamDisconnectedMessage(
+          err instanceof Error ? err.message : 'Lost connection to active run',
+        )
+      })
+      .finally(() => {
+        if (streamTokenRef.current === myStreamToken) {
+          abortRef.current = null
+          activeRunIdRef.current = null
+          setIsStreaming(false)
+          setRetryingConnection(false)
+          setStatusPhase(null)
+          setLiveArtifactsVersion((v) => v + 1)
+        }
+      })
+  }, [apiClient, activeConversationId, retryingConnection, consumeEventStream])
+
   const handleStop = () => {
     const runId = activeRunIdRef.current
     const convId = activeConversationId
@@ -1684,8 +2040,37 @@ export function App() {
         rightPanelOpen={rightPanelOpen}
         onToggleRightPanel={() => setRightPanelOpen((v) => !v)}
         onSend={handleSend}
+        onSteer={handleSteer}
+        onCancelSteer={handleCancelSteer}
+        onRetrySteer={handleRetrySteer}
+        pendingSteers={pendingSteers}
+        retryBanner={streamBanners.retry}
+        failoverBanners={streamBanners.failovers}
+        onDismissFailover={(id) =>
+          setStreamBanners((prev) => ({
+            ...prev,
+            failovers: prev.failovers.filter((f) => f.id !== id),
+          }))
+        }
+        streamDisconnected={streamDisconnected}
+        streamDisconnectedMessage={streamDisconnectedMessage}
+        onRetryConnection={handleRetryConnection}
+        retryingConnection={retryingConnection}
         onStop={handleStop}
         onForkRun={activeConv?.is_group_chat ? undefined : handleForkRun}
+        onOpenArtifact={(artifactId) => {
+          setSelectedArtifactId(artifactId || null)
+          setRightPanelTab('artifacts')
+          setRightPanelOpen(true)
+        }}
+        onOpenBackgroundTasks={() => {
+          setRightPanelTab('tasks')
+          setRightPanelOpen(true)
+        }}
+        backgroundTasksCount={backgroundTasksCount}
+        isGroupChat={Boolean(activeConv?.is_group_chat)}
+        authorizedRoots={bridgeState.roots}
+        authorizedTabs={bridgeState.browser.authorizedTabs}
         onOpenExternalUrl={(url) => {
           void bridge.shell.openExternal(url).catch(() => {})
         }}
@@ -1699,10 +2084,19 @@ export function App() {
           executionTarget={executionTarget}
           deviceId={auth.deviceId}
           bridgeState={bridgeState}
+          messages={messages}
+          workspaceId={activeWorkspaceId}
           onAddRoot={() => void bridge.bridge.addRootDialog().catch(() => {})}
           onRemoveRoot={(id) => void bridge.bridge.removeRoot(id).catch(() => {})}
           onRevealPath={(targetPath) =>
-            void bridge.shell.revealInFileManager(targetPath).catch(() => {})
+            void bridge.shell.revealInFileManager(targetPath).catch((err: unknown) => {
+              setStreamError(err instanceof Error ? err.message : 'Failed to reveal file')
+            })
+          }
+          onOpenTerminal={(targetPath) =>
+            void bridge.shell.openInTerminal?.(targetPath).catch((err: unknown) => {
+              setStreamError(err instanceof Error ? err.message : 'Failed to open terminal')
+            })
           }
           onTriggerKillSwitch={() => void bridge.bridge.triggerKillSwitch().catch(() => {})}
           onResumeKillSwitch={() => void bridge.bridge.resumeKillSwitch().catch(() => {})}
@@ -1715,7 +2109,7 @@ export function App() {
           onToggleGuiEnabled={(enabled) =>
             void bridge.bridge.setGuiEnabled(enabled).catch(() => {})
           }
-          onRefreshGuiStatus={() => void bridge.bridge.refreshGuiStatus().catch(() => {})}
+          onRefreshGuiStatus={handleRefreshGuiStatus}
           onOpenPrivacySettings={(pane) =>
             void bridge.bridge.openPrivacySettings(pane).catch(() => {})
           }
@@ -1724,6 +2118,17 @@ export function App() {
           baseUrl={activeProfile.baseUrl}
           conversationId={activeConversationId}
           artifactsRefreshKey={liveArtifactsVersion}
+          selectedArtifactId={selectedArtifactId}
+          backgroundTasksCount={backgroundTasksCount}
+          onBackgroundTasksChanged={(tasks: BackgroundTask[]) => {
+            const activeCount = tasks.filter(
+              (task) =>
+                task.state === 'starting' ||
+                task.state === 'running' ||
+                task.state === 'waiting_input',
+            ).length
+            setBackgroundTasksCount(activeCount)
+          }}
           locale={settings.locale}
           onOpenExternalUrl={(url) => {
             void bridge.shell.openExternal(url).catch(() => {})
@@ -1763,17 +2168,30 @@ export function App() {
         }}
         deviceId={auth.deviceId}
         appVersion={bridge.appVersion}
+        platform={bridge.platform}
+        approvalMode={approvalMode}
+        onChangeApprovalMode={(mode) => {
+          setApprovalMode(mode)
+          void bridge.bridge.setApprovalMode(mode).catch(() => {})
+        }}
+        killSwitchActive={bridgeState.killSwitchActive}
+        updateState={updateState}
+        hasActiveRuns={isStreaming}
+        onCheckForUpdates={() => void bridge.updater?.checkForUpdates().then(setUpdateState)}
+        onDownloadUpdate={() => void bridge.updater?.downloadUpdate().then(setUpdateState)}
+        onQuitAndInstall={() => void bridge.updater?.quitAndInstall({ hasActiveRuns: isStreaming })}
         onOpenOnboarding={() => setOnboardingOpen(true)}
       />
 
       <OnboardingModal
         open={onboardingOpen}
         platform={bridge.platform}
+        locale={settings.locale}
         bridgeState={bridgeState}
         approvalMode={approvalMode}
         onAddRoot={() => void bridge.bridge.addRootDialog().catch(() => {})}
         onRemoveRoot={(id) => void bridge.bridge.removeRoot(id).catch(() => {})}
-        onRefreshGuiStatus={() => void bridge.bridge.refreshGuiStatus().catch(() => {})}
+        onRefreshGuiStatus={handleRefreshGuiStatus}
         onOpenPrivacySettings={(pane) =>
           void bridge.bridge.openPrivacySettings(pane).catch(() => {})
         }

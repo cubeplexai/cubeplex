@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -20,12 +21,15 @@ import {
 } from 'electron'
 import { DesktopAuthManager, type TokenCipher } from './auth'
 import { buildContentSecurityPolicy } from './csp'
+import { FloatingKillBarController } from './floatingKillBar'
 import { LocalApprovalManager } from './localApprovalManager'
+import { DesktopNotificationService } from './notifications'
 import { ProfileStore } from './profiles'
+import { DesktopUpdateManager } from './updater'
 import { BrowserAdapter } from '../bridge/browserAdapter'
 import { FsRunner } from '../bridge/fsRunner'
 import { GuiAutomationAdapter } from '../bridge/guiAdapter'
-import { PolicyEngine } from '../bridge/policyEngine'
+import { PolicyEngine, resolveCanonicalPath } from '../bridge/policyEngine'
 import { ShellRunner } from '../bridge/shellRunner'
 import { BridgeWsClient } from '../bridge/wsClient'
 import type {
@@ -118,11 +122,13 @@ function validateSafeLocalPath(targetPath: string, allowedDirs: string[]): strin
   if (!path.isAbsolute(targetPath)) {
     throw new Error('Path must be absolute')
   }
-  const resolvedTarget = fs.realpathSync(targetPath)
+  const caseInsensitive = process.platform === 'darwin' || process.platform === 'win32'
+  const norm = (p: string) => (caseInsensitive ? p.toLowerCase() : p)
+  const resolvedTarget = resolveCanonicalPath(targetPath)
   const isAllowed = allowedDirs.some((dir) => {
     try {
-      const resolvedDir = fs.realpathSync(dir)
-      const rel = path.relative(resolvedDir, resolvedTarget)
+      const resolvedDir = resolveCanonicalPath(dir)
+      const rel = path.relative(norm(resolvedDir), norm(resolvedTarget))
       return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))
     } catch {
       return false
@@ -131,7 +137,14 @@ function validateSafeLocalPath(targetPath: string, allowedDirs: string[]): strin
   if (!isAllowed) {
     throw new Error('Path is outside allowed directories')
   }
-  return resolvedTarget
+  // If the file was deleted, walk up to the nearest existing ancestor within allowedDirs.
+  let existing = resolvedTarget
+  while (!fs.existsSync(existing)) {
+    const parent = path.dirname(existing)
+    if (parent === existing) break
+    existing = parent
+  }
+  return existing
 }
 
 let mainWindow: BrowserWindow | null = null
@@ -176,10 +189,43 @@ async function bootstrap(): Promise<void> {
   await app.whenReady()
   app.setAsDefaultProtocolClient('cubeplex')
 
+  const previewCsp = [
+    'sandbox allow-scripts',
+    "default-src 'none'",
+    "script-src 'unsafe-inline' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com https://esm.sh",
+    "style-src 'unsafe-inline' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com https://esm.sh",
+    'img-src data: blob:',
+    'font-src data:',
+    "connect-src 'none'",
+    "base-uri 'none'",
+    "form-action 'none'",
+  ].join('; ')
+
   const previewHtmlStore = new Map<string, string>()
+  const previewPdfStore = new Map<string, Uint8Array>()
   protocol.handle('cubeplex-preview', (request) => {
-    const parsed = new URL(request.url)
-    const id = parsed.pathname.replace(/^\/+/, '')
+    let host = ''
+    let id = ''
+    try {
+      const parsed = new URL(request.url)
+      host = parsed.hostname
+      id = parsed.pathname.replace(/^\/+/, '')
+    } catch {
+      return new Response('Invalid preview URL', { status: 400 })
+    }
+    if (host === 'pdf') {
+      const pdfBytes = previewPdfStore.get(id)
+      if (!pdfBytes) {
+        return new Response('Preview expired', { status: 404 })
+      }
+      return new Response(Buffer.from(pdfBytes), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/pdf',
+          'Content-Security-Policy': "default-src 'none'; connect-src 'none'",
+        },
+      })
+    }
     const html = previewHtmlStore.get(id)
     if (html === undefined) {
       return new Response('Preview expired', { status: 404 })
@@ -188,19 +234,37 @@ async function bootstrap(): Promise<void> {
       status: 200,
       headers: {
         'Content-Type': 'text/html; charset=utf-8',
-        'Content-Security-Policy':
-          "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:",
+        'Content-Security-Policy': previewCsp,
       },
     })
   })
   ipcMain.handle('cubeplex:preview:register-html', (_ev, html: string) => {
     const id = crypto.randomUUID()
     previewHtmlStore.set(id, typeof html === 'string' ? html : '')
-    if (previewHtmlStore.size > 30) {
+    if (previewHtmlStore.size > 100) {
       const oldest = previewHtmlStore.keys().next().value
       if (oldest) previewHtmlStore.delete(oldest)
     }
     return `cubeplex-preview://html/${id}`
+  })
+  ipcMain.handle('cubeplex:preview:register-pdf', (_ev, bytes: Uint8Array | ArrayBuffer) => {
+    const id = crypto.randomUUID()
+    const buf =
+      bytes instanceof Uint8Array
+        ? bytes
+        : bytes instanceof ArrayBuffer
+          ? new Uint8Array(bytes)
+          : new Uint8Array(0)
+    previewPdfStore.set(id, buf)
+    if (previewPdfStore.size > 30) {
+      const oldest = previewPdfStore.keys().next().value
+      if (oldest) previewPdfStore.delete(oldest)
+    }
+    return `cubeplex-preview://pdf/${id}`
+  })
+
+  ipcMain.on('cubeplex:app:get-version', (event) => {
+    event.returnValue = app.getVersion()
   })
 
   const dataDir = path.join(app.getPath('userData'), 'cubeplex-desktop')
@@ -253,9 +317,11 @@ async function bootstrap(): Promise<void> {
         isStale: req.isStale,
       })
       if (mainWindow && !mainWindow.isDestroyed()) {
-        if (mainWindow.isMinimized()) mainWindow.restore()
-        mainWindow.show()
-        mainWindow.focus()
+        if (mainWindow.isFocused()) {
+          mainWindow.show()
+        } else {
+          notificationService.notifyLocalApproval(req.summary)
+        }
       }
       decision = await pendingPromise
     } else {
@@ -386,6 +452,13 @@ async function bootstrap(): Promise<void> {
       if (all) approvalManager.cancelAll()
       else approvalManager.cancelStale()
     },
+    onRpcActivityChanged: ({ inFlightCount, activeAction }) => {
+      if (inFlightCount > 0 && activeAction) {
+        floatingKillBar.show(activeAction, settings.locale)
+      } else {
+        floatingKillBar.hide()
+      }
+    },
   })
 
   let activeBridgeKey: string | null = null
@@ -412,6 +485,7 @@ async function bootstrap(): Promise<void> {
   syncBridgeWithAuth(auth.getState())
 
   globalShortcut.register('CommandOrControl+Shift+.', () => {
+    floatingKillBar.hide()
     bridgeClient.triggerEmergencyStop()
     emitBridgeState()
   })
@@ -430,16 +504,19 @@ async function bootstrap(): Promise<void> {
     return added
   })
   ipcMain.handle('cubeplex:bridge:remove-root', (_ev, rootId: string) => {
+    if (typeof rootId !== 'string' || !rootId) return
     policy.removeRoot(rootId)
     fsRunner.bumpEpoch()
     bridgeClient.sendCapabilitiesUpdate()
     emitBridgeState()
   })
   ipcMain.handle('cubeplex:bridge:set-approval-mode', (_ev, mode: DesktopApprovalMode) => {
+    if (mode !== 'ask' && mode !== 'trust_session' && mode !== 'full_auto') return
     policy.setApprovalMode(mode)
     emitBridgeState()
   })
   ipcMain.handle('cubeplex:bridge:kill-switch', () => {
+    floatingKillBar.hide()
     bridgeClient.triggerEmergencyStop()
     emitBridgeState()
   })
@@ -449,6 +526,7 @@ async function bootstrap(): Promise<void> {
     emitBridgeState()
   })
   ipcMain.handle('cubeplex:bridge:browser-disconnect-tab', async (_ev, tabId: string) => {
+    if (typeof tabId !== 'string' || !tabId) return
     await browserAdapter.disconnectTab(tabId)
   })
   ipcMain.handle('cubeplex:bridge:browser-disconnect-all', async () => {
@@ -541,6 +619,86 @@ async function bootstrap(): Promise<void> {
     const safePath = validateSafeLocalPath(targetPath, allowedDirs)
     shell.showItemInFolder(safePath)
   })
+  ipcMain.handle('cubeplex:shell:open-in-terminal', (_ev, targetPath: string) => {
+    const allowedDirs = [app.getPath('home'), ...policy.listRoots().map((r) => r.path)]
+    const safePath = validateSafeLocalPath(targetPath, allowedDirs)
+    const dirPath =
+      fs.existsSync(safePath) && fs.statSync(safePath).isDirectory()
+        ? safePath
+        : path.dirname(safePath)
+    if (process.platform === 'darwin') {
+      execFile('open', ['-a', 'Terminal', dirPath], () => {})
+    } else if (process.platform === 'win32') {
+      execFile('cmd.exe', ['/c', 'start', 'cmd.exe', '/K'], { cwd: dirPath }, () => {})
+    }
+  })
+
+  const notificationService = new DesktopNotificationService({
+    isWindowFocused: () =>
+      Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused()),
+    focusMainWindow: () => {
+      if (!mainWindow || mainWindow.isDestroyed()) return
+      if (mainWindow.isMinimized()) mainWindow.restore()
+      mainWindow.show()
+      mainWindow.focus()
+    },
+  })
+
+  const floatingKillBar = new FloatingKillBarController({
+    onEmergencyStop: () => {
+      floatingKillBar.hide()
+      bridgeClient.triggerEmergencyStop()
+      emitBridgeState()
+    },
+  })
+
+  const updateManager = new DesktopUpdateManager({
+    currentVersion: app.getVersion(),
+    isPackaged: app.isPackaged,
+    onStateChanged: (state) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('cubeplex:updater-changed', state)
+      }
+    },
+  })
+
+  ipcMain.handle(
+    'cubeplex:notifications:notify',
+    (
+      _ev,
+      payload: {
+        kind: 'hitl_approval' | 'local_approval' | 'run_completed' | 'run_failed'
+        title: string
+        body: string
+      },
+    ) => {
+      if (!payload || typeof payload !== 'object') return
+      const validKinds = new Set(['hitl_approval', 'local_approval', 'run_completed', 'run_failed'])
+      if (typeof payload.kind !== 'string' || !validKinds.has(payload.kind)) return
+      if (typeof payload.title !== 'string' || typeof payload.body !== 'string') return
+      notificationService.notify({
+        kind: payload.kind === 'hitl_approval' ? 'ask_user' : payload.kind,
+        title: payload.title,
+        body: payload.body,
+      })
+    },
+  )
+  ipcMain.handle('cubeplex:updater:get-state', () => updateManager.getState())
+  ipcMain.handle('cubeplex:updater:check', () => updateManager.checkForUpdates())
+  ipcMain.handle('cubeplex:updater:download', () => updateManager.downloadUpdate())
+  ipcMain.handle('cubeplex:updater:quit-and-install', (_ev, opts: { hasActiveRuns: boolean }) =>
+    updateManager.quitAndInstall({ hasActiveRuns: Boolean(opts?.hasActiveRuns) }),
+  )
+  ipcMain.handle('cubeplex:updater:notify-idle', () => {
+    updateManager.notifyActiveRunsIdle()
+  })
+  ipcMain.handle('cubeplex:killbar:show', (_ev, actionText: string) => {
+    if (typeof actionText !== 'string') return
+    floatingKillBar.show(actionText, settings.locale)
+  })
+  ipcMain.handle('cubeplex:killbar:hide', () => {
+    floatingKillBar.hide()
+  })
 
   const rawDevServerUrl = !app.isPackaged ? process.env.VITE_DEV_SERVER_URL : undefined
   const devServerUrl =
@@ -621,6 +779,34 @@ async function bootstrap(): Promise<void> {
       if (!isAllowedAppNavigation(targetUrl)) {
         event.preventDefault()
       }
+    })
+
+    mainWindow.webContents.on('will-frame-navigate', (details) => {
+      if (details.isMainFrame) {
+        if (!isAllowedAppNavigation(details.url)) {
+          details.preventDefault()
+        }
+        return
+      }
+      if (
+        details.url.startsWith('cubeplex-preview://') ||
+        details.url === 'about:srcdoc' ||
+        details.url.startsWith('https://view.officeapps.live.com/')
+      ) {
+        return
+      }
+      // Allow embedded Cloud Sandbox live browser / terminal panels on the active server origin.
+      try {
+        const activeBase = profiles.getActive().baseUrl
+        const activeOrigin = new URL(activeBase).origin
+        const target = new URL(details.url)
+        if (target.origin === activeOrigin && target.pathname.startsWith('/sandbox-panel/')) {
+          return
+        }
+      } catch {
+        // Fall through to deny on malformed URL.
+      }
+      details.preventDefault()
     })
 
     mainWindow.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
@@ -717,6 +903,9 @@ async function bootstrap(): Promise<void> {
   app.on('before-quit', () => {
     isQuitting = true
     resolveAllPendingApprovalsAsDeny()
+    floatingKillBar.dispose()
+    notificationService.dispose()
+    updateManager.dispose()
     globalShortcut.unregisterAll()
     bridgeClient.stop()
     shellRunner.killAll()
