@@ -53,6 +53,16 @@ def test_format_sse_event_preserves_existing_run_id_and_omits_when_none() -> Non
     )
     assert payload_existing["run_id"] == "run-explicit"
 
+    raw_null = conv_routes._format_sse_event(
+        "1-1",
+        {"type": "done", "run_id": None, "data": {}},
+        run_id="run-fallback",
+    )
+    payload_null = json.loads(
+        next(line for line in raw_null.splitlines() if line.startswith("data: "))[6:]
+    )
+    assert payload_null["run_id"] == "run-fallback"
+
 
 @pytest.mark.asyncio
 async def test_run_streaming_response_includes_run_id_on_replay_and_live_events(

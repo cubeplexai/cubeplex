@@ -2226,7 +2226,7 @@ def _format_sse_event(
     run_id: str | None = None,
 ) -> str:
     event_payload = {**payload, "event_id": event_id}
-    if run_id is not None and "run_id" not in event_payload:
+    if run_id is not None and event_payload.get("run_id") is None:
         event_payload["run_id"] = run_id
     return f"id: {event_id}\ndata: {json.dumps(event_payload, ensure_ascii=False)}\n\n"
 

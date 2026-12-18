@@ -785,6 +785,19 @@ function consumePersistedRunlessAssistant(
 }
 
 function mergeHistoryTail(current: Message[], tail: Message[]): Message[] {
+  const currentIds = new Set(current.map((message) => message.id))
+  const currentSeqs = new Set(
+    current.flatMap((message) => (message.seq === undefined ? [] : [message.seq])),
+  )
+  const currentLocalAssistantRunIds = new Set(
+    current.flatMap((message) =>
+      message.seq === undefined &&
+      message.role === 'assistant' &&
+      typeof message.run_id === 'string'
+        ? [message.run_id]
+        : [],
+    ),
+  )
   const tailIds = new Set(tail.map((message) => message.id))
   const tailSeqs = new Set(
     tail.flatMap((message) => (message.seq === undefined ? [] : [message.seq])),
@@ -801,8 +814,14 @@ function mergeHistoryTail(current: Message[], tail: Message[]): Message[] {
     const key = historyCounterpartKey(message)
     if (key !== null) persistedCounterparts.set(key, (persistedCounterparts.get(key) ?? 0) + 1)
     for (const id of assistantToolCallIds(message)) tailAssistantToolCallIds.add(id)
-    for (const text of assistantTextBlocks(message)) {
-      tailAssistantTextCounts.set(text, (tailAssistantTextCounts.get(text) ?? 0) + 1)
+    const isNewTailRow =
+      !currentIds.has(message.id) && (message.seq === undefined || !currentSeqs.has(message.seq))
+    const ownedByLocalRun =
+      typeof message.run_id === 'string' && currentLocalAssistantRunIds.has(message.run_id)
+    if (isNewTailRow && !ownedByLocalRun) {
+      for (const text of assistantTextBlocks(message)) {
+        tailAssistantTextCounts.set(text, (tailAssistantTextCounts.get(text) ?? 0) + 1)
+      }
     }
   }
   const retained: Message[] = []

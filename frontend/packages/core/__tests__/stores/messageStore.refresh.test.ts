@@ -593,6 +593,51 @@ describe('conversation baseline refresh', () => {
     expect(msgs.map((m) => m.id)).toEqual(['persisted-direct-assistant'])
   })
 
+  it('does not drop a new run_id-less assistant message whose text matches an older persisted row', async () => {
+    useMessageStore.setState({
+      messages: {
+        [conversationId]: [
+          {
+            id: 'persisted-older-direct',
+            seq: 1,
+            role: 'assistant',
+            run_id: null,
+            timestamp: 100,
+            content: [{ type: 'text', text: 'Installed skill foo.' }],
+          },
+          {
+            id: 'local-new-direct',
+            role: 'assistant',
+            run_id: null,
+            timestamp: 200,
+            content: [{ type: 'text', text: 'Installed skill foo.' }],
+          },
+        ],
+      },
+    })
+
+    // Refresh resolves before the new direct message is persisted in tail.
+    fetchMock.mockResolvedValueOnce(
+      response('W/"stale-tail"', {
+        messages: [
+          {
+            id: 'persisted-older-direct',
+            seq: 1,
+            role: 'assistant',
+            run_id: null,
+            timestamp: 100,
+            content: [{ type: 'text', text: 'Installed skill foo.' }],
+          },
+        ],
+      }),
+    )
+
+    await useMessageStore.getState().loadMessages(client, conversationId, refreshOptions)
+
+    const msgs = useMessageStore.getState().messages[conversationId] ?? []
+    expect(msgs.map((m) => m.id)).toEqual(['persisted-older-direct', 'local-new-direct'])
+  })
+
   it('keeps an unsequenced local error bubble at its timestamp position when history has null timestamps', async () => {
     useMessageStore.setState({
       messages: {
