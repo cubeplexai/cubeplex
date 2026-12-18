@@ -1225,7 +1225,7 @@ def _build_run_streaming_response(
                 count=REPLAY_CHUNK_SIZE,
             ):
                 for event in coalescer.feed(batch):
-                    yield _format_sse_event(event.event_id, event.payload)
+                    yield _format_sse_event(event.event_id, event.payload, run_id=run_id)
                     if event.payload.get("type") in {"done", "error"}:
                         return
                 # Advance the live-tail cursor by the ORIGINAL last id of the
@@ -1233,7 +1233,7 @@ def _build_run_streaming_response(
                 # so the original id is what keeps the tail gap-free.
                 replay_cursor = batch[-1].event_id
             for event in coalescer.flush():
-                yield _format_sse_event(event.event_id, event.payload)
+                yield _format_sse_event(event.event_id, event.payload, run_id=run_id)
                 if event.payload.get("type") in {"done", "error"}:
                     return
 
@@ -1260,7 +1260,7 @@ def _build_run_streaming_response(
 
             for event in events:
                 live_cursor = event.event_id
-                yield _format_sse_event(event.event_id, event.payload)
+                yield _format_sse_event(event.event_id, event.payload, run_id=run_id)
                 if event.payload.get("type") in {"done", "error"}:
                     return
 
@@ -2219,8 +2219,15 @@ def _parse_error_params(raw: str | None) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
-def _format_sse_event(event_id: str, payload: dict[str, Any]) -> str:
+def _format_sse_event(
+    event_id: str,
+    payload: dict[str, Any],
+    *,
+    run_id: str | None = None,
+) -> str:
     event_payload = {**payload, "event_id": event_id}
+    if run_id is not None and event_payload.get("run_id") is None:
+        event_payload["run_id"] = run_id
     return f"id: {event_id}\ndata: {json.dumps(event_payload, ensure_ascii=False)}\n\n"
 
 
@@ -2284,7 +2291,7 @@ async def stream_run(
                     "message": "This run died before finishing.",
                 },
             }
-            yield _format_sse_event("0-0", payload).encode()
+            yield _format_sse_event("0-0", payload, run_id=run_id).encode()
 
         return StreamingResponse(_stale_stream(), media_type="text/event-stream")
 
