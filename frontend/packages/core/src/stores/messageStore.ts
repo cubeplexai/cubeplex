@@ -742,15 +742,68 @@ function reuseHistoryMessages(current: Message[], next: Message[]): Message[] {
     : shared
 }
 
+function assistantTextBlocks(message: Message): string[] {
+  if (message.role !== 'assistant' || !Array.isArray(message.content)) return []
+  const texts: string[] = []
+  for (const block of message.content) {
+    if (block.type === 'text') {
+      const trimmed = block.text.trim()
+      if (trimmed.length > 0) texts.push(trimmed)
+    }
+  }
+  return texts
+}
+
+function assistantToolCallIds(message: Message): string[] {
+  if (message.role !== 'assistant' || !Array.isArray(message.content)) return []
+  const ids: string[] = []
+  for (const block of message.content) {
+    if (block.type === 'tool_call' && block.id) ids.push(block.id)
+  }
+  return ids
+}
+
+function consumePersistedRunlessAssistant(
+  message: Message,
+  tailAssistantToolCallIds: ReadonlySet<string>,
+  tailAssistantTextCounts: Map<string, number>,
+): boolean {
+  if (message.role !== 'assistant' || typeof message.run_id === 'string') return false
+  const toolIds = assistantToolCallIds(message)
+  const texts = assistantTextBlocks(message)
+  if (toolIds.length === 0 && texts.length === 0) return false
+  if (toolIds.some((id) => !tailAssistantToolCallIds.has(id))) return false
+  const needed = new Map<string, number>()
+  for (const text of texts) needed.set(text, (needed.get(text) ?? 0) + 1)
+  for (const [text, count] of needed) {
+    if ((tailAssistantTextCounts.get(text) ?? 0) < count) return false
+  }
+  for (const [text, count] of needed) {
+    tailAssistantTextCounts.set(text, (tailAssistantTextCounts.get(text) ?? 0) - count)
+  }
+  return true
+}
+
 function mergeHistoryTail(current: Message[], tail: Message[]): Message[] {
   const tailIds = new Set(tail.map((message) => message.id))
   const tailSeqs = new Set(
     tail.flatMap((message) => (message.seq === undefined ? [] : [message.seq])),
   )
+  const tailToolResultIds = new Set(
+    tail.flatMap((message) =>
+      message.role === 'tool_result' && message.tool_call_id ? [message.tool_call_id] : [],
+    ),
+  )
+  const tailAssistantToolCallIds = new Set<string>()
+  const tailAssistantTextCounts = new Map<string, number>()
   const persistedCounterparts = new Map<string, number>()
   for (const message of tail) {
     const key = historyCounterpartKey(message)
     if (key !== null) persistedCounterparts.set(key, (persistedCounterparts.get(key) ?? 0) + 1)
+    for (const id of assistantToolCallIds(message)) tailAssistantToolCallIds.add(id)
+    for (const text of assistantTextBlocks(message)) {
+      tailAssistantTextCounts.set(text, (tailAssistantTextCounts.get(text) ?? 0) + 1)
+    }
   }
   const retained: Message[] = []
   // Bootstrap returns the newest history page. Match repeated identities from
@@ -767,6 +820,18 @@ function mergeHistoryTail(current: Message[], tail: Message[]): Message[] {
     }
     const key = historyCounterpartKey(message)
     if (key === null) {
+      if (
+        message.role === 'tool_result' &&
+        message.tool_call_id &&
+        tailToolResultIds.has(message.tool_call_id)
+      ) {
+        continue
+      }
+      if (
+        consumePersistedRunlessAssistant(message, tailAssistantToolCallIds, tailAssistantTextCounts)
+      ) {
+        continue
+      }
       retained.push(message)
       continue
     }
@@ -848,16 +913,42 @@ function sortHistoryMessages(messages: Message[]): Message[] {
   if (messages.every((message) => message.seq !== undefined)) {
     return messages.sort((left, right) => (left.seq as number) - (right.seq as number))
   }
-  if (messages.every((message) => message.timestamp != null)) {
-    return messages.sort((left, right) => (left.timestamp as number) - (right.timestamp as number))
-  }
   const sequenced = messages
     .filter((message) => message.seq !== undefined)
     .sort((left, right) => (left.seq as number) - (right.seq as number))
   const unsequenced = messages
     .filter((message) => message.seq === undefined)
     .sort((left, right) => (left.timestamp ?? Infinity) - (right.timestamp ?? Infinity))
-  return [...sequenced, ...unsequenced]
+  if (sequenced.length === 0) return unsequenced
+  if (unsequenced.length === 0) return sequenced
+
+  // Interleave unsequenced messages by timestamp while keeping sequenced rows
+  // strictly in seq order. A single null-timestamp row (e.g. a synthetic todo
+  // reminder or steer) inherits the previous sequenced timestamp instead of
+  // forcing all unsequenced items to the very end of the transcript.
+  const effectiveTs: number[] = new Array(sequenced.length)
+  let lastTs = -Infinity
+  for (let i = 0; i < sequenced.length; i += 1) {
+    const ts = sequenced[i].timestamp
+    if (ts != null) lastTs = ts
+    effectiveTs[i] = lastTs
+  }
+
+  const merged: Message[] = []
+  let seqIdx = 0
+  for (const item of unsequenced) {
+    const ts = item.timestamp ?? Infinity
+    while (seqIdx < sequenced.length && effectiveTs[seqIdx] <= ts) {
+      merged.push(sequenced[seqIdx])
+      seqIdx += 1
+    }
+    merged.push(item)
+  }
+  while (seqIdx < sequenced.length) {
+    merged.push(sequenced[seqIdx])
+    seqIdx += 1
+  }
+  return merged
 }
 
 /** Finalize the last thinking block's duration if switching to a different block type */

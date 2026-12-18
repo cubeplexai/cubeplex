@@ -430,4 +430,248 @@ describe('conversation baseline refresh', () => {
     ])
     expect(after.toolResultMap.call_write_1?.details).toMatchObject({ status: 'exited' })
   })
+
+  it('deduplicates a run_id-less optimistic multi-step assistant and tool results on refresh', async () => {
+    useMessageStore.setState({
+      messages: {
+        [conversationId]: [
+          {
+            id: 'reminder-1',
+            seq: 1,
+            role: 'user',
+            timestamp: null,
+            content: [{ type: 'text', text: 'todo reminder' }],
+          },
+          {
+            id: 'user-temp-1',
+            role: 'user',
+            timestamp: 100,
+            content: [{ type: 'text', text: 'analyze latency' }],
+            metadata: { client_message_id: 'user-temp-1' },
+          },
+          {
+            id: 'local-assistant-null-run',
+            role: 'assistant',
+            run_id: null,
+            timestamp: 110,
+            content: [
+              { type: 'text', text: 'Checking logs first.' },
+              { type: 'tool_call', id: 'call_exec_1', name: 'execute', arguments: { cmd: 'ls' } },
+              { type: 'text', text: 'Final latency breakdown.' },
+            ],
+          },
+          {
+            id: 'local-tool-null-run',
+            role: 'tool_result',
+            run_id: null,
+            tool_call_id: 'call_exec_1',
+            tool_name: 'execute',
+            timestamp: 105,
+            content: [{ type: 'text', text: 'ok' }],
+          },
+        ],
+      },
+    })
+
+    fetchMock.mockResolvedValueOnce(
+      response('W/"multi-step"', {
+        messages: [
+          {
+            id: 'reminder-1',
+            seq: 1,
+            role: 'user',
+            timestamp: null,
+            content: [{ type: 'text', text: 'todo reminder' }],
+          },
+          {
+            id: 'persisted-user-1',
+            seq: 2,
+            role: 'user',
+            run_id: 'run-719b',
+            timestamp: 100,
+            content: [{ type: 'text', text: 'analyze latency' }],
+            metadata: { client_message_id: 'user-temp-1' },
+          },
+          {
+            id: 'persisted-asst-step1',
+            seq: 3,
+            role: 'assistant',
+            run_id: 'run-719b',
+            timestamp: 102,
+            content: [
+              { type: 'text', text: 'Checking logs first.' },
+              { type: 'tool_call', id: 'call_exec_1', name: 'execute', arguments: { cmd: 'ls' } },
+            ],
+          },
+          {
+            id: 'persisted-tool-1',
+            seq: 4,
+            role: 'tool_result',
+            run_id: 'run-719b',
+            tool_call_id: 'call_exec_1',
+            tool_name: 'execute',
+            timestamp: 105,
+            content: [{ type: 'text', text: 'ok' }],
+          },
+          {
+            id: 'persisted-asst-final',
+            seq: 5,
+            role: 'assistant',
+            run_id: 'run-719b',
+            timestamp: 110,
+            content: [{ type: 'text', text: 'Final latency breakdown.' }],
+          },
+          {
+            id: 'persisted-failed-user',
+            seq: 6,
+            role: 'user',
+            run_id: 'run-fail-1',
+            timestamp: 200,
+            content: [{ type: 'text', text: 'how to fix' }],
+          },
+          {
+            id: 'persisted-failed-asst',
+            seq: 7,
+            role: 'assistant',
+            run_id: 'run-fail-1',
+            stop_reason: 'error',
+            error_message: 'ProviderAuthFailed',
+            timestamp: 201,
+            content: [],
+          },
+        ],
+      }),
+    )
+
+    await useMessageStore.getState().loadMessages(client, conversationId, refreshOptions)
+
+    const ids = (useMessageStore.getState().messages[conversationId] ?? []).map((m) => m.id)
+    expect(ids).toEqual([
+      'reminder-1',
+      'persisted-user-1',
+      'persisted-asst-step1',
+      'persisted-tool-1',
+      'persisted-asst-final',
+      'persisted-failed-user',
+      'persisted-failed-asst',
+    ])
+  })
+
+  it('deduplicates a direct-result assistant message with run_id null on refresh', async () => {
+    useMessageStore.setState({
+      messages: {
+        [conversationId]: [
+          {
+            id: 'local-direct-assistant',
+            role: 'assistant',
+            run_id: null,
+            timestamp: 110,
+            content: [{ type: 'text', text: 'Installed skill foo.' }],
+          },
+        ],
+      },
+    })
+
+    fetchMock.mockResolvedValueOnce(
+      response('W/"direct"', {
+        messages: [
+          {
+            id: 'persisted-direct-assistant',
+            seq: 1,
+            role: 'assistant',
+            run_id: null,
+            timestamp: 110,
+            content: [{ type: 'text', text: 'Installed skill foo.' }],
+          },
+        ],
+      }),
+    )
+
+    await useMessageStore.getState().loadMessages(client, conversationId, refreshOptions)
+
+    const msgs = useMessageStore.getState().messages[conversationId] ?? []
+    expect(msgs.map((m) => m.id)).toEqual(['persisted-direct-assistant'])
+  })
+
+  it('keeps an unsequenced local error bubble at its timestamp position when history has null timestamps', async () => {
+    useMessageStore.setState({
+      messages: {
+        [conversationId]: [
+          {
+            id: 'reminder-1',
+            seq: 1,
+            role: 'user',
+            timestamp: null,
+            content: [{ type: 'text', text: 'todo reminder' }],
+          },
+          {
+            id: 'persisted-asst-1',
+            seq: 2,
+            role: 'assistant',
+            run_id: 'run-1',
+            timestamp: 100,
+            content: [{ type: 'text', text: 'First reply.' }],
+          },
+          {
+            id: 'local-pre-admission-err',
+            role: 'assistant',
+            run_id: null,
+            stop_reason: 'error',
+            error_message: 'HTTP 500',
+            timestamp: 150,
+            content: [],
+          },
+        ],
+      },
+    })
+
+    fetchMock.mockResolvedValueOnce(
+      response('W/"with-later-turn"', {
+        messages: [
+          {
+            id: 'reminder-1',
+            seq: 1,
+            role: 'user',
+            timestamp: null,
+            content: [{ type: 'text', text: 'todo reminder' }],
+          },
+          {
+            id: 'persisted-asst-1',
+            seq: 2,
+            role: 'assistant',
+            run_id: 'run-1',
+            timestamp: 100,
+            content: [{ type: 'text', text: 'First reply.' }],
+          },
+          {
+            id: 'persisted-user-2',
+            seq: 3,
+            role: 'user',
+            run_id: 'run-2',
+            timestamp: 200,
+            content: [{ type: 'text', text: 'Next turn' }],
+          },
+          {
+            id: 'persisted-asst-2',
+            seq: 4,
+            role: 'assistant',
+            run_id: 'run-2',
+            timestamp: 210,
+            content: [{ type: 'text', text: 'Second reply.' }],
+          },
+        ],
+      }),
+    )
+
+    await useMessageStore.getState().loadMessages(client, conversationId, refreshOptions)
+
+    const ids = (useMessageStore.getState().messages[conversationId] ?? []).map((m) => m.id)
+    expect(ids).toEqual([
+      'reminder-1',
+      'persisted-asst-1',
+      'local-pre-admission-err',
+      'persisted-user-2',
+      'persisted-asst-2',
+    ])
+  })
 })
