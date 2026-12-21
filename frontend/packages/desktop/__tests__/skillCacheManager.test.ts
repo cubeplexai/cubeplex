@@ -255,15 +255,26 @@ describe('SkillCacheManager', () => {
       files: [{ path: 'SKILL.md', content_b64: Buffer.from('# Concurrent\n').toString('base64') }],
     }
     const results = await Promise.all([
-      manager.handle('sync', payload),
-      manager.handle('sync', payload),
-      manager.handle('sync', payload),
+      manager.handle('sync', payload, 'conv-1'),
+      manager.handle('sync', payload, 'conv-1'),
+      manager.handle('sync', payload, 'conv-1'),
+      manager.handle(
+        'check',
+        {
+          workspace_id: 'ws-1',
+          safe_name: 'parallel',
+          version: '1.0.0',
+          content_hash: 'hash-same',
+        },
+        'conv-1',
+      ),
     ])
 
     const expectedPath = String(results[0].local_path)
-    for (const res of results) {
+    for (const res of results.slice(0, 3)) {
       expect(res.local_path).toBe(expectedPath)
     }
+    expect(results[3]).toEqual({ cached: true, local_path: expectedPath })
     expect(fs.readFileSync(path.join(expectedPath, 'SKILL.md'), 'utf-8')).toBe('# Concurrent\n')
   })
 

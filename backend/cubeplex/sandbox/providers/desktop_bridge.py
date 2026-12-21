@@ -423,15 +423,18 @@ class DesktopBridgeSandbox(Sandbox):
                 timeout_ms=60_000,
             )
         except BaseException:
-            with suppress(BaseException):
-                await asyncio.shield(
-                    self._call(
+
+            async def _abort() -> None:
+                with suppress(Exception):
+                    await self._call(
                         "skills",
                         "sync_abort",
                         {"sync_id": sync_id},
                         timeout_ms=5_000,
                     )
-                )
+
+            with suppress(asyncio.CancelledError):
+                await asyncio.shield(_abort())
             raise
 
         local_path = commit_res.get("local_path")

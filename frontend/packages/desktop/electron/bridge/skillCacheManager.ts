@@ -26,6 +26,7 @@ interface SkillMeta {
 interface SyncSession {
   syncId: string
   epoch: number
+  scopeKey: string
   lockKey: string
   slotKey: string
   partitionDir: string
@@ -201,7 +202,7 @@ export class SkillCacheManager {
       }
       if (
         !isStrictlyContainedIn(canonicalParent, realCacheRoot, this.platform) ||
-        !isContainedIn(canonical, canonicalParent, this.platform)
+        !isStrictlyContainedIn(canonical, canonicalParent, this.platform)
       ) {
         throw new BridgeRpcError('PATH_OUT_OF_SCOPE', 'Skill cache path escapes partition root')
       }
@@ -237,8 +238,8 @@ export class SkillCacheManager {
     slotKey: string,
     canonicalDir: string,
   ): void {
-    const effectiveScope = scopeKey && scopeKey.trim() ? scopeKey : '__default__'
-    this.policy.grantManagedReadOnlyRoot(effectiveScope, slotKey, canonicalDir)
+    if (!scopeKey || !scopeKey.trim()) return
+    this.policy.grantManagedReadOnlyRoot(scopeKey, slotKey, canonicalDir)
   }
 
   private evictExpiredSessions(): void {
@@ -257,6 +258,16 @@ export class SkillCacheManager {
     expectedHash: string,
   ): Promise<string | null> {
     try {
+      const partitionLst = await fs.lstat(partitionDir)
+      const targetLst = await fs.lstat(targetDir)
+      if (
+        !partitionLst.isDirectory() ||
+        partitionLst.isSymbolicLink() ||
+        !targetLst.isDirectory() ||
+        targetLst.isSymbolicLink()
+      ) {
+        return null
+      }
       const realCacheRoot = await fs.realpath(this.cacheRoot)
       const realPartition = await fs.realpath(partitionDir)
       const realTarget = await fs.realpath(targetDir)
@@ -375,15 +386,21 @@ export class SkillCacheManager {
           throw new BridgeRpcError('INVALID_PARAMS', 'content_hash is required')
         }
 
-        const { slotKey, partitionDir, targetDir } = this.resolveTarget(
+        const { lockKey, slotKey, partitionDir, targetDir } = this.resolveTarget(
           workspaceId,
           safeName,
           version,
         )
-        const cachedPath = await this.verifyCachedEntry(targetDir, partitionDir, contentHash)
-        this.assertActive(startEpoch)
+        const cachedPath = await this.withLock(this.targetLocks, lockKey, async () => {
+          this.assertActive(startEpoch)
+          const verified = await this.verifyCachedEntry(targetDir, partitionDir, contentHash)
+          this.assertActive(startEpoch)
+          if (verified) {
+            this.grantReadOnlyAccess(scopeKey, slotKey, verified)
+          }
+          return verified
+        })
         if (cachedPath) {
-          this.grantReadOnlyAccess(scopeKey, slotKey, cachedPath)
           return { cached: true, local_path: cachedPath }
         }
         return { cached: false, local_path: null }
@@ -524,13 +541,22 @@ export class SkillCacheManager {
 
         const syncId = `sync-${crypto.randomBytes(8).toString('hex')}`
         const stagingDir = path.join(partitionDir, `.${version}.staged-${syncId}`)
-        await fs.mkdir(stagingDir, { recursive: true })
-        await this.ensureCacheRootAndVerifyContainment(stagingDir, partitionDir)
-        this.assertActive(startEpoch)
+        try {
+          await fs.mkdir(stagingDir, { recursive: true })
+          await this.ensureCacheRootAndVerifyContainment(stagingDir, partitionDir)
+          this.assertActive(startEpoch)
+          if (this.sessions.size >= MAX_SESSIONS) {
+            throw new BridgeRpcError('INTERNAL_ERROR', 'Too many concurrent skill sync sessions')
+          }
+        } catch (err) {
+          await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {})
+          throw err
+        }
 
         this.sessions.set(syncId, {
           syncId,
           epoch: startEpoch,
+          scopeKey: scopeKey ?? '',
           lockKey,
           slotKey,
           partitionDir,
@@ -552,6 +578,9 @@ export class SkillCacheManager {
           const session = this.sessions.get(syncId)
           if (!session) {
             throw new BridgeRpcError('INVALID_PARAMS', `Unknown sync_id: ${syncId}`)
+          }
+          if (session.scopeKey !== (scopeKey ?? '')) {
+            throw new BridgeRpcError('PERMISSION_DENIED', 'sync_id does not belong to this session')
           }
           this.assertActive(session.epoch)
           session.lastActivityAt = Date.now()
@@ -653,6 +682,9 @@ export class SkillCacheManager {
           if (!active) {
             throw new BridgeRpcError('INVALID_PARAMS', `Unknown sync_id: ${syncId}`)
           }
+          if (active.scopeKey !== (scopeKey ?? '')) {
+            throw new BridgeRpcError('PERMISSION_DENIED', 'sync_id does not belong to this session')
+          }
           this.assertActive(active.epoch)
           this.sessions.delete(syncId)
           return active
@@ -674,6 +706,7 @@ export class SkillCacheManager {
             this.assertActive(session.epoch)
             if (alreadyCached) {
               await fs.rm(session.stagingDir, { recursive: true, force: true }).catch(() => {})
+              this.assertActive(session.epoch)
               this.grantReadOnlyAccess(scopeKey, session.slotKey, alreadyCached)
               return alreadyCached
             }
@@ -703,7 +736,7 @@ export class SkillCacheManager {
         const syncId = typeof params.sync_id === 'string' ? params.sync_id : ''
         await this.withLock(this.sessionLocks, syncId, async () => {
           const session = this.sessions.get(syncId)
-          if (session) {
+          if (session && session.scopeKey === (scopeKey ?? '')) {
             this.sessions.delete(syncId)
             await fs.rm(session.stagingDir, { recursive: true, force: true }).catch(() => {})
           }

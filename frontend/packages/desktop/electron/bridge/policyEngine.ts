@@ -253,12 +253,6 @@ export class PolicyEngine {
     this.saveRoots()
   }
 
-  addManagedReadOnlyRoot(rawPath: string): void {
-    if (typeof rawPath === 'string' && rawPath.trim().length > 0) {
-      this.managedReadOnlyRoots.add(rawPath)
-    }
-  }
-
   grantManagedReadOnlyRoot(scopeKey: string, slotKey: string, canonicalPath: string): void {
     if (!scopeKey.trim() || !slotKey.trim() || !canonicalPath.trim()) return
     let slots = this.scopedManagedReadOnlyRoots.get(scopeKey)
