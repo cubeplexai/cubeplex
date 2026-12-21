@@ -16,11 +16,62 @@ from cubeplex.tools.builtin.load_skill import create_load_skill_tool
 class _FakeResolvedSkill:
     """Minimal stand-in for cubeplex.skills.service.ResolvedSkill."""
 
-    def __init__(self, name: str, version: str, skill_version_id: str, content: str) -> None:
+    def __init__(
+        self,
+        name: str,
+        version: str,
+        skill_version_id: str,
+        content: str,
+        *,
+        storage_prefix: str = "",
+        content_hash: str = "hash-default",
+    ) -> None:
         self.name = name
         self.version = version
         self.skill_version_id = skill_version_id
+        self.storage_prefix = storage_prefix or f"skills/{skill_version_id}"
+        self.content_hash = content_hash
         self._content = content
+
+
+class _FakeCloudSandbox:
+    provider_name = "local"
+
+
+class _FakeDesktopSandbox:
+    provider_name = "desktop_bridge"
+
+    def __init__(
+        self,
+        *,
+        local_path: str = "/Users/me/Library/Application Support/cubeplex-desktop/skills-cache/ws-1/writing/1.0.0",
+        sync_raises: Exception | None = None,
+    ) -> None:
+        self.local_path = local_path
+        self.sync_raises = sync_raises
+        self.calls: list[dict[str, object]] = []
+
+    async def sync_skill(
+        self,
+        *,
+        workspace_id: str,
+        safe_name: str,
+        version: str,
+        content_hash: str,
+        load_files: object,
+    ) -> str:
+        self.calls.append(
+            {
+                "workspace_id": workspace_id,
+                "safe_name": safe_name,
+                "version": version,
+                "content_hash": content_hash,
+                "load_files": load_files,
+            }
+        )
+        if self.sync_raises is not None:
+            raise self.sync_raises
+        return self.local_path
 
 
 class _FakeCatalog:
@@ -64,6 +115,17 @@ class _FakeCatalog:
         _, content = entry
         return content
 
+    async def list_files_for_sandbox_sync(
+        self, skill_version_id: str, *, storage_prefix: str
+    ) -> list[tuple[str, bytes]]:
+        del storage_prefix
+        skill_name = skill_version_id.removeprefix("sv-")
+        entry = self._skills.get(skill_name)
+        if entry is None:
+            return []
+        _, content = entry
+        return [("SKILL.md", content.encode("utf-8"))]
+
 
 @pytest.fixture
 def catalog() -> _FakeCatalog:
@@ -98,12 +160,19 @@ async def test_load_skill_returns_content(catalog: _FakeCatalog) -> None:
 async def test_load_skill_returns_sandbox_path(catalog: _FakeCatalog) -> None:
     # The agent must be handed the exact sandbox dir for sibling files instead
     # of guessing it from the name.
-    tool = create_load_skill_tool(catalog=catalog, workspace_id="ws-1", org_id="org-1")
+    tool = create_load_skill_tool(
+        catalog=catalog,
+        workspace_id="ws-1",
+        org_id="org-1",
+        sandbox=_FakeCloudSandbox(),
+    )
     result = await tool.execute(
         "tc-1", tool.parameters(skill_name="writing"), signal=None, on_update=None
     )
     payload = json.loads(result.content[0].text)
     assert payload["path"] == "/workspace/.skills/writing/1.0.0"
+    assert payload["execution_target"] == "cloud_sandbox"
+    assert payload["files_available"] is True
 
 
 @pytest.mark.asyncio
@@ -111,13 +180,88 @@ async def test_load_skill_path_normalises_colon_name() -> None:
     # Registry canonical name <org>:<skill> — the returned path must not carry
     # the path-hostile colon that broke bundled-file reads.
     catalog = _FakeCatalog({"acme:designer": ("3.0.0", "Design boldly.")})
-    tool = create_load_skill_tool(catalog=catalog, workspace_id="ws-1", org_id="org-1")
+    tool = create_load_skill_tool(
+        catalog=catalog,
+        workspace_id="ws-1",
+        org_id="org-1",
+        sandbox=_FakeCloudSandbox(),
+    )
     result = await tool.execute(
         "tc-c", tool.parameters(skill_name="acme:designer"), signal=None, on_update=None
     )
     payload = json.loads(result.content[0].text)
     assert payload["path"] == "/workspace/.skills/acme__designer/3.0.0"
     assert ":" not in payload["path"]
+
+
+@pytest.mark.asyncio
+async def test_load_skill_without_sandbox_returns_empty_path(catalog: _FakeCatalog) -> None:
+    tool = create_load_skill_tool(
+        catalog=catalog,
+        workspace_id="ws-1",
+        org_id="org-1",
+        sandbox=None,
+    )
+    result = await tool.execute(
+        "tc-none", tool.parameters(skill_name="writing"), signal=None, on_update=None
+    )
+    assert result.is_error in (None, False)
+    payload = json.loads(result.content[0].text)
+    assert payload["loaded"] is True
+    assert payload["path"] == ""
+    assert payload["execution_target"] == "none"
+    assert payload["files_available"] is False
+
+
+@pytest.mark.asyncio
+async def test_load_skill_desktop_syncs_and_returns_local_path() -> None:
+    catalog = _FakeCatalog({"acme:designer": ("3.0.0", "Design boldly.")})
+    desktop = _FakeDesktopSandbox(
+        local_path="/Users/me/Library/Application Support/cubeplex-desktop/skills-cache/ws-1/acme__designer/3.0.0"
+    )
+    tool = create_load_skill_tool(
+        catalog=catalog,
+        workspace_id="ws-1",
+        org_id="org-1",
+        sandbox=desktop,
+    )
+    result = await tool.execute(
+        "tc-desk", tool.parameters(skill_name="acme:designer"), signal=None, on_update=None
+    )
+    assert result.is_error in (None, False)
+    payload = json.loads(result.content[0].text)
+    assert payload["loaded"] is True
+    assert payload["content"] == "Design boldly."
+    assert payload["execution_target"] == "desktop_device"
+    assert payload["files_available"] is True
+    assert payload["path"] == desktop.local_path
+    assert len(desktop.calls) == 1
+    assert desktop.calls[0]["safe_name"] == "acme__designer"
+    assert desktop.calls[0]["version"] == "3.0.0"
+
+
+@pytest.mark.asyncio
+async def test_load_skill_desktop_sync_failure_degrades_gracefully(
+    catalog: _FakeCatalog,
+) -> None:
+    desktop = _FakeDesktopSandbox(sync_raises=RuntimeError("Unsupported RPC: skills.check"))
+    tool = create_load_skill_tool(
+        catalog=catalog,
+        workspace_id="ws-1",
+        org_id="org-1",
+        sandbox=desktop,
+    )
+    result = await tool.execute(
+        "tc-desk-err", tool.parameters(skill_name="writing"), signal=None, on_update=None
+    )
+    assert result.is_error in (None, False)
+    payload = json.loads(result.content[0].text)
+    assert payload["loaded"] is True
+    assert payload["content"] == "Write clearly.\nUse short sentences."
+    assert payload["execution_target"] == "desktop_device"
+    assert payload["files_available"] is False
+    assert payload["path"] == ""
+    assert payload["error"] is None
 
 
 @pytest.mark.asyncio

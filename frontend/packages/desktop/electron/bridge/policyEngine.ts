@@ -127,6 +127,7 @@ export class PolicyEngine {
   private readonly platform: NodeJS.Platform
   private readonly homeDir: string
   private roots: AuthorizedRootRecord[] = []
+  private readonly managedReadOnlyRoots: string[] = []
   private approvalMode: ApprovalMode = 'ask'
   private aborted = false
 
@@ -135,11 +136,15 @@ export class PolicyEngine {
     platform?: NodeJS.Platform
     homeDir?: string
     initialRoots?: AuthorizedRootRecord[]
+    managedReadOnlyRoots?: string[]
   }) {
     this.filePath = opts?.dataDir ? path.join(opts.dataDir, 'authorized-roots.json') : null
     this.platform = opts?.platform ?? process.platform
     this.homeDir = opts?.homeDir ?? os.homedir()
     this.roots = opts?.initialRoots ? [...opts.initialRoots] : this.loadRoots()
+    this.managedReadOnlyRoots = (opts?.managedReadOnlyRoots ?? []).filter(
+      (p): p is string => typeof p === 'string' && p.trim().length > 0,
+    )
   }
 
   private loadRoots(): AuthorizedRootRecord[] {
@@ -353,6 +358,31 @@ export class PolicyEngine {
       }
     })
     if (!insideAuthorizedRoot) {
+      const insideManagedReadOnly = this.managedReadOnlyRoots.some((rootPath) => {
+        try {
+          return isContainedIn(canonical, resolveCanonicalPath(rootPath), this.platform)
+        } catch {
+          return false
+        }
+      })
+      if (insideManagedReadOnly) {
+        if (riskLevel === 'L0') {
+          return {
+            allowed: true,
+            requiresApproval: false,
+            riskLevel: 'L0',
+            canonicalPath: canonical,
+          }
+        }
+        return {
+          allowed: false,
+          requiresApproval: false,
+          riskLevel,
+          denyCode: 'PATH_OUT_OF_SCOPE',
+          canonicalPath: canonical,
+          reason: `Path is inside read-only managed directory: ${canonical}`,
+        }
+      }
       return {
         allowed: false,
         requiresApproval: false,

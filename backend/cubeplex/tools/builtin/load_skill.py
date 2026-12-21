@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+from typing import Any, Literal
+
 from cubeloop.agent.types import AgentTool, AgentToolResult
 from cubeloop.providers.base import TextContent
+from loguru import logger
 from pydantic import BaseModel, Field
 
-from cubeplex.skills.sandbox_paths import sandbox_skill_dir
+from cubeplex.skills.sandbox_paths import safe_skill_name, sandbox_skill_dir
 from cubeplex.skills.service import SkillCatalogService
+
+ExecutionTarget = Literal["cloud_sandbox", "desktop_device", "none"]
 
 
 class LoadSkillInput(BaseModel):
@@ -25,13 +30,24 @@ class LoadSkillOutput(BaseModel):
     version: str
     loaded: bool
     # Absolute directory the skill's sibling files (scripts/, templates/,
-    # references/) are mounted at in the sandbox. Use this path verbatim — do
-    # not construct it from the skill name yourself. Empty when not loaded.
+    # references/) are mounted at in the current execution environment. Use
+    # this path verbatim — do not construct it from the skill name yourself.
+    # Empty when not loaded or when sibling files are unavailable locally.
     path: str = ""
+    execution_target: ExecutionTarget = "cloud_sandbox"
+    files_available: bool = False
     error: str | None = None
 
     def __str__(self) -> str:
         return self.model_dump_json()
+
+
+def _resolve_execution_target(sandbox: Any | None) -> ExecutionTarget:
+    if sandbox is None:
+        return "none"
+    if getattr(sandbox, "provider_name", None) == "desktop_bridge":
+        return "desktop_device"
+    return "cloud_sandbox"
 
 
 def create_load_skill_tool(
@@ -39,13 +55,9 @@ def create_load_skill_tool(
     catalog: SkillCatalogService,
     workspace_id: str,
     org_id: str,
+    sandbox: Any | None = None,
 ) -> AgentTool[LoadSkillInput]:
-    """Build the cubeloop load_skill tool.
-
-    Mirrors cubeplex.tools.builtin.load_skill.create_load_skill_tool — same tool
-    name, same schema, same business logic.  Only the wrapper shape changes:
-    execute accepts (tool_call_id, args, *, signal, on_update).
-    """
+    """Build the cubeloop load_skill tool."""
 
     async def _execute(
         tool_call_id: str,
@@ -55,6 +67,7 @@ def create_load_skill_tool(
         on_update: object = None,
     ) -> AgentToolResult:
         del tool_call_id, signal, on_update
+        target = _resolve_execution_target(sandbox)
 
         resolved = await catalog.find_enabled_by_name(
             workspace_id, org_id=org_id, name=args.skill_name
@@ -65,6 +78,8 @@ def create_load_skill_tool(
                 content="",
                 version="",
                 loaded=False,
+                execution_target=target,
+                files_available=False,
                 error=f"Skill '{args.skill_name}' is not enabled in this workspace",
             ).model_dump_json()
             return AgentToolResult(content=[TextContent(text=text)], is_error=True)
@@ -77,16 +92,48 @@ def create_load_skill_tool(
                 content="",
                 version=resolved.version,
                 loaded=False,
+                execution_target=target,
+                files_available=False,
                 error=f"Failed to fetch skill content: {e}",
             ).model_dump_json()
             return AgentToolResult(content=[TextContent(text=text)], is_error=True)
+
+        skill_path = ""
+        files_available = False
+        if target == "cloud_sandbox":
+            skill_path = sandbox_skill_dir(resolved.name, resolved.version)
+            files_available = True
+        elif target == "desktop_device" and sandbox is not None and hasattr(sandbox, "sync_skill"):
+            try:
+                skill_path = await sandbox.sync_skill(
+                    workspace_id=workspace_id,
+                    safe_name=safe_skill_name(resolved.name),
+                    version=resolved.version,
+                    content_hash=resolved.content_hash,
+                    load_files=lambda: catalog.list_files_for_sandbox_sync(
+                        resolved.skill_version_id,
+                        storage_prefix=resolved.storage_prefix,
+                    ),
+                )
+                files_available = bool(skill_path)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "desktop skill sync failed for {} ({}): {}",
+                    resolved.name,
+                    resolved.version,
+                    exc,
+                )
+                skill_path = ""
+                files_available = False
 
         text = LoadSkillOutput(
             skill_name=args.skill_name,
             content=content,
             version=resolved.version,
             loaded=True,
-            path=sandbox_skill_dir(resolved.name, resolved.version),
+            path=skill_path,
+            execution_target=target,
+            files_available=files_available,
             error=None,
         ).model_dump_json()
         return AgentToolResult(content=[TextContent(text=text)])

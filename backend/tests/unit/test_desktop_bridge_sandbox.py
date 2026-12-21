@@ -1045,3 +1045,130 @@ def test_protocol_frame_size_caps() -> None:
                 "data": "x" * 262_145,
             }
         )
+
+
+def test_protocol_accepts_skills_rpc_namespace() -> None:
+    from cubeplex.desktop.protocol import RpcRequestFrame
+
+    frame = RpcRequestFrame(
+        request_id="req-skill-1",
+        run_id="run-1",
+        conversation_id="conv-1",
+        namespace="skills",
+        method="check",
+        params={"workspace_id": "ws-1", "safe_name": "writing", "version": "1.0.0"},
+    )
+    assert frame.namespace == "skills"
+
+
+@pytest.mark.asyncio
+async def test_desktop_bridge_sync_skill_cache_hit_skips_file_load() -> None:
+    router = _StubRouter()
+    router.next_result = {
+        "cached": True,
+        "local_path": "/Users/me/Library/Application Support/cubeplex-desktop/skills-cache/ws-1/writing/1.0.0",
+    }
+    sandbox = DesktopBridgeSandbox(
+        device_id="ddev-1",
+        router=router,  # type: ignore[arg-type]
+        run_id="run-1",
+        conversation_id="conv-1",
+    )
+    load_files = AsyncMock(return_value=[("SKILL.md", b"# Writing")])
+
+    local_path = await sandbox.sync_skill(
+        workspace_id="ws-1",
+        safe_name="writing",
+        version="1.0.0",
+        content_hash="hash-1",
+        load_files=load_files,
+    )
+
+    assert local_path == router.next_result["local_path"]
+    load_files.assert_not_awaited()
+    assert len(router.calls) == 1
+    assert router.calls[0]["namespace"] == "skills"
+    assert router.calls[0]["method"] == "check"
+
+
+@pytest.mark.asyncio
+async def test_desktop_bridge_sync_skill_cache_miss_transfers_files() -> None:
+    class _TwoStepRouter(_StubRouter):
+        async def call_rpc(
+            self,
+            device_id: str,
+            *,
+            run_id: str,
+            conversation_id: str,
+            namespace: str,
+            method: str,
+            params: dict[str, Any],
+            timeout_ms: int = 30_000,
+            on_chunk: Any = None,
+        ) -> dict[str, Any]:
+            await super().call_rpc(
+                device_id,
+                run_id=run_id,
+                conversation_id=conversation_id,
+                namespace=namespace,
+                method=method,
+                params=params,
+                timeout_ms=timeout_ms,
+                on_chunk=on_chunk,
+            )
+            if method == "check":
+                return {"cached": False, "local_path": None}
+            return {"local_path": "/tmp/skills-cache/ws-1/acme__tool/2.0.0"}
+
+    router = _TwoStepRouter()
+    sandbox = DesktopBridgeSandbox(
+        device_id="ddev-1",
+        router=router,  # type: ignore[arg-type]
+        run_id="run-1",
+        conversation_id="conv-1",
+    )
+    load_files = AsyncMock(
+        return_value=[
+            ("SKILL.md", b"# Tool"),
+            ("scripts/run.py", b"print('hi')\n"),
+        ]
+    )
+
+    local_path = await sandbox.sync_skill(
+        workspace_id="ws-1",
+        safe_name="acme__tool",
+        version="2.0.0",
+        content_hash="hash-2",
+        load_files=load_files,
+    )
+
+    assert local_path == "/tmp/skills-cache/ws-1/acme__tool/2.0.0"
+    load_files.assert_awaited_once()
+    assert [f"{c['namespace']}.{c['method']}" for c in router.calls] == [
+        "skills.check",
+        "skills.sync",
+    ]
+    sync_files = router.calls[1]["params"]["files"]
+    assert sync_files[0]["path"] == "SKILL.md"
+    assert base64.b64decode(sync_files[1]["content_b64"]) == b"print('hi')\n"
+
+
+@pytest.mark.asyncio
+async def test_desktop_bridge_sync_skill_propagates_translated_error() -> None:
+    router = _StubRouter()
+    router.next_error = DesktopBridgeError("USER_ABORTED", "Kill switch active")
+    sandbox = DesktopBridgeSandbox(
+        device_id="ddev-1",
+        router=router,  # type: ignore[arg-type]
+        run_id="run-1",
+        conversation_id="conv-1",
+    )
+
+    with pytest.raises(SandboxError, match="USER_ABORTED"):
+        await sandbox.sync_skill(
+            workspace_id="ws-1",
+            safe_name="writing",
+            version="1.0.0",
+            content_hash="hash-1",
+            load_files=AsyncMock(return_value=[]),
+        )

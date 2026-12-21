@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
@@ -285,6 +285,61 @@ class DesktopBridgeSandbox(Sandbox):
             yield _gen()
 
         return _stream()
+
+    async def sync_skill(
+        self,
+        *,
+        workspace_id: str,
+        safe_name: str,
+        version: str,
+        content_hash: str,
+        load_files: Callable[[], Awaitable[list[tuple[str, bytes]]]],
+    ) -> str:
+        """Ensure a cloud skill bundle is cached locally on the desktop device.
+
+        Checks the desktop cache first via ``skills.check`` so cache hits avoid
+        reading or transferring files. On a miss, loads files via ``load_files``
+        and transfers them via ``skills.sync``, returning the canonical local path.
+        """
+        check_res = await self._call(
+            "skills",
+            "check",
+            {
+                "workspace_id": workspace_id,
+                "safe_name": safe_name,
+                "version": version,
+                "content_hash": content_hash,
+            },
+        )
+        if check_res.get("cached"):
+            local_path = check_res.get("local_path")
+            if isinstance(local_path, str) and local_path:
+                return local_path
+
+        raw_files = await load_files()
+        encoded_files = [
+            {
+                "path": rel_path,
+                "content_b64": base64.b64encode(data).decode("ascii"),
+            }
+            for rel_path, data in raw_files
+        ]
+        sync_res = await self._call(
+            "skills",
+            "sync",
+            {
+                "workspace_id": workspace_id,
+                "safe_name": safe_name,
+                "version": version,
+                "content_hash": content_hash,
+                "files": encoded_files,
+            },
+            timeout_ms=120_000,
+        )
+        local_path = sync_res.get("local_path")
+        if not isinstance(local_path, str) or not local_path:
+            raise SandboxError("Desktop bridge skills.sync did not return local_path")
+        return local_path
 
     async def is_healthy(self) -> bool:
         return await self._router.is_device_online(self._device_id)

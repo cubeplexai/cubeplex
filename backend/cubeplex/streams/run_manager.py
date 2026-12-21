@@ -4452,6 +4452,7 @@ class RunManager:
                         catalog=skill_catalog,
                         workspace_id=ctx.workspace_id,
                         org_id=ctx.org_id,
+                        sandbox=sandbox,
                     )
                 )
             except Exception as _exc:

@@ -4,6 +4,7 @@ import { BridgeRpcError, type FsRunner } from './fsRunner'
 import type { GuiAutomationAdapter } from './guiAdapter'
 import type { PolicyEngine } from './policyEngine'
 import type { ShellRunner } from './shellRunner'
+import type { SkillCacheManager } from './skillCacheManager'
 import type { DesktopPlatform } from '../shared/types'
 
 export type BridgeConnectionStatus = 'disconnected' | 'connecting' | 'connected'
@@ -16,6 +17,7 @@ interface BridgeWsClientOptions {
   shellRunner: ShellRunner
   browserAdapter?: BrowserAdapter
   guiAdapter?: GuiAutomationAdapter
+  skillCacheManager?: SkillCacheManager
   getConnectionInfo: () => Promise<{
     baseUrl: string
     deviceId: string
@@ -327,6 +329,8 @@ export class BridgeWsClient {
         result = await this.opts.browserAdapter.handle(method, params, requestId, timeoutMs)
       } else if (namespace === 'gui' && this.opts.guiAdapter) {
         result = await this.opts.guiAdapter.handle(requestId, method, params)
+      } else if (namespace === 'skills' && this.opts.skillCacheManager) {
+        result = await this.opts.skillCacheManager.handle(method, params)
       } else if (namespace === 'shell' && method === 'execute') {
         result = await this.opts.shellRunner.execute(requestId, params, (stream, data) => {
           this.sendJson({
