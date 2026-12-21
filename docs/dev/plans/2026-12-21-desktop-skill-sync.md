@@ -84,7 +84,8 @@
 - **Interfaces:**
   - `LoadSkillOutput` adds:
     - `execution_target: Literal["cloud_sandbox", "desktop_device", "none"] = "cloud_sandbox"`
-    - `files_available: bool = True`
+    - `files_available: bool = False`
+    - `sync_error: str | None = None`
   - `create_load_skill_tool(*, catalog: SkillCatalogService, workspace_id: str, org_id: str, sandbox: Any | None = None) -> AgentTool[LoadSkillInput]`
   - `run_manager.py` passes `sandbox=sandbox` into `create_load_skill_tool(...)`.
 - **Core logic:**

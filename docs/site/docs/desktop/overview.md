@@ -22,6 +22,7 @@ Your agent harness, conversation history, memory, skills, and approvals always s
 Local Bridge enforces all boundaries locally inside the desktop client:
 
 - **Authorized Folders**: Agents can only access files and run commands inside folders you explicitly authorize in the **This Mac / This PC** right panel (`+ Add Folder`). Symlinks escaping an authorized folder are unconditionally rejected (`PATH_OUT_OF_SCOPE`).
+- **Managed Read-Only Skill Cache**: When an agent loads a cloud workspace skill via `load_skill`, CubePlex Desktop syncs that skill's bundle on demand into a profile- and workspace-partitioned app-data cache (`<userData>/cubeplex-desktop/skills-cache/<profile>/<workspace>/<skill>/<version>`). Only the loaded skill version directory is granted automatic L0 read-only access; agent writes (`L1`) and shell working directories (`L2`) inside the skill cache remain unconditionally denied (`PATH_OUT_OF_SCOPE`), and cached scripts still require standard shell approval when executed.
 - **Sensitive Path Denylist**: Paths such as `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, macOS Keychains, and browser profile directories are unconditionally blocked even in `Full auto` mode (`SENSITIVE_PATH_DENIED`).
 - **Approval Modes**:
   - `Ask` (default): L0 reads run automatically; L1 file edits and L2 shell commands require confirmation via an in-app approval card (falling back to a native dialog when hidden in the tray).

@@ -75,6 +75,8 @@ export class BridgeWsClient {
     this.opts.fsRunner.killAll()
     this.opts.shellRunner.killAll()
     this.opts.guiAdapter?.killAll()
+    this.opts.skillCacheManager?.killAll()
+    this.opts.policy.clearManagedReadOnlyRoots()
     this.activeRunIds.clear()
     if (this.inFlightRequestIds.size > 0) {
       this.inFlightRequestIds.clear()
@@ -112,6 +114,8 @@ export class BridgeWsClient {
     this.opts.fsRunner.killAll()
     this.opts.shellRunner.killAll()
     this.opts.guiAdapter?.killAll()
+    this.opts.skillCacheManager?.killAll()
+    this.opts.policy.clearManagedReadOnlyRoots()
     void this.opts.browserAdapter?.disconnectAll()
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.sendJson({
@@ -256,6 +260,8 @@ export class BridgeWsClient {
       this.opts.fsRunner.killAll()
       this.opts.shellRunner.killAll()
       this.opts.guiAdapter?.killAll()
+      this.opts.skillCacheManager?.killAll()
+      this.opts.policy.clearManagedReadOnlyRoots()
       this.opts.onCancel?.(true)
       this.activeRunIds.clear()
       if (this.inFlightRequestIds.size > 0) {

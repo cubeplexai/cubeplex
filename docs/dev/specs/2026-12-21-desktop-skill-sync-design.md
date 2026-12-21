@@ -56,7 +56,8 @@ CubePlex runs the agent harness (`cubeloop`, history, memory, skills) on the ser
 - **DI:** `create_load_skill_tool` accepts an optional `sandbox: Any | None = None` parameter (passed from `run_manager.py`, matching `make_view_images_tool`).
 - **`LoadSkillOutput` additions:**
   - `execution_target: Literal["cloud_sandbox", "desktop_device", "none"] = "cloud_sandbox"`
-  - `files_available: bool = True`
+  - `files_available: bool = False`
+  - `sync_error: str | None = None`
 - **Path resolution rules inside `load_skill._execute`:**
   - `sandbox is None`: `execution_target="none"`, `path=""`, `files_available=False`.
   - `getattr(sandbox, "provider_name", None) == "desktop_bridge"` (i.e. `DesktopBridgeSandbox`):
@@ -75,7 +76,7 @@ CubePlex runs the agent harness (`cubeloop`, history, memory, skills) on the ser
 - **Kill switch active:** `SkillCacheManager` rejects `skills.check` and `skills.sync` with `USER_ABORTED`, so `load_skill` degrades without writing to disk.
 - **Registry skills with colons (`acme:my-skill`):** Normalized via `safe_skill_name()` (`acme__my-skill`) on the backend before sending `safe_name` over the bridge, ensuring Windows-safe directory names.
 - **Re-published skill with same version but changed content:** `content_hash` mismatch on `skills.check` triggers a fresh `skills.sync` and atomic directory replacement.
-- **Existing unit tests calling `create_load_skill_tool` without `sandbox`:** Keep default `sandbox=None`? Wait — existing tests in `test_load_skill.py` expect `/workspace/.skills/...` when calling `create_load_skill_tool(catalog=..., workspace_id=..., org_id=...)` without a sandbox argument. In `run_manager.py`, we always pass `sandbox=sandbox` explicitly; if `sandbox` is omitted (sentinel `_UNSET`), or we update `test_load_skill.py` to pass a cloud sandbox / test all three modes explicitly. Updating `test_load_skill.py` explicitly is cleaner and avoids hidden default behavior.
+- **Existing unit tests calling `create_load_skill_tool` without `sandbox`:** `create_load_skill_tool` defaults `sandbox=None` (`execution_target="none"`, `path=""`, `files_available=False`), and `run_manager.py` always passes `sandbox=sandbox` explicitly. Unit tests in `test_load_skill.py` explicitly cover cloud sandbox, desktop device, and `sandbox=None`.
 
 ## Out of Scope
 

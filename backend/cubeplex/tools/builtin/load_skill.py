@@ -36,6 +36,7 @@ class LoadSkillOutput(BaseModel):
     path: str = ""
     execution_target: ExecutionTarget = "cloud_sandbox"
     files_available: bool = False
+    sync_error: str | None = None
     error: str | None = None
 
     def __str__(self) -> str:
@@ -48,6 +49,14 @@ def _resolve_execution_target(sandbox: Any | None) -> ExecutionTarget:
     if getattr(sandbox, "provider_name", None) == "desktop_bridge":
         return "desktop_device"
     return "cloud_sandbox"
+
+
+def _is_user_abort_error(exc: Exception) -> bool:
+    code = getattr(exc, "code", None)
+    if code in {"USER_ABORTED", "KILL_SWITCH_ACTIVE"}:
+        return True
+    msg = str(exc)
+    return msg.startswith("[USER_ABORTED]") or msg.startswith("[KILL_SWITCH_ACTIVE]")
 
 
 def create_load_skill_tool(
@@ -100,6 +109,7 @@ def create_load_skill_tool(
 
         skill_path = ""
         files_available = False
+        sync_error: str | None = None
         if target == "cloud_sandbox":
             skill_path = sandbox_skill_dir(resolved.name, resolved.version)
             files_available = True
@@ -116,7 +126,20 @@ def create_load_skill_tool(
                     ),
                 )
                 files_available = bool(skill_path)
+                if not files_available:
+                    sync_error = "Skill catalog returned no files to sync"
             except Exception as exc:  # noqa: BLE001
+                if _is_user_abort_error(exc):
+                    text = LoadSkillOutput(
+                        skill_name=args.skill_name,
+                        content="",
+                        version=resolved.version,
+                        loaded=False,
+                        execution_target=target,
+                        files_available=False,
+                        error=str(exc),
+                    ).model_dump_json()
+                    return AgentToolResult(content=[TextContent(text=text)], is_error=True)
                 logger.warning(
                     "desktop skill sync failed for {} ({}): {}",
                     resolved.name,
@@ -125,6 +148,7 @@ def create_load_skill_tool(
                 )
                 skill_path = ""
                 files_available = False
+                sync_error = str(exc)
 
         text = LoadSkillOutput(
             skill_name=args.skill_name,
@@ -134,6 +158,7 @@ def create_load_skill_tool(
             path=skill_path,
             execution_target=target,
             files_available=files_available,
+            sync_error=sync_error,
             error=None,
         ).model_dump_json()
         return AgentToolResult(content=[TextContent(text=text)])
@@ -143,11 +168,11 @@ def create_load_skill_tool(
         description=(
             "Read a skill's instructions. Follow the SKILL.md content returned in "
             "this tool result for the current task. The result also includes its "
-            "version and `path` — the exact sandbox directory holding the skill's "
-            "sibling files (scripts/, templates/, references/). Use that `path` "
-            "verbatim to reference those files; do not build the path from the "
-            "skill name. Skills are listed in your system prompt; pass the exact "
-            "name."
+            "version and `path` — the exact directory in the current execution "
+            "environment holding the skill's sibling files (scripts/, templates/, "
+            "references/). Use that `path` verbatim to reference those files; do "
+            "not build the path from the skill name. Skills are listed in your "
+            "system prompt; pass the exact name."
         ),
         parameters=LoadSkillInput,
         execute=_execute,

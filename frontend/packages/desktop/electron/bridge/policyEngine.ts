@@ -66,7 +66,7 @@ function normalizeForComparison(p: string, platform: NodeJS.Platform): string {
   return platform === 'darwin' || platform === 'win32' ? resolved.toLowerCase() : resolved
 }
 
-function isContainedIn(child: string, parent: string, platform: NodeJS.Platform): boolean {
+export function isContainedIn(child: string, parent: string, platform: NodeJS.Platform): boolean {
   const normChild = normalizeForComparison(child, platform)
   const normParent = normalizeForComparison(parent, platform)
   const rel = path.relative(normParent, normChild)
@@ -127,7 +127,7 @@ export class PolicyEngine {
   private readonly platform: NodeJS.Platform
   private readonly homeDir: string
   private roots: AuthorizedRootRecord[] = []
-  private readonly managedReadOnlyRoots: string[] = []
+  private readonly managedReadOnlyRoots = new Set<string>()
   private approvalMode: ApprovalMode = 'ask'
   private aborted = false
 
@@ -142,9 +142,11 @@ export class PolicyEngine {
     this.platform = opts?.platform ?? process.platform
     this.homeDir = opts?.homeDir ?? os.homedir()
     this.roots = opts?.initialRoots ? [...opts.initialRoots] : this.loadRoots()
-    this.managedReadOnlyRoots = (opts?.managedReadOnlyRoots ?? []).filter(
-      (p): p is string => typeof p === 'string' && p.trim().length > 0,
-    )
+    for (const p of opts?.managedReadOnlyRoots ?? []) {
+      if (typeof p === 'string' && p.trim().length > 0) {
+        this.managedReadOnlyRoots.add(p)
+      }
+    }
   }
 
   private loadRoots(): AuthorizedRootRecord[] {
@@ -248,6 +250,16 @@ export class PolicyEngine {
   removeRoot(rootId: string): void {
     this.roots = this.roots.filter((r) => r.id !== rootId)
     this.saveRoots()
+  }
+
+  addManagedReadOnlyRoot(rawPath: string): void {
+    if (typeof rawPath === 'string' && rawPath.trim().length > 0) {
+      this.managedReadOnlyRoots.add(rawPath)
+    }
+  }
+
+  clearManagedReadOnlyRoots(): void {
+    this.managedReadOnlyRoots.clear()
   }
 
   private isSensitivePath(canonicalPath: string): boolean {
@@ -358,13 +370,17 @@ export class PolicyEngine {
       }
     })
     if (!insideAuthorizedRoot) {
-      const insideManagedReadOnly = this.managedReadOnlyRoots.some((rootPath) => {
+      let insideManagedReadOnly = false
+      for (const rootPath of this.managedReadOnlyRoots) {
         try {
-          return isContainedIn(canonical, resolveCanonicalPath(rootPath), this.platform)
+          if (isContainedIn(canonical, resolveCanonicalPath(rootPath), this.platform)) {
+            insideManagedReadOnly = true
+            break
+          }
         } catch {
-          return false
+          // Ignore unresolvable managed root entries.
         }
-      })
+      }
       if (insideManagedReadOnly) {
         if (riskLevel === 'L0') {
           return {

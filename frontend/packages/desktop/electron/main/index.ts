@@ -272,8 +272,10 @@ async function bootstrap(): Promise<void> {
   const skillsCacheRoot = path.join(dataDir, 'skills-cache')
   let settings = loadSettings(dataDir)
   const profiles = new ProfileStore(dataDir)
-  const policy = new PolicyEngine({ dataDir, managedReadOnlyRoots: [skillsCacheRoot] })
-  const skillCacheManager = new SkillCacheManager(skillsCacheRoot, policy)
+  const policy = new PolicyEngine({ dataDir })
+  const skillCacheManager = new SkillCacheManager(skillsCacheRoot, policy, {
+    getProfileId: () => profiles.getActive().id,
+  })
 
   let emitBridgeState = () => {}
   const approvalManager = new LocalApprovalManager({

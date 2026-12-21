@@ -25,16 +25,15 @@ describe('SkillCacheManager', () => {
   it('caches synced skill files, hits on matching content_hash, and replaces on hash change', async () => {
     const tmp = makeTmpDir()
     const cacheRoot = path.join(tmp, 'skills-cache')
-    const policy = new PolicyEngine({
-      homeDir: tmp,
-      managedReadOnlyRoots: [cacheRoot],
+    const policy = new PolicyEngine({ homeDir: tmp })
+    const manager = new SkillCacheManager(cacheRoot, policy, {
+      getProfileId: () => 'profile-a',
     })
-    const manager = new SkillCacheManager(cacheRoot, policy)
 
     const miss = await manager.handle('check', {
       workspace_id: 'ws-1',
       safe_name: 'acme__designer',
-      version: '1.0.0',
+      version: '1.0.0+build.1',
       content_hash: 'hash-v1',
     })
     expect(miss).toEqual({ cached: false, local_path: null })
@@ -42,7 +41,7 @@ describe('SkillCacheManager', () => {
     const synced = await manager.handle('sync', {
       workspace_id: 'ws-1',
       safe_name: 'acme__designer',
-      version: '1.0.0',
+      version: '1.0.0+build.1',
       content_hash: 'hash-v1',
       files: [
         { path: 'SKILL.md', content_b64: Buffer.from('# Designer\n').toString('base64') },
@@ -57,7 +56,7 @@ describe('SkillCacheManager', () => {
       ],
     })
     const localPath = String(synced.local_path)
-    expect(localPath).toContain(path.join('ws-1', 'acme__designer', '1.0.0'))
+    expect(localPath).toContain(path.join('profile-a', 'ws-1', 'acme__designer', '1.0.0+build.1'))
     expect(fs.readFileSync(path.join(localPath, 'references', 'style.md'), 'utf-8')).toBe(
       'Use grid layout.',
     )
@@ -65,40 +64,46 @@ describe('SkillCacheManager', () => {
     const hit = await manager.handle('check', {
       workspace_id: 'ws-1',
       safe_name: 'acme__designer',
-      version: '1.0.0',
+      version: '1.0.0+build.1',
       content_hash: 'hash-v1',
     })
     expect(hit).toEqual({ cached: true, local_path: localPath })
 
-    // Re-sync with updated hash replaces stale files cleanly.
-    const hashMiss = await manager.handle('check', {
+    // Deleting a tracked file invalidates cache integrity on check.
+    fs.unlinkSync(path.join(localPath, 'references', 'style.md'))
+    const corrupted = await manager.handle('check', {
       workspace_id: 'ws-1',
       safe_name: 'acme__designer',
-      version: '1.0.0',
-      content_hash: 'hash-v2',
+      version: '1.0.0+build.1',
+      content_hash: 'hash-v1',
     })
-    expect(hashMiss).toEqual({ cached: false, local_path: null })
+    expect(corrupted).toEqual({ cached: false, local_path: null })
 
+    // Re-sync with updated hash replaces stale files cleanly.
     await manager.handle('sync', {
       workspace_id: 'ws-1',
       safe_name: 'acme__designer',
-      version: '1.0.0',
+      version: '1.0.0+build.1',
       content_hash: 'hash-v2',
       files: [{ path: 'SKILL.md', content_b64: Buffer.from('# V2\n').toString('base64') }],
     })
-    expect(fs.existsSync(path.join(localPath, 'references', 'style.md'))).toBe(false)
+    expect(fs.existsSync(path.join(localPath, 'scripts', 'run.py'))).toBe(false)
     expect(fs.readFileSync(path.join(localPath, 'SKILL.md'), 'utf-8')).toBe('# V2\n')
   })
 
-  it('allows FsRunner L0 reads inside synced skill cache and denies L1 writes', async () => {
+  it('scopes L0 reads to synced skill dir only, blocks parent listing and cross-workspace reads, and denies L1 writes', async () => {
     const tmp = makeTmpDir()
     const cacheRoot = path.join(tmp, 'skills-cache')
-    const policy = new PolicyEngine({
-      homeDir: tmp,
-      managedReadOnlyRoots: [cacheRoot],
+    const policy = new PolicyEngine({ homeDir: tmp })
+    const manager = new SkillCacheManager(cacheRoot, policy, {
+      getProfileId: () => 'profile-a',
     })
-    const manager = new SkillCacheManager(cacheRoot, policy)
     const fsRunner = new FsRunner(policy)
+
+    // Pre-existing skill cached for another workspace must stay inaccessible.
+    const otherWsFile = path.join(cacheRoot, 'profile-a', 'ws-other', 'secret', '1.0.0', 'SKILL.md')
+    fs.mkdirSync(path.dirname(otherWsFile), { recursive: true })
+    fs.writeFileSync(otherWsFile, 'other workspace secret')
 
     const synced = await manager.handle('sync', {
       workspace_id: 'ws-1',
@@ -114,6 +119,15 @@ describe('SkillCacheManager', () => {
     const readRes = await fsRunner.handle('read_text', { path: docPath })
     expect(readRes.content).toBe('Read me')
 
+    // Listing cacheRoot or reading another workspace's cached skill is denied.
+    await expect(fsRunner.handle('list_dir', { path: cacheRoot })).rejects.toMatchObject({
+      code: 'PATH_OUT_OF_SCOPE',
+    })
+    await expect(fsRunner.handle('read_text', { path: otherWsFile })).rejects.toMatchObject({
+      code: 'PATH_OUT_OF_SCOPE',
+    })
+
+    // Writes inside synced skill cache are denied.
     await expect(
       fsRunner.handle('write_bytes', {
         path: docPath,
@@ -122,54 +136,140 @@ describe('SkillCacheManager', () => {
     ).rejects.toMatchObject({ code: 'PATH_OUT_OF_SCOPE' })
   })
 
-  it('rejects path traversal, reserved meta filename, invalid segments, and kill switch', async () => {
+  it('serializes concurrent syncs for the same skill without clobbering targetDir', async () => {
     const tmp = makeTmpDir()
     const cacheRoot = path.join(tmp, 'skills-cache')
-    const policy = new PolicyEngine({
-      homeDir: tmp,
-      managedReadOnlyRoots: [cacheRoot],
-    })
+    const policy = new PolicyEngine({ homeDir: tmp })
     const manager = new SkillCacheManager(cacheRoot, policy)
 
+    const payload = {
+      workspace_id: 'ws-1',
+      safe_name: 'parallel',
+      version: '1.0.0',
+      content_hash: 'hash-same',
+      files: [{ path: 'SKILL.md', content_b64: Buffer.from('# Concurrent\n').toString('base64') }],
+    }
+    const results = await Promise.all([
+      manager.handle('sync', payload),
+      manager.handle('sync', payload),
+      manager.handle('sync', payload),
+    ])
+
+    const expectedPath = String(results[0].local_path)
+    for (const res of results) {
+      expect(res.local_path).toBe(expectedPath)
+    }
+    expect(fs.readFileSync(path.join(expectedPath, 'SKILL.md'), 'utf-8')).toBe('# Concurrent\n')
+  })
+
+  it('supports chunked sync_begin / sync_chunk / sync_commit and sync_abort cleanup', async () => {
+    const tmp = makeTmpDir()
+    const cacheRoot = path.join(tmp, 'skills-cache')
+    const policy = new PolicyEngine({ homeDir: tmp })
+    const manager = new SkillCacheManager(cacheRoot, policy)
+
+    const begin = await manager.handle('sync_begin', {
+      workspace_id: 'ws-1',
+      safe_name: 'big-skill',
+      version: '1.0.0',
+      content_hash: 'hash-big',
+    })
+    const syncId = String(begin.sync_id)
+    await manager.handle('sync_chunk', {
+      sync_id: syncId,
+      path: 'data/part.txt',
+      content_b64: Buffer.from('hello ').toString('base64'),
+      append: false,
+    })
+    await manager.handle('sync_chunk', {
+      sync_id: syncId,
+      path: 'data/part.txt',
+      content_b64: Buffer.from('world').toString('base64'),
+      append: true,
+    })
+    const committed = await manager.handle('sync_commit', { sync_id: syncId })
+    const localPath = String(committed.local_path)
+    expect(fs.readFileSync(path.join(localPath, 'data', 'part.txt'), 'utf-8')).toBe('hello world')
+
+    // Abort cleans up staged session cleanly.
+    const begin2 = await manager.handle('sync_begin', {
+      workspace_id: 'ws-1',
+      safe_name: 'aborted-skill',
+      version: '1.0.0',
+      content_hash: 'hash-abort',
+    })
+    await manager.handle('sync_abort', { sync_id: begin2.sync_id })
+    await expect(manager.handle('sync_commit', { sync_id: begin2.sync_id })).rejects.toMatchObject({
+      code: 'INVALID_PARAMS',
+    })
+  })
+
+  it('rejects empty bundles, path traversal, case-insensitive meta collision, Windows unsafe paths, symlink escapes, and kill switch', async () => {
+    const tmp = makeTmpDir()
+    const cacheRoot = path.join(tmp, 'skills-cache')
+    const outsideDir = path.join(tmp, 'outside')
+    fs.mkdirSync(outsideDir, { recursive: true })
+    const policy = new PolicyEngine({ homeDir: tmp })
+    const manager = new SkillCacheManager(cacheRoot, policy)
+
+    // Empty files array rejected.
     await expect(
       manager.handle('sync', {
         workspace_id: 'ws-1',
         safe_name: 'writing',
         version: '1.0.0',
         content_hash: 'h1',
-        files: [{ path: '../escape.txt', content_b64: Buffer.from('x').toString('base64') }],
+        files: [],
       }),
     ).rejects.toMatchObject({ code: 'INVALID_PARAMS' })
 
+    // Traversal, absolute path, case-insensitive meta filename, Windows reserved name, ADS.
+    for (const badPath of [
+      '../escape.txt',
+      '/abs/file.txt',
+      '.SKILL-META.JSON',
+      'scripts/CON.txt',
+      'file.txt:stream',
+      'dir./file.txt',
+    ]) {
+      await expect(
+        manager.handle('sync', {
+          workspace_id: 'ws-1',
+          safe_name: 'writing',
+          version: '1.0.0',
+          content_hash: 'h1',
+          files: [{ path: badPath, content_b64: Buffer.from('x').toString('base64') }],
+        }),
+      ).rejects.toMatchObject({ code: 'INVALID_PARAMS' })
+    }
+
+    // Invalid segment (traversal or Windows reserved name).
+    for (const badWs of ['../ws-1', 'CON', 'ws.']) {
+      await expect(
+        manager.handle('check', {
+          workspace_id: badWs,
+          safe_name: 'writing',
+          version: '1.0.0',
+          content_hash: 'h1',
+        }),
+      ).rejects.toMatchObject({ code: 'INVALID_PARAMS' })
+    }
+
+    // Symlinked ancestor inside cacheRoot escaping outside cacheRoot is rejected.
+    const profileDir = path.join(cacheRoot, 'default')
+    fs.mkdirSync(profileDir, { recursive: true })
+    fs.symlinkSync(outsideDir, path.join(profileDir, 'ws-sym'))
     await expect(
       manager.handle('sync', {
-        workspace_id: 'ws-1',
+        workspace_id: 'ws-sym',
         safe_name: 'writing',
         version: '1.0.0',
         content_hash: 'h1',
-        files: [{ path: '/abs/file.txt', content_b64: Buffer.from('x').toString('base64') }],
+        files: [{ path: 'SKILL.md', content_b64: Buffer.from('x').toString('base64') }],
       }),
-    ).rejects.toMatchObject({ code: 'INVALID_PARAMS' })
+    ).rejects.toMatchObject({ code: 'PATH_OUT_OF_SCOPE' })
 
-    await expect(
-      manager.handle('sync', {
-        workspace_id: 'ws-1',
-        safe_name: 'writing',
-        version: '1.0.0',
-        content_hash: 'h1',
-        files: [{ path: '.skill-meta.json', content_b64: Buffer.from('{}').toString('base64') }],
-      }),
-    ).rejects.toMatchObject({ code: 'INVALID_PARAMS' })
-
-    await expect(
-      manager.handle('check', {
-        workspace_id: '../ws-1',
-        safe_name: 'writing',
-        version: '1.0.0',
-        content_hash: 'h1',
-      }),
-    ).rejects.toMatchObject({ code: 'INVALID_PARAMS' })
-
+    // Kill switch aborts check and sync.
     policy.activateKillSwitch()
     await expect(
       manager.handle('check', {

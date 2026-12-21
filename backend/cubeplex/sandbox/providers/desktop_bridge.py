@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from datetime import UTC, datetime
 from typing import Any
 
@@ -20,6 +21,15 @@ from cubeplex.sandbox.base import (
     SandboxError,
     SandboxFileTooLargeError,
 )
+from cubeplex.skills.content_hash import compute_skill_version_hash
+
+_SINGLE_FRAME_SKILL_SYNC_BYTES = 2 * 1024 * 1024
+_CHUNKED_SKILL_SYNC_BYTES = 1024 * 1024
+_OFFLOAD_ENCODE_THRESHOLD_BYTES = 256 * 1024
+
+
+def _b64_encode(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
 
 
 def _parse_iso_dt(value: Any) -> datetime:
@@ -297,48 +307,129 @@ class DesktopBridgeSandbox(Sandbox):
     ) -> str:
         """Ensure a cloud skill bundle is cached locally on the desktop device.
 
-        Checks the desktop cache first via ``skills.check`` so cache hits avoid
-        reading or transferring files. On a miss, loads files via ``load_files``
-        and transfers them via ``skills.sync``, returning the canonical local path.
+        Checks the desktop cache first via ``skills.check`` when ``content_hash``
+        is present so cache hits avoid reading or transferring files. On a miss
+        (or legacy rows with an empty ``content_hash``), loads files via
+        ``load_files`` and transfers them via ``skills.sync`` (<= 2 MiB) or
+        chunked ``skills.sync_begin`` / ``sync_chunk`` / ``sync_commit``.
+        Returns ``""`` when the catalog has no files so an empty bundle never
+        poisons the desktop cache.
         """
-        check_res = await self._call(
-            "skills",
-            "check",
-            {
-                "workspace_id": workspace_id,
-                "safe_name": safe_name,
-                "version": version,
-                "content_hash": content_hash,
-            },
-        )
-        if check_res.get("cached"):
-            local_path = check_res.get("local_path")
-            if isinstance(local_path, str) and local_path:
-                return local_path
+        effective_hash = content_hash.strip()
+        if effective_hash:
+            check_res = await self._call(
+                "skills",
+                "check",
+                {
+                    "workspace_id": workspace_id,
+                    "safe_name": safe_name,
+                    "version": version,
+                    "content_hash": effective_hash,
+                },
+            )
+            if check_res.get("cached"):
+                local_path = check_res.get("local_path")
+                if isinstance(local_path, str) and local_path:
+                    return local_path
 
         raw_files = await load_files()
-        encoded_files = [
-            {
-                "path": rel_path,
-                "content_b64": base64.b64encode(data).decode("ascii"),
-            }
-            for rel_path, data in raw_files
-        ]
-        sync_res = await self._call(
+        if not raw_files:
+            return ""
+
+        total_bytes = sum(len(data) for _, data in raw_files)
+        if not effective_hash:
+            effective_hash = await compute_skill_version_hash(dict(raw_files))
+
+        if total_bytes <= _SINGLE_FRAME_SKILL_SYNC_BYTES:
+
+            def _encode_all() -> list[dict[str, str]]:
+                return [
+                    {
+                        "path": rel_path,
+                        "content_b64": base64.b64encode(data).decode("ascii"),
+                    }
+                    for rel_path, data in raw_files
+                ]
+
+            encoded_files = (
+                await asyncio.to_thread(_encode_all)
+                if total_bytes > _OFFLOAD_ENCODE_THRESHOLD_BYTES
+                else _encode_all()
+            )
+            sync_res = await self._call(
+                "skills",
+                "sync",
+                {
+                    "workspace_id": workspace_id,
+                    "safe_name": safe_name,
+                    "version": version,
+                    "content_hash": effective_hash,
+                    "files": encoded_files,
+                },
+                timeout_ms=120_000,
+            )
+            local_path = sync_res.get("local_path")
+            if not isinstance(local_path, str) or not local_path:
+                raise SandboxError("Desktop bridge skills.sync did not return local_path")
+            return local_path
+
+        begin_res = await self._call(
             "skills",
-            "sync",
+            "sync_begin",
             {
                 "workspace_id": workspace_id,
                 "safe_name": safe_name,
                 "version": version,
-                "content_hash": content_hash,
-                "files": encoded_files,
+                "content_hash": effective_hash,
             },
-            timeout_ms=120_000,
         )
-        local_path = sync_res.get("local_path")
+        sync_id = begin_res.get("sync_id")
+        if not isinstance(sync_id, str) or not sync_id:
+            raise SandboxError("Desktop bridge skills.sync_begin did not return sync_id")
+
+        try:
+            for rel_path, data in raw_files:
+                if not data:
+                    await self._call(
+                        "skills",
+                        "sync_chunk",
+                        {
+                            "sync_id": sync_id,
+                            "path": rel_path,
+                            "content_b64": "",
+                            "append": False,
+                        },
+                        timeout_ms=60_000,
+                    )
+                    continue
+                for offset in range(0, len(data), _CHUNKED_SKILL_SYNC_BYTES):
+                    chunk = data[offset : offset + _CHUNKED_SKILL_SYNC_BYTES]
+                    b64 = await asyncio.to_thread(_b64_encode, chunk)
+                    await self._call(
+                        "skills",
+                        "sync_chunk",
+                        {
+                            "sync_id": sync_id,
+                            "path": rel_path,
+                            "content_b64": b64,
+                            "append": offset > 0,
+                        },
+                        timeout_ms=60_000,
+                    )
+            commit_res = await self._call(
+                "skills",
+                "sync_commit",
+                {"sync_id": sync_id},
+                timeout_ms=60_000,
+            )
+        except Exception:
+            with suppress(Exception):
+                await self._call("skills", "sync_abort", {"sync_id": sync_id})
+            raise
+
+        local_path = commit_res.get("local_path")
         if not isinstance(local_path, str) or not local_path:
-            raise SandboxError("Desktop bridge skills.sync did not return local_path")
+            raise SandboxError("Desktop bridge skills.sync_commit did not return local_path")
         return local_path
 
     async def is_healthy(self) -> bool:

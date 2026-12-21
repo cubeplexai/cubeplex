@@ -1064,9 +1064,10 @@ def test_protocol_accepts_skills_rpc_namespace() -> None:
 @pytest.mark.asyncio
 async def test_desktop_bridge_sync_skill_cache_hit_skips_file_load() -> None:
     router = _StubRouter()
+    cached_dir = "/Users/me/Library/Application Support/cubeplex-desktop/skills-cache/ws-1/w/1.0.0"
     router.next_result = {
         "cached": True,
-        "local_path": "/Users/me/Library/Application Support/cubeplex-desktop/skills-cache/ws-1/writing/1.0.0",
+        "local_path": cached_dir,
     }
     sandbox = DesktopBridgeSandbox(
         device_id="ddev-1",
@@ -1084,11 +1085,168 @@ async def test_desktop_bridge_sync_skill_cache_hit_skips_file_load() -> None:
         load_files=load_files,
     )
 
-    assert local_path == router.next_result["local_path"]
+    assert local_path == cached_dir
     load_files.assert_not_awaited()
     assert len(router.calls) == 1
     assert router.calls[0]["namespace"] == "skills"
     assert router.calls[0]["method"] == "check"
+
+
+@pytest.mark.asyncio
+async def test_desktop_bridge_sync_skill_empty_hash_computes_fallback_digest() -> None:
+    router = _StubRouter()
+    router.next_result = {"local_path": "/tmp/skills-cache/default/ws-1/legacy/1.0.0"}
+    sandbox = DesktopBridgeSandbox(
+        device_id="ddev-1",
+        router=router,  # type: ignore[arg-type]
+        run_id="run-1",
+        conversation_id="conv-1",
+    )
+    load_files = AsyncMock(return_value=[("SKILL.md", b"# Legacy")])
+
+    local_path = await sandbox.sync_skill(
+        workspace_id="ws-1",
+        safe_name="legacy",
+        version="1.0.0",
+        content_hash="",
+        load_files=load_files,
+    )
+
+    assert local_path == "/tmp/skills-cache/default/ws-1/legacy/1.0.0"
+    assert [f"{c['namespace']}.{c['method']}" for c in router.calls] == ["skills.sync"]
+    assert router.calls[0]["params"]["content_hash"].startswith("sha256:")
+    assert len(router.calls[0]["params"]["content_hash"]) == 71
+
+
+@pytest.mark.asyncio
+async def test_desktop_bridge_sync_skill_empty_files_returns_empty_without_sync() -> None:
+    class _MissRouter(_StubRouter):
+        async def call_rpc(
+            self,
+            device_id: str,
+            *,
+            run_id: str,
+            conversation_id: str,
+            namespace: str,
+            method: str,
+            params: dict[str, Any],
+            timeout_ms: int = 30_000,
+            on_chunk: Any = None,
+        ) -> dict[str, Any]:
+            await super().call_rpc(
+                device_id,
+                run_id=run_id,
+                conversation_id=conversation_id,
+                namespace=namespace,
+                method=method,
+                params=params,
+                timeout_ms=timeout_ms,
+                on_chunk=on_chunk,
+            )
+            return {"cached": False, "local_path": None}
+
+    router = _MissRouter()
+    sandbox = DesktopBridgeSandbox(
+        device_id="ddev-1",
+        router=router,  # type: ignore[arg-type]
+        run_id="run-1",
+        conversation_id="conv-1",
+    )
+    local_path = await sandbox.sync_skill(
+        workspace_id="ws-1",
+        safe_name="empty-skill",
+        version="1.0.0",
+        content_hash="hash-empty",
+        load_files=AsyncMock(return_value=[]),
+    )
+    assert local_path == ""
+    assert [f"{c['namespace']}.{c['method']}" for c in router.calls] == ["skills.check"]
+
+
+@pytest.mark.asyncio
+async def test_desktop_bridge_sync_skill_large_bundle_uses_chunked_protocol() -> None:
+    class _ChunkedRouter(_StubRouter):
+        async def call_rpc(
+            self,
+            device_id: str,
+            *,
+            run_id: str,
+            conversation_id: str,
+            namespace: str,
+            method: str,
+            params: dict[str, Any],
+            timeout_ms: int = 30_000,
+            on_chunk: Any = None,
+        ) -> dict[str, Any]:
+            await super().call_rpc(
+                device_id,
+                run_id=run_id,
+                conversation_id=conversation_id,
+                namespace=namespace,
+                method=method,
+                params=params,
+                timeout_ms=timeout_ms,
+                on_chunk=on_chunk,
+            )
+            if method == "check":
+                return {"cached": False, "local_path": None}
+            if method == "sync_begin":
+                return {"sync_id": "sync-42"}
+            if method == "sync_chunk":
+                return {"ok": True}
+            if method == "sync_commit":
+                return {"local_path": "/tmp/skills-cache/default/ws-1/big/1.0.0"}
+            return {}
+
+    router = _ChunkedRouter()
+    sandbox = DesktopBridgeSandbox(
+        device_id="ddev-1",
+        router=router,  # type: ignore[arg-type]
+        run_id="run-1",
+        conversation_id="conv-1",
+    )
+    # > 2 MiB triggers chunked sync (3 chunks of 1 MiB / 1 MiB / 0.5 MiB).
+    big_blob = b"A" * (2 * 1024 * 1024 + 512 * 1024)
+    local_path = await sandbox.sync_skill(
+        workspace_id="ws-1",
+        safe_name="big",
+        version="1.0.0",
+        content_hash="hash-big",
+        load_files=AsyncMock(return_value=[("blob.bin", big_blob)]),
+    )
+    assert local_path == "/tmp/skills-cache/default/ws-1/big/1.0.0"
+    methods = [f"{c['namespace']}.{c['method']}" for c in router.calls]
+    assert methods == [
+        "skills.check",
+        "skills.sync_begin",
+        "skills.sync_chunk",
+        "skills.sync_chunk",
+        "skills.sync_chunk",
+        "skills.sync_commit",
+    ]
+    assert router.calls[2]["params"]["append"] is False
+    assert router.calls[3]["params"]["append"] is True
+    assert router.calls[4]["params"]["append"] is True
+
+
+@pytest.mark.asyncio
+async def test_desktop_bridge_sync_skill_missing_local_path_raises() -> None:
+    router = _StubRouter()
+    router.next_result = {"cached": False}
+    sandbox = DesktopBridgeSandbox(
+        device_id="ddev-1",
+        router=router,  # type: ignore[arg-type]
+        run_id="run-1",
+        conversation_id="conv-1",
+    )
+    with pytest.raises(SandboxError, match="local_path"):
+        await sandbox.sync_skill(
+            workspace_id="ws-1",
+            safe_name="broken",
+            version="1.0.0",
+            content_hash="hash-broken",
+            load_files=AsyncMock(return_value=[("SKILL.md", b"# Hi")]),
+        )
 
 
 @pytest.mark.asyncio

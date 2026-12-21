@@ -44,7 +44,7 @@ class _FakeDesktopSandbox:
     def __init__(
         self,
         *,
-        local_path: str = "/Users/me/Library/Application Support/cubeplex-desktop/skills-cache/ws-1/writing/1.0.0",
+        local_path: str = "/tmp/cubeplex-desktop/skills-cache/ws-1/writing/1.0.0",
         sync_raises: Exception | None = None,
     ) -> None:
         self.local_path = local_path
@@ -217,7 +217,7 @@ async def test_load_skill_without_sandbox_returns_empty_path(catalog: _FakeCatal
 async def test_load_skill_desktop_syncs_and_returns_local_path() -> None:
     catalog = _FakeCatalog({"acme:designer": ("3.0.0", "Design boldly.")})
     desktop = _FakeDesktopSandbox(
-        local_path="/Users/me/Library/Application Support/cubeplex-desktop/skills-cache/ws-1/acme__designer/3.0.0"
+        local_path="/tmp/cubeplex-desktop/skills-cache/ws-1/acme__designer/3.0.0"
     )
     tool = create_load_skill_tool(
         catalog=catalog,
@@ -234,6 +234,7 @@ async def test_load_skill_desktop_syncs_and_returns_local_path() -> None:
     assert payload["content"] == "Design boldly."
     assert payload["execution_target"] == "desktop_device"
     assert payload["files_available"] is True
+    assert payload["sync_error"] is None
     assert payload["path"] == desktop.local_path
     assert len(desktop.calls) == 1
     assert desktop.calls[0]["safe_name"] == "acme__designer"
@@ -262,6 +263,32 @@ async def test_load_skill_desktop_sync_failure_degrades_gracefully(
     assert payload["files_available"] is False
     assert payload["path"] == ""
     assert payload["error"] is None
+    assert "Unsupported RPC" in payload["sync_error"]
+
+
+@pytest.mark.asyncio
+async def test_load_skill_desktop_user_aborted_is_not_masked(
+    catalog: _FakeCatalog,
+) -> None:
+    from cubeplex.sandbox.base import SandboxError
+
+    desktop = _FakeDesktopSandbox(
+        sync_raises=SandboxError("[USER_ABORTED] Local bridge kill switch is active")
+    )
+    tool = create_load_skill_tool(
+        catalog=catalog,
+        workspace_id="ws-1",
+        org_id="org-1",
+        sandbox=desktop,
+    )
+    result = await tool.execute(
+        "tc-desk-abort", tool.parameters(skill_name="writing"), signal=None, on_update=None
+    )
+    assert result.is_error is True
+    payload = json.loads(result.content[0].text)
+    assert payload["loaded"] is False
+    assert payload["execution_target"] == "desktop_device"
+    assert "USER_ABORTED" in payload["error"]
 
 
 @pytest.mark.asyncio
