@@ -1230,6 +1230,64 @@ async def test_desktop_bridge_sync_skill_large_bundle_uses_chunked_protocol() ->
 
 
 @pytest.mark.asyncio
+async def test_desktop_bridge_sync_skill_chunked_abort_on_cancel() -> None:
+    class _CancelChunkRouter(_StubRouter):
+        async def call_rpc(
+            self,
+            device_id: str,
+            *,
+            run_id: str,
+            conversation_id: str,
+            namespace: str,
+            method: str,
+            params: dict[str, Any],
+            timeout_ms: int = 30_000,
+            on_chunk: Any = None,
+        ) -> dict[str, Any]:
+            await super().call_rpc(
+                device_id,
+                run_id=run_id,
+                conversation_id=conversation_id,
+                namespace=namespace,
+                method=method,
+                params=params,
+                timeout_ms=timeout_ms,
+                on_chunk=on_chunk,
+            )
+            if method == "check":
+                return {"cached": False, "local_path": None}
+            if method == "sync_begin":
+                return {"sync_id": "sync-cancel"}
+            if method == "sync_chunk":
+                raise asyncio.CancelledError()
+            return {"aborted": True}
+
+    router = _CancelChunkRouter()
+    sandbox = DesktopBridgeSandbox(
+        device_id="ddev-1",
+        router=router,  # type: ignore[arg-type]
+        run_id="run-1",
+        conversation_id="conv-1",
+    )
+    big_blob = b"B" * (2 * 1024 * 1024 + 10)
+    with pytest.raises(asyncio.CancelledError):
+        await sandbox.sync_skill(
+            workspace_id="ws-1",
+            safe_name="big",
+            version="1.0.0",
+            content_hash="hash-big",
+            load_files=AsyncMock(return_value=[("blob.bin", big_blob)]),
+        )
+    assert [f"{c['namespace']}.{c['method']}" for c in router.calls] == [
+        "skills.check",
+        "skills.sync_begin",
+        "skills.sync_chunk",
+        "skills.sync_abort",
+    ]
+    assert router.calls[-1]["timeout_ms"] == 5_000
+
+
+@pytest.mark.asyncio
 async def test_desktop_bridge_sync_skill_missing_local_path_raises() -> None:
     router = _StubRouter()
     router.next_result = {"cached": False}

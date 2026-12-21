@@ -22,7 +22,7 @@ Agent Harness、对话历史、记忆、Skills 与审批流始终运行在服务
 Local Bridge 的所有安全边界均在桌面端本地强制执行：
 
 - **授权目录白名单**：Agent 只能访问你在右侧 **This Mac / This PC** 面板中显式授权的目录（`+ Add Folder`）。任何通过 `../` 或符号链接逃逸授权目录的路径都会被无条件拒绝（`PATH_OUT_OF_SCOPE`）。
-- **受管只读 Skill 缓存**：当 Agent 通过 `load_skill` 加载云端工作区技能时，桌面客户端会按需将该技能的附带文件同步到按配置档案与工作区隔离的应用数据缓存目录（`<userData>/cubeplex-desktop/skills-cache/<profile>/<workspace>/<skill>/<version>`）。系统仅对当前已加载的技能版本目录开放 L0 只读访问；缓存目录内的写入（`L1`）与 Shell 工作目录（`L2`）仍无条件拒绝（`PATH_OUT_OF_SCOPE`），执行其中的脚本也依然遵循正常的 Shell 审批策略。
+- **受管只读 Skill 缓存**：当 Agent 通过 `load_skill` 加载云端工作区技能时，桌面客户端会按需将该技能的附带文件同步到按配置档案与工作区隔离的应用数据缓存目录（`<userData>/cubeplex-desktop/skills-cache/<profile>/<workspace>/<skill>/<version>`）。系统仅对当前会话已加载的技能版本目录开放 L0 只读访问；缓存目录内的写入（`L1`）与 Shell 工作目录（`L2`）仍无条件拒绝（`PATH_OUT_OF_SCOPE`），执行其中的脚本也依然遵循正常的 Shell 审批策略。
 - **敏感路径黑名单**：`~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.kube`、macOS Keychains 以及浏览器配置目录即使在 `Full auto` 模式下也无条件禁止访问（`SENSITIVE_PATH_DENIED`）。
 - **审批模式**：
   - `Ask`（默认）：L0 只读操作自动放行；L1 文件修改与 L2 Shell 命令通过应用内审批卡片确认（窗口隐藏在托盘时自动回退至系统原生弹窗）。

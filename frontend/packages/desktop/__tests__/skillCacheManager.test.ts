@@ -105,35 +105,140 @@ describe('SkillCacheManager', () => {
     fs.mkdirSync(path.dirname(otherWsFile), { recursive: true })
     fs.writeFileSync(otherWsFile, 'other workspace secret')
 
-    const synced = await manager.handle('sync', {
-      workspace_id: 'ws-1',
-      safe_name: 'writing',
-      version: '2.0.0',
-      content_hash: 'hash-1',
-      files: [
-        { path: 'references/doc.md', content_b64: Buffer.from('Read me').toString('base64') },
-      ],
-    })
+    const synced = await manager.handle(
+      'sync',
+      {
+        workspace_id: 'ws-1',
+        safe_name: 'writing',
+        version: '2.0.0',
+        content_hash: 'hash-1',
+        files: [
+          { path: 'references/doc.md', content_b64: Buffer.from('Read me').toString('base64') },
+        ],
+      },
+      'conv-1',
+    )
     const docPath = path.join(String(synced.local_path), 'references', 'doc.md')
 
-    const readRes = await fsRunner.handle('read_text', { path: docPath })
+    // Conversation that synced the skill can L0-read it.
+    const readRes = await fsRunner.handle('read_text', { path: docPath }, 'req-1', 'conv-1')
     expect(readRes.content).toBe('Read me')
 
+    // A different conversation (e.g. another workspace on the same device) cannot read it.
+    await expect(
+      fsRunner.handle('read_text', { path: docPath }, 'req-2', 'conv-2'),
+    ).rejects.toMatchObject({ code: 'PATH_OUT_OF_SCOPE' })
+
+    // Upgrading to a newer version revokes the previous version's grant in conv-1.
+    const syncedV3 = await manager.handle(
+      'sync',
+      {
+        workspace_id: 'ws-1',
+        safe_name: 'writing',
+        version: '3.0.0',
+        content_hash: 'hash-3',
+        files: [
+          { path: 'references/doc.md', content_b64: Buffer.from('V3 doc').toString('base64') },
+        ],
+      },
+      'conv-1',
+    )
+    const v3DocPath = path.join(String(syncedV3.local_path), 'references', 'doc.md')
+    expect(
+      (await fsRunner.handle('read_text', { path: v3DocPath }, 'req-3', 'conv-1')).content,
+    ).toBe('V3 doc')
+    await expect(
+      fsRunner.handle('read_text', { path: docPath }, 'req-4', 'conv-1'),
+    ).rejects.toMatchObject({ code: 'PATH_OUT_OF_SCOPE' })
+
     // Listing cacheRoot or reading another workspace's cached skill is denied.
-    await expect(fsRunner.handle('list_dir', { path: cacheRoot })).rejects.toMatchObject({
+    await expect(
+      fsRunner.handle('list_dir', { path: cacheRoot }, 'req-5', 'conv-1'),
+    ).rejects.toMatchObject({
       code: 'PATH_OUT_OF_SCOPE',
     })
-    await expect(fsRunner.handle('read_text', { path: otherWsFile })).rejects.toMatchObject({
+    await expect(
+      fsRunner.handle('read_text', { path: otherWsFile }, 'req-6', 'conv-1'),
+    ).rejects.toMatchObject({
       code: 'PATH_OUT_OF_SCOPE',
     })
 
     // Writes inside synced skill cache are denied.
     await expect(
-      fsRunner.handle('write_bytes', {
-        path: docPath,
-        content_b64: Buffer.from('tampered').toString('base64'),
-      }),
+      fsRunner.handle(
+        'write_bytes',
+        {
+          path: v3DocPath,
+          content_b64: Buffer.from('tampered').toString('base64'),
+        },
+        'req-7',
+        'conv-1',
+      ),
     ).rejects.toMatchObject({ code: 'PATH_OUT_OF_SCOPE' })
+  })
+
+  it('invalidates cached entry when intermediate symlink escapes targetDir and cancels in-flight sessions on killAll', async () => {
+    const tmp = makeTmpDir()
+    const cacheRoot = path.join(tmp, 'skills-cache')
+    const outsideDir = path.join(tmp, 'outside')
+    fs.mkdirSync(outsideDir, { recursive: true })
+    fs.writeFileSync(path.join(outsideDir, 'doc.md'), 'outside')
+
+    const policy = new PolicyEngine({ homeDir: tmp })
+    const manager = new SkillCacheManager(cacheRoot, policy)
+
+    const synced = await manager.handle(
+      'sync',
+      {
+        workspace_id: 'ws-1',
+        safe_name: 'symlink-check',
+        version: '1.0.0',
+        content_hash: 'h1',
+        files: [{ path: 'refs/doc.md', content_b64: Buffer.from('inside').toString('base64') }],
+      },
+      'conv-1',
+    )
+    const localPath = String(synced.local_path)
+    // Replace intermediate dir `refs` with symlink pointing outside targetDir.
+    fs.rmSync(path.join(localPath, 'refs'), { recursive: true, force: true })
+    fs.symlinkSync(outsideDir, path.join(localPath, 'refs'))
+
+    const checkAfterTamper = await manager.handle(
+      'check',
+      {
+        workspace_id: 'ws-1',
+        safe_name: 'symlink-check',
+        version: '1.0.0',
+        content_hash: 'h1',
+      },
+      'conv-1',
+    )
+    expect(checkAfterTamper).toEqual({ cached: false, local_path: null })
+
+    // killAll invalidates active chunked sessions and bumps epoch.
+    const begin = await manager.handle(
+      'sync_begin',
+      {
+        workspace_id: 'ws-1',
+        safe_name: 'ephemeral',
+        version: '1.0.0',
+        content_hash: 'h2',
+      },
+      'conv-1',
+    )
+    manager.killAll()
+    await expect(
+      manager.handle(
+        'sync_chunk',
+        {
+          sync_id: begin.sync_id,
+          path: 'SKILL.md',
+          content_b64: Buffer.from('hi').toString('base64'),
+          append: false,
+        },
+        'conv-1',
+      ),
+    ).rejects.toMatchObject({ code: 'INVALID_PARAMS' })
   })
 
   it('serializes concurrent syncs for the same skill without clobbering targetDir', async () => {

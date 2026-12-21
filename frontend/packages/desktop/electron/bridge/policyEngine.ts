@@ -128,6 +128,7 @@ export class PolicyEngine {
   private readonly homeDir: string
   private roots: AuthorizedRootRecord[] = []
   private readonly managedReadOnlyRoots = new Set<string>()
+  private readonly scopedManagedReadOnlyRoots = new Map<string, Map<string, string>>()
   private approvalMode: ApprovalMode = 'ask'
   private aborted = false
 
@@ -258,8 +259,19 @@ export class PolicyEngine {
     }
   }
 
+  grantManagedReadOnlyRoot(scopeKey: string, slotKey: string, canonicalPath: string): void {
+    if (!scopeKey.trim() || !slotKey.trim() || !canonicalPath.trim()) return
+    let slots = this.scopedManagedReadOnlyRoots.get(scopeKey)
+    if (!slots) {
+      slots = new Map()
+      this.scopedManagedReadOnlyRoots.set(scopeKey, slots)
+    }
+    slots.set(slotKey, canonicalPath)
+  }
+
   clearManagedReadOnlyRoots(): void {
     this.managedReadOnlyRoots.clear()
+    this.scopedManagedReadOnlyRoots.clear()
   }
 
   private isSensitivePath(canonicalPath: string): boolean {
@@ -296,7 +308,7 @@ export class PolicyEngine {
     return this.approvalMode !== 'full_auto'
   }
 
-  evaluatePath(rawPath: string, riskLevel: RiskLevel): PolicyDecision {
+  evaluatePath(rawPath: string, riskLevel: RiskLevel, scopeKey?: string): PolicyDecision {
     if (this.aborted) {
       return {
         allowed: false,
@@ -379,6 +391,26 @@ export class PolicyEngine {
           }
         } catch {
           // Ignore unresolvable managed root entries.
+        }
+      }
+      if (!insideManagedReadOnly && scopeKey) {
+        const scopedSlots = this.scopedManagedReadOnlyRoots.get(scopeKey)
+        if (scopedSlots) {
+          for (const rootPath of scopedSlots.values()) {
+            try {
+              const resolvedRoot = resolveCanonicalPath(rootPath)
+              if (
+                normalizeForComparison(resolvedRoot, this.platform) ===
+                  normalizeForComparison(rootPath, this.platform) &&
+                isContainedIn(canonical, resolvedRoot, this.platform)
+              ) {
+                insideManagedReadOnly = true
+                break
+              }
+            } catch {
+              // Ignore unresolvable managed root entries.
+            }
+          }
         }
       }
       if (insideManagedReadOnly) {

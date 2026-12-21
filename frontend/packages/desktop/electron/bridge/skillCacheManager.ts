@@ -12,6 +12,8 @@ const MAX_FILE_BYTES = 10 * 1024 * 1024
 const MAX_TOTAL_BYTES = 50 * 1024 * 1024
 const MAX_SINGLE_FRAME_BYTES = 2 * 1024 * 1024
 const MAX_CHUNK_BYTES = 2 * 1024 * 1024
+const MAX_SESSIONS = 16
+const SESSION_TTL_MS = 5 * 60 * 1000
 const RENAME_RETRIES = 4
 const RENAME_RETRY_DELAY_MS = 40
 
@@ -23,13 +25,17 @@ interface SkillMeta {
 
 interface SyncSession {
   syncId: string
+  epoch: number
   lockKey: string
+  slotKey: string
+  partitionDir: string
   targetDir: string
   stagingDir: string
   contentHash: string
   fileSizes: Map<string, number>
   seenLowerPaths: Map<string, string>
   totalBytes: number
+  lastActivityAt: number
 }
 
 function validateSegment(value: unknown, field: string): string {
@@ -66,6 +72,19 @@ function validateRelativeSkillFilePath(raw: unknown): string {
   return segments.join('/')
 }
 
+function isStrictlyContainedIn(child: string, parent: string, platform: NodeJS.Platform): boolean {
+  if (!isContainedIn(child, parent, platform)) return false
+  const normChild =
+    platform === 'darwin' || platform === 'win32'
+      ? path.resolve(child).toLowerCase()
+      : path.resolve(child)
+  const normParent =
+    platform === 'darwin' || platform === 'win32'
+      ? path.resolve(parent).toLowerCase()
+      : path.resolve(parent)
+  return normChild !== normParent
+}
+
 async function renameWithRetry(src: string, dest: string): Promise<void> {
   let lastErr: unknown
   for (let attempt = 0; attempt < RENAME_RETRIES; attempt += 1) {
@@ -92,19 +111,24 @@ export class SkillCacheManager {
   private readonly cacheRoot: string
   private readonly policy: PolicyEngine
   private readonly getProfileId: () => string
+  private readonly platform: NodeJS.Platform
   private readonly targetLocks = new Map<string, Promise<void>>()
+  private readonly sessionLocks = new Map<string, Promise<void>>()
   private readonly sessions = new Map<string, SyncSession>()
+  private epoch = 0
 
   constructor(
     cacheRoot: string,
     policy: PolicyEngine,
     opts?: {
       getProfileId?: () => string
+      platform?: NodeJS.Platform
     },
   ) {
     this.cacheRoot = path.resolve(cacheRoot)
     this.policy = policy
     this.getProfileId = opts?.getProfileId ?? (() => 'default')
+    this.platform = opts?.platform ?? process.platform
   }
 
   getCacheRoot(): string {
@@ -112,6 +136,7 @@ export class SkillCacheManager {
   }
 
   killAll(): void {
+    this.epoch += 1
     const active = Array.from(this.sessions.values())
     this.sessions.clear()
     for (const session of active) {
@@ -119,12 +144,15 @@ export class SkillCacheManager {
     }
   }
 
-  private assertNotAborted(): void {
+  private assertActive(startEpoch: number): void {
     if (this.policy.isKillSwitchActive()) {
       throw new BridgeRpcError(
         'USER_ABORTED',
         'Local bridge kill switch is active; skill sync aborted',
       )
+    }
+    if (this.epoch !== startEpoch) {
+      throw new BridgeRpcError('RPC_CANCELLED', 'Skill sync cancelled due to bridge reset')
     }
   }
 
@@ -137,56 +165,111 @@ export class SkillCacheManager {
     workspaceId: string,
     safeName: string,
     version: string,
-  ): { lockKey: string; targetDir: string } {
+  ): { lockKey: string; slotKey: string; partitionDir: string; targetDir: string } {
     const profileId = this.resolveProfileSegment()
-    const targetDir = path.join(this.cacheRoot, profileId, workspaceId, safeName, version)
-    const lockKey = `${profileId}/${workspaceId}/${safeName}/${version}`
-    return { lockKey, targetDir }
+    const partitionDir = path.join(this.cacheRoot, profileId, workspaceId, safeName)
+    const targetDir = path.join(partitionDir, version)
+    const slotKey = `${profileId}/${workspaceId}/${safeName}`
+    const lockKey = `${slotKey}/${version}`
+    return { lockKey, slotKey, partitionDir, targetDir }
   }
 
-  private async ensureCacheRootAndVerifyContainment(candidatePath: string): Promise<string> {
+  private async ensureCacheRootAndVerifyContainment(
+    candidatePath: string,
+    expectedParent?: string,
+  ): Promise<string> {
     await fs.mkdir(this.cacheRoot, { recursive: true })
     const realCacheRoot = await fs.realpath(this.cacheRoot)
-    const canonical = resolveCanonicalPath(candidatePath)
-    if (
-      !isContainedIn(canonical, realCacheRoot, process.platform) ||
-      canonical.toLowerCase() === realCacheRoot.toLowerCase()
-    ) {
+    let canonical: string
+    try {
+      canonical = resolveCanonicalPath(candidatePath)
+    } catch {
+      throw new BridgeRpcError('PATH_OUT_OF_SCOPE', 'Unable to resolve canonical skill cache path')
+    }
+    if (!isStrictlyContainedIn(canonical, realCacheRoot, this.platform)) {
       throw new BridgeRpcError('PATH_OUT_OF_SCOPE', 'Skill cache path escapes managed root')
+    }
+    if (expectedParent) {
+      let canonicalParent: string
+      try {
+        canonicalParent = resolveCanonicalPath(expectedParent)
+      } catch {
+        throw new BridgeRpcError(
+          'PATH_OUT_OF_SCOPE',
+          'Unable to resolve canonical skill partition path',
+        )
+      }
+      if (
+        !isStrictlyContainedIn(canonicalParent, realCacheRoot, this.platform) ||
+        !isContainedIn(canonical, canonicalParent, this.platform)
+      ) {
+        throw new BridgeRpcError('PATH_OUT_OF_SCOPE', 'Skill cache path escapes partition root')
+      }
     }
     return canonical
   }
 
-  private async withTargetLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T> {
-    const prev = this.targetLocks.get(lockKey) ?? Promise.resolve()
+  private async withLock<T>(
+    map: Map<string, Promise<void>>,
+    key: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const prev = map.get(key) ?? Promise.resolve()
     let release!: () => void
     const next = new Promise<void>((resolve) => {
       release = resolve
     })
     const tail = prev.then(() => next)
-    this.targetLocks.set(lockKey, tail)
+    map.set(key, tail)
     await prev
     try {
       return await fn()
     } finally {
       release()
-      if (this.targetLocks.get(lockKey) === tail) {
-        this.targetLocks.delete(lockKey)
+      if (map.get(key) === tail) {
+        map.delete(key)
       }
     }
   }
 
-  private async verifyCachedEntry(targetDir: string, expectedHash: string): Promise<string | null> {
+  private grantReadOnlyAccess(
+    scopeKey: string | undefined,
+    slotKey: string,
+    canonicalDir: string,
+  ): void {
+    const effectiveScope = scopeKey && scopeKey.trim() ? scopeKey : '__default__'
+    this.policy.grantManagedReadOnlyRoot(effectiveScope, slotKey, canonicalDir)
+  }
+
+  private evictExpiredSessions(): void {
+    const now = Date.now()
+    for (const [id, session] of this.sessions.entries()) {
+      if (now - session.lastActivityAt > SESSION_TTL_MS) {
+        this.sessions.delete(id)
+        void fs.rm(session.stagingDir, { recursive: true, force: true }).catch(() => {})
+      }
+    }
+  }
+
+  private async verifyCachedEntry(
+    targetDir: string,
+    partitionDir: string,
+    expectedHash: string,
+  ): Promise<string | null> {
     try {
       const realCacheRoot = await fs.realpath(this.cacheRoot)
+      const realPartition = await fs.realpath(partitionDir)
       const realTarget = await fs.realpath(targetDir)
       if (
-        !isContainedIn(realTarget, realCacheRoot, process.platform) ||
-        realTarget.toLowerCase() === realCacheRoot.toLowerCase()
+        !isStrictlyContainedIn(realPartition, realCacheRoot, this.platform) ||
+        !isStrictlyContainedIn(realTarget, realPartition, this.platform)
       ) {
         return null
       }
-      const metaRaw = await fs.readFile(path.join(realTarget, META_FILENAME), 'utf-8')
+      const metaPath = path.join(realTarget, META_FILENAME)
+      const metaStat = await fs.lstat(metaPath)
+      if (!metaStat.isFile() || metaStat.isSymbolicLink()) return null
+      const metaRaw = await fs.readFile(metaPath, 'utf-8')
       const meta = JSON.parse(metaRaw) as Partial<SkillMeta>
       if (meta.content_hash !== expectedHash) return null
       if (!Array.isArray(meta.files) || meta.files.length === 0) return null
@@ -196,6 +279,8 @@ export class SkillCacheManager {
         const fullPath = path.join(realTarget, safeRel.split('/').join(path.sep))
         const lst = await fs.lstat(fullPath)
         if (!lst.isFile() || lst.isSymbolicLink()) return null
+        const realFile = await fs.realpath(fullPath)
+        if (!isStrictlyContainedIn(realFile, realTarget, this.platform)) return null
       }
       return realTarget
     } catch {
@@ -204,14 +289,18 @@ export class SkillCacheManager {
   }
 
   private async commitStagingDir(
+    startEpoch: number,
+    scopeKey: string | undefined,
+    slotKey: string,
+    partitionDir: string,
     targetDir: string,
     stagingDir: string,
     contentHash: string,
     recordedFiles: string[],
   ): Promise<string> {
-    this.assertNotAborted()
-    await this.ensureCacheRootAndVerifyContainment(targetDir)
-    await this.ensureCacheRootAndVerifyContainment(stagingDir)
+    this.assertActive(startEpoch)
+    await this.ensureCacheRootAndVerifyContainment(targetDir, partitionDir)
+    await this.ensureCacheRootAndVerifyContainment(stagingDir, partitionDir)
 
     const meta: SkillMeta = {
       content_hash: contentHash,
@@ -222,7 +311,7 @@ export class SkillCacheManager {
       mode: 0o644,
     })
 
-    this.assertNotAborted()
+    this.assertActive(startEpoch)
 
     const parentDir = path.dirname(targetDir)
     const versionName = path.basename(targetDir)
@@ -257,13 +346,23 @@ export class SkillCacheManager {
       }
     }
 
-    const canonical = await this.ensureCacheRootAndVerifyContainment(await fs.realpath(targetDir))
-    this.policy.addManagedReadOnlyRoot(canonical)
+    this.assertActive(startEpoch)
+    const canonical = await this.ensureCacheRootAndVerifyContainment(
+      await fs.realpath(targetDir),
+      partitionDir,
+    )
+    this.assertActive(startEpoch)
+    this.grantReadOnlyAccess(scopeKey, slotKey, canonical)
     return canonical
   }
 
-  async handle(method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
-    this.assertNotAborted()
+  async handle(
+    method: string,
+    params: Record<string, unknown>,
+    scopeKey?: string,
+  ): Promise<Record<string, unknown>> {
+    const startEpoch = this.epoch
+    this.assertActive(startEpoch)
 
     switch (method) {
       case 'check': {
@@ -276,10 +375,15 @@ export class SkillCacheManager {
           throw new BridgeRpcError('INVALID_PARAMS', 'content_hash is required')
         }
 
-        const { targetDir } = this.resolveTarget(workspaceId, safeName, version)
-        const cachedPath = await this.verifyCachedEntry(targetDir, contentHash)
+        const { slotKey, partitionDir, targetDir } = this.resolveTarget(
+          workspaceId,
+          safeName,
+          version,
+        )
+        const cachedPath = await this.verifyCachedEntry(targetDir, partitionDir, contentHash)
+        this.assertActive(startEpoch)
         if (cachedPath) {
-          this.policy.addManagedReadOnlyRoot(cachedPath)
+          this.grantReadOnlyAccess(scopeKey, slotKey, cachedPath)
           return { cached: true, local_path: cachedPath }
         }
         return { cached: false, local_path: null }
@@ -338,34 +442,44 @@ export class SkillCacheManager {
           decodedFiles.push({ relPath, content: buf })
         }
 
-        const { lockKey, targetDir } = this.resolveTarget(workspaceId, safeName, version)
-        const canonical = await this.withTargetLock(lockKey, async () => {
-          this.assertNotAborted()
-          const alreadyCached = await this.verifyCachedEntry(targetDir, contentHash)
+        const { lockKey, slotKey, partitionDir, targetDir } = this.resolveTarget(
+          workspaceId,
+          safeName,
+          version,
+        )
+        const canonical = await this.withLock(this.targetLocks, lockKey, async () => {
+          this.assertActive(startEpoch)
+          const alreadyCached = await this.verifyCachedEntry(targetDir, partitionDir, contentHash)
+          this.assertActive(startEpoch)
           if (alreadyCached) {
-            this.policy.addManagedReadOnlyRoot(alreadyCached)
+            this.grantReadOnlyAccess(scopeKey, slotKey, alreadyCached)
             return alreadyCached
           }
 
-          await this.ensureCacheRootAndVerifyContainment(targetDir)
-          const parentDir = path.dirname(targetDir)
-          await fs.mkdir(parentDir, { recursive: true })
-          await this.ensureCacheRootAndVerifyContainment(parentDir)
+          await this.ensureCacheRootAndVerifyContainment(targetDir, partitionDir)
+          await fs.mkdir(partitionDir, { recursive: true })
+          await this.ensureCacheRootAndVerifyContainment(partitionDir)
 
           const stagingDir = path.join(
-            parentDir,
+            partitionDir,
             `.${version}.tmp-${crypto.randomBytes(6).toString('hex')}`,
           )
           try {
+            this.assertActive(startEpoch)
             await fs.mkdir(stagingDir, { recursive: true })
-            await this.ensureCacheRootAndVerifyContainment(stagingDir)
+            await this.ensureCacheRootAndVerifyContainment(stagingDir, partitionDir)
             for (const { relPath, content } of decodedFiles) {
-              this.assertNotAborted()
+              this.assertActive(startEpoch)
               const destPath = path.join(stagingDir, relPath.split('/').join(path.sep))
+              await this.ensureCacheRootAndVerifyContainment(destPath, stagingDir)
               await fs.mkdir(path.dirname(destPath), { recursive: true })
               await fs.writeFile(destPath, content, { mode: 0o644 })
             }
             return await this.commitStagingDir(
+              startEpoch,
+              scopeKey,
+              slotKey,
+              partitionDir,
               targetDir,
               stagingDir,
               contentHash,
@@ -385,6 +499,10 @@ export class SkillCacheManager {
       }
 
       case 'sync_begin': {
+        this.evictExpiredSessions()
+        if (this.sessions.size >= MAX_SESSIONS) {
+          throw new BridgeRpcError('INTERNAL_ERROR', 'Too many concurrent skill sync sessions')
+        }
         const workspaceId = validateSegment(params.workspace_id, 'workspace_id')
         const safeName = validateSegment(params.safe_name, 'safe_name')
         const version = validateSegment(params.version, 'version')
@@ -394,125 +512,176 @@ export class SkillCacheManager {
           throw new BridgeRpcError('INVALID_PARAMS', 'content_hash is required')
         }
 
-        const { lockKey, targetDir } = this.resolveTarget(workspaceId, safeName, version)
-        await this.ensureCacheRootAndVerifyContainment(targetDir)
-        const parentDir = path.dirname(targetDir)
-        await fs.mkdir(parentDir, { recursive: true })
-        await this.ensureCacheRootAndVerifyContainment(parentDir)
+        const { lockKey, slotKey, partitionDir, targetDir } = this.resolveTarget(
+          workspaceId,
+          safeName,
+          version,
+        )
+        await this.ensureCacheRootAndVerifyContainment(targetDir, partitionDir)
+        await fs.mkdir(partitionDir, { recursive: true })
+        await this.ensureCacheRootAndVerifyContainment(partitionDir)
+        this.assertActive(startEpoch)
 
         const syncId = `sync-${crypto.randomBytes(8).toString('hex')}`
-        const stagingDir = path.join(parentDir, `.${version}.staged-${syncId}`)
+        const stagingDir = path.join(partitionDir, `.${version}.staged-${syncId}`)
         await fs.mkdir(stagingDir, { recursive: true })
-        await this.ensureCacheRootAndVerifyContainment(stagingDir)
+        await this.ensureCacheRootAndVerifyContainment(stagingDir, partitionDir)
+        this.assertActive(startEpoch)
 
         this.sessions.set(syncId, {
           syncId,
+          epoch: startEpoch,
           lockKey,
+          slotKey,
+          partitionDir,
           targetDir,
           stagingDir,
           contentHash,
           fileSizes: new Map(),
           seenLowerPaths: new Map(),
           totalBytes: 0,
+          lastActivityAt: Date.now(),
         })
         return { sync_id: syncId }
       }
 
       case 'sync_chunk': {
         const syncId = typeof params.sync_id === 'string' ? params.sync_id : ''
-        const session = this.sessions.get(syncId)
-        if (!session) {
-          throw new BridgeRpcError('INVALID_PARAMS', `Unknown sync_id: ${syncId}`)
-        }
-        const relPath = validateRelativeSkillFilePath(params.path)
-        const append = Boolean(params.append)
-        if (typeof params.content_b64 !== 'string') {
-          throw new BridgeRpcError('INVALID_PARAMS', `Missing content_b64 for ${relPath}`)
-        }
-        const buf = Buffer.from(params.content_b64, 'base64')
-        if (buf.length > MAX_CHUNK_BYTES) {
-          throw new BridgeRpcError(
-            'FILE_TOO_LARGE',
-            `Chunk exceeds limit (${buf.length} > ${MAX_CHUNK_BYTES})`,
-          )
-        }
+        return await this.withLock(this.sessionLocks, syncId, async () => {
+          this.assertActive(startEpoch)
+          const session = this.sessions.get(syncId)
+          if (!session) {
+            throw new BridgeRpcError('INVALID_PARAMS', `Unknown sync_id: ${syncId}`)
+          }
+          this.assertActive(session.epoch)
+          session.lastActivityAt = Date.now()
 
-        const lowerRel = relPath.toLowerCase()
-        const existingRel = session.seenLowerPaths.get(lowerRel)
-        if (existingRel && existingRel !== relPath) {
-          throw new BridgeRpcError('INVALID_PARAMS', `Duplicate skill file path: ${relPath}`)
-        }
-        if (!append && existingRel) {
-          throw new BridgeRpcError('INVALID_PARAMS', `Duplicate skill file path: ${relPath}`)
-        }
-        if (append && !existingRel) {
-          throw new BridgeRpcError(
-            'INVALID_PARAMS',
-            `Cannot append to uninitialized file: ${relPath}`,
-          )
-        }
-        if (!existingRel && session.fileSizes.size >= MAX_FILES) {
-          throw new BridgeRpcError(
-            'FILE_TOO_LARGE',
-            `Skill bundle exceeds file count limit (> ${MAX_FILES})`,
-          )
-        }
+          const relPath = validateRelativeSkillFilePath(params.path)
+          const append = Boolean(params.append)
+          if (typeof params.content_b64 !== 'string') {
+            throw new BridgeRpcError('INVALID_PARAMS', `Missing content_b64 for ${relPath}`)
+          }
+          const buf = Buffer.from(params.content_b64, 'base64')
+          if (buf.length > MAX_CHUNK_BYTES) {
+            throw new BridgeRpcError(
+              'FILE_TOO_LARGE',
+              `Chunk exceeds limit (${buf.length} > ${MAX_CHUNK_BYTES})`,
+            )
+          }
 
-        const nextFileSize = (session.fileSizes.get(relPath) ?? 0) + buf.length
-        if (nextFileSize > MAX_FILE_BYTES) {
-          throw new BridgeRpcError(
-            'FILE_TOO_LARGE',
-            `Skill file ${relPath} exceeds size limit (${nextFileSize} > ${MAX_FILE_BYTES})`,
-          )
-        }
-        const nextTotal = session.totalBytes + buf.length
-        if (nextTotal > MAX_TOTAL_BYTES) {
-          throw new BridgeRpcError(
-            'FILE_TOO_LARGE',
-            `Skill bundle exceeds total size limit (${nextTotal} > ${MAX_TOTAL_BYTES})`,
-          )
-        }
+          const lowerRel = relPath.toLowerCase()
+          const existingRel = session.seenLowerPaths.get(lowerRel)
+          if (existingRel && existingRel !== relPath) {
+            throw new BridgeRpcError('INVALID_PARAMS', `Duplicate skill file path: ${relPath}`)
+          }
+          if (!append && existingRel) {
+            throw new BridgeRpcError('INVALID_PARAMS', `Duplicate skill file path: ${relPath}`)
+          }
+          if (append && !existingRel) {
+            throw new BridgeRpcError(
+              'INVALID_PARAMS',
+              `Cannot append to uninitialized file: ${relPath}`,
+            )
+          }
+          if (!existingRel && session.fileSizes.size >= MAX_FILES) {
+            throw new BridgeRpcError(
+              'FILE_TOO_LARGE',
+              `Skill bundle exceeds file count limit (> ${MAX_FILES})`,
+            )
+          }
 
-        const destPath = path.join(session.stagingDir, relPath.split('/').join(path.sep))
-        await fs.mkdir(path.dirname(destPath), { recursive: true })
-        await this.ensureCacheRootAndVerifyContainment(destPath)
-        if (append) {
-          await fs.appendFile(destPath, buf)
-        } else {
-          await fs.writeFile(destPath, buf, { mode: 0o644 })
-          session.seenLowerPaths.set(lowerRel, relPath)
-        }
-        session.fileSizes.set(relPath, nextFileSize)
-        session.totalBytes = nextTotal
-        return { ok: true, bytes: buf.length }
+          const prevFileSize = session.fileSizes.get(relPath)
+          const nextFileSize = (prevFileSize ?? 0) + buf.length
+          if (nextFileSize > MAX_FILE_BYTES) {
+            throw new BridgeRpcError(
+              'FILE_TOO_LARGE',
+              `Skill file ${relPath} exceeds size limit (${nextFileSize} > ${MAX_FILE_BYTES})`,
+            )
+          }
+          const prevTotal = session.totalBytes
+          const nextTotal = prevTotal + buf.length
+          if (nextTotal > MAX_TOTAL_BYTES) {
+            throw new BridgeRpcError(
+              'FILE_TOO_LARGE',
+              `Skill bundle exceeds total size limit (${nextTotal} > ${MAX_TOTAL_BYTES})`,
+            )
+          }
+
+          const destPath = path.join(session.stagingDir, relPath.split('/').join(path.sep))
+          // Verify containment BEFORE mkdir/write so symlinked staging dirs cannot escape.
+          await this.ensureCacheRootAndVerifyContainment(session.stagingDir, session.partitionDir)
+          await this.ensureCacheRootAndVerifyContainment(destPath, session.stagingDir)
+          this.assertActive(session.epoch)
+
+          // Reserve accounting before awaiting disk I/O; roll back on error.
+          if (!append) {
+            session.seenLowerPaths.set(lowerRel, relPath)
+          }
+          session.fileSizes.set(relPath, nextFileSize)
+          session.totalBytes = nextTotal
+
+          try {
+            await fs.mkdir(path.dirname(destPath), { recursive: true })
+            this.assertActive(session.epoch)
+            if (append) {
+              await fs.appendFile(destPath, buf)
+            } else {
+              await fs.writeFile(destPath, buf, { mode: 0o644 })
+            }
+          } catch (err) {
+            if (!append) {
+              session.seenLowerPaths.delete(lowerRel)
+            }
+            if (prevFileSize === undefined) {
+              session.fileSizes.delete(relPath)
+            } else {
+              session.fileSizes.set(relPath, prevFileSize)
+            }
+            session.totalBytes = prevTotal
+            throw err
+          }
+
+          return { ok: true, bytes: buf.length }
+        })
       }
 
       case 'sync_commit': {
         const syncId = typeof params.sync_id === 'string' ? params.sync_id : ''
-        const session = this.sessions.get(syncId)
-        if (!session) {
-          throw new BridgeRpcError('INVALID_PARAMS', `Unknown sync_id: ${syncId}`)
-        }
-        this.sessions.delete(syncId)
+        const session = await this.withLock(this.sessionLocks, syncId, async () => {
+          this.assertActive(startEpoch)
+          const active = this.sessions.get(syncId)
+          if (!active) {
+            throw new BridgeRpcError('INVALID_PARAMS', `Unknown sync_id: ${syncId}`)
+          }
+          this.assertActive(active.epoch)
+          this.sessions.delete(syncId)
+          return active
+        })
 
         if (session.fileSizes.size === 0) {
           await fs.rm(session.stagingDir, { recursive: true, force: true }).catch(() => {})
           throw new BridgeRpcError('INVALID_PARAMS', 'Skill bundle must contain at least one file')
         }
 
-        const canonical = await this.withTargetLock(session.lockKey, async () => {
+        const canonical = await this.withLock(this.targetLocks, session.lockKey, async () => {
           try {
-            this.assertNotAborted()
+            this.assertActive(session.epoch)
             const alreadyCached = await this.verifyCachedEntry(
               session.targetDir,
+              session.partitionDir,
               session.contentHash,
             )
+            this.assertActive(session.epoch)
             if (alreadyCached) {
               await fs.rm(session.stagingDir, { recursive: true, force: true }).catch(() => {})
-              this.policy.addManagedReadOnlyRoot(alreadyCached)
+              this.grantReadOnlyAccess(scopeKey, session.slotKey, alreadyCached)
               return alreadyCached
             }
             return await this.commitStagingDir(
+              session.epoch,
+              scopeKey,
+              session.slotKey,
+              session.partitionDir,
               session.targetDir,
               session.stagingDir,
               session.contentHash,
@@ -532,11 +701,13 @@ export class SkillCacheManager {
 
       case 'sync_abort': {
         const syncId = typeof params.sync_id === 'string' ? params.sync_id : ''
-        const session = this.sessions.get(syncId)
-        if (session) {
-          this.sessions.delete(syncId)
-          await fs.rm(session.stagingDir, { recursive: true, force: true }).catch(() => {})
-        }
+        await this.withLock(this.sessionLocks, syncId, async () => {
+          const session = this.sessions.get(syncId)
+          if (session) {
+            this.sessions.delete(syncId)
+            await fs.rm(session.stagingDir, { recursive: true, force: true }).catch(() => {})
+          }
+        })
         return { aborted: true }
       }
 
