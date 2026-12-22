@@ -254,6 +254,7 @@ sandbox:
 | `sandbox.command_default_timeout_seconds` | `3600` | 正整数秒数，上限 `2147483647`（32 位秒数技术上限）。启动时若为超范围值、非整数、布尔值或 `null`，后端会直接拒绝启动。环境变量覆盖：`CUBEPLEX_SANDBOX__COMMAND_DEFAULT_TIMEOUT_SECONDS`。 |
 | `sandbox.run_user` / `run_uid` / `run_gid` | `cubeplex` / `1000` / `1000` | agent 命令和上传文件以此用户身份运行，需与沙箱镜像匹配。将 `run_uid` 设为 `null` 可保留原先的 root 默认身份。浏览器组件仍以 root 启动。 |
 | `sandbox.resource.cpu` / `memory` | `2` / `4Gi` | 单个 sandbox 的限额。 |
+| `sandbox.browser.turn_url` / `turn_username` / `turn_credential` | `""` / `""` / `""` | 沙箱实时浏览器（Neko）使用的 WebRTC TURN 中继配置。后端启动浏览器时以 `NEKO_WEBRTC_ICESERVERS_{FRONTEND,BACKEND}` 运行时注入，使沙箱镜像保持环境无关。示例：`turn:<host>:3478`。环境变量覆盖：`CUBEPLEX_SANDBOX__BROWSER__TURN_URL`、`CUBEPLEX_SANDBOX__BROWSER__TURN_USERNAME`、`CUBEPLEX_SANDBOX__BROWSER__TURN_CREDENTIAL`。 |
 
 当执行任务未提供 `timeout_seconds` 时，后台任务预留层使用 `command_default_timeout_seconds`。
 显式传入的正数超时优先，且可超过一小时，但同样不能超过该技术上限。超大值会被直接拒绝，

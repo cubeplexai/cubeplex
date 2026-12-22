@@ -17,11 +17,11 @@ set -eu
 # first write, which also broke the "already running" fast path below.
 #
 # /etc/sudoers sets `Defaults env_reset` and does not include NEKO_* in
-# env_keep, so a plain sudo would strip the TURN/STUN ICE config baked into the
-# sandbox image. Without it, Neko falls back to Google STUN only, the WebRTC
-# media path has no relay, and the live view white-screens. Preserve the vars
-# across the re-exec via a temp file the root branch reads as data, not shell
-# source: the JSON in NEKO_WEBRTC_ICESERVERS_* contains quotes that source strips.
+# env_keep, so a plain sudo would strip runtime-injected TURN/STUN ICE config.
+# Without it, Neko falls back to Google STUN only, the WebRTC media path has no
+# relay, and the live view white-screens. Preserve the vars across the re-exec
+# via a temp file the root branch reads as data, not shell source: the JSON in
+# NEKO_WEBRTC_ICESERVERS_* contains quotes that source strips.
 if [ "$(id -u)" -ne 0 ]; then
     _neko_env=$(mktemp /tmp/.neko-env.XXXXXX)
     # shellcheck disable=SC2086
@@ -46,9 +46,12 @@ fi
 export USER="${SUDO_USER:-${USER:-cubeplex}}"
 
 PIDFILE="${PIDFILE:-/var/run/neko-supervisord.pid}"
+SUPERVISORD_BIN="${SUPERVISORD_BIN:-/usr/bin/supervisord}"
 SUPERVISORD_CONF="${SUPERVISORD_CONF:-/etc/neko/supervisord.conf}"
 SUPERVISOR_SOCK="${SUPERVISOR_SOCK:-/var/run/supervisor.sock}"
 NEKO_LOCK_FILE="${NEKO_LOCK_FILE:-/var/run/neko-start.lock}"
+NEKO_LOG_DIR="${NEKO_LOG_DIR:-/var/log/neko}"
+NEKO_RUNTIME_DIR="${NEKO_RUNTIME_DIR:-/tmp/runtime-neko}"
 BROWSER_PROFILE_DIR="${BROWSER_PROFILE_DIR:-/workspace/.cubeplex-browser-profile}"
 CDP_URL="${CDP_URL:-http://127.0.0.1:9222/json/version}"
 NEKO_URL="${NEKO_URL:-http://127.0.0.1:8080/}"
@@ -236,18 +239,74 @@ ensure_chromium() {
     return 1
 }
 
+# Check whether the running supervisord already has the requested ICE server
+# config. If the agent booted start-browser.sh without TURN (or TURN config
+# changed), restart supervisord so neko picks up the new NEKO_WEBRTC_ICESERVERS_*.
+supervisord_ice_matches() {
+    [ -n "${NEKO_WEBRTC_ICESERVERS_BACKEND:-}${NEKO_WEBRTC_ICESERVERS_FRONTEND:-}" ] || return 0
+    _spid=$(supervisorctl -c "$SUPERVISORD_CONF" pid 2>/dev/null || true)
+    [ -n "$_spid" ] && [ -r "/proc/$_spid/environ" ] || return 0
+    if [ -n "${NEKO_WEBRTC_ICESERVERS_BACKEND:-}" ]; then
+        _cur_be=$(tr '\0' '\n' < "/proc/$_spid/environ" 2>/dev/null \
+            | sed -n 's/^NEKO_WEBRTC_ICESERVERS_BACKEND=//p' | head -n 1)
+        [ "$_cur_be" = "$NEKO_WEBRTC_ICESERVERS_BACKEND" ] || return 1
+    fi
+    if [ -n "${NEKO_WEBRTC_ICESERVERS_FRONTEND:-}" ]; then
+        _cur_fe=$(tr '\0' '\n' < "/proc/$_spid/environ" 2>/dev/null \
+            | sed -n 's/^NEKO_WEBRTC_ICESERVERS_FRONTEND=//p' | head -n 1)
+        [ "$_cur_fe" = "$NEKO_WEBRTC_ICESERVERS_FRONTEND" ] || return 1
+    fi
+    return 0
+}
+
+pid_alive() {
+    kill -0 "$1" 2>/dev/null || return 1
+    if [ -r "/proc/$1/stat" ]; then
+        case "$(sed -n 's/.*) \([A-Za-z]\).*/\1/p' "/proc/$1/stat" 2>/dev/null || true)" in
+            Z) return 1 ;;
+        esac
+    fi
+    return 0
+}
+
 # Idempotency check must target the same supervisord (config/socket) we start
 # below. Use a daemon-level `pid` check, not bare `status`: `supervisorctl
 # status` returns non-zero if any managed child is down, which would falsely
 # fall through and launch a second supervisord against the running one.
-if [ -S "$SUPERVISOR_SOCK" ] && supervisorctl -c "$SUPERVISORD_CONF" pid >/dev/null 2>&1; then
-    echo "neko stack already running"
-    ensure_neko && ensure_chromium
-    exit $?
+if [ -S "$SUPERVISOR_SOCK" ] && _old_spid=$(supervisorctl -c "$SUPERVISORD_CONF" pid 2>/dev/null); then
+    if supervisord_ice_matches; then
+        echo "neko stack already running"
+        ensure_neko && ensure_chromium
+        exit $?
+    fi
+    echo "neko ICE server config changed; restarting supervisord"
+    supervisorctl -c "$SUPERVISORD_CONF" shutdown >/dev/null 2>&1 || true
+    # Wait for the supervisord process itself to exit (it reaps all managed
+    # children before terminating); polling `supervisorctl pid` alone races
+    # because the XML-RPC socket closes before children finish shutting down.
+    _si=0
+    while [ "$_si" -lt 15 ]; do
+        pid_alive "$_old_spid" || break
+        _si=$((_si + 1))
+        sleep 1
+    done
+    if pid_alive "$_old_spid"; then
+        kill "$_old_spid" 2>/dev/null || true
+        _si=0
+        while [ "$_si" -lt 5 ]; do
+            pid_alive "$_old_spid" || break
+            _si=$((_si + 1))
+            sleep 1
+        done
+    fi
+    if pid_alive "$_old_spid"; then
+        echo "old supervisord (pid $_old_spid) failed to exit after shutdown" >&2
+        exit 1
+    fi
 fi
 
-mkdir -p /var/log/neko /tmp/runtime-neko
-chown cubeplex:cubeplex /var/log/neko /tmp/runtime-neko 2>/dev/null || true
+mkdir -p "$NEKO_LOG_DIR" "$NEKO_RUNTIME_DIR"
+chown cubeplex:cubeplex "$NEKO_LOG_DIR" "$NEKO_RUNTIME_DIR" 2>/dev/null || true
 prepare_x11
 ensure_profile
 
@@ -255,7 +314,7 @@ ensure_profile
 # Close the lock fd (9) in the child: otherwise supervisord (and its children)
 # inherit it and hold the flock for their whole lifetime, so every later
 # start-browser.sh blocks forever on flock and the live-view request hangs (500).
-nohup /usr/bin/supervisord -c /etc/neko/supervisord.conf >/var/log/neko/supervisord.boot.log 2>&1 9>&- &
+nohup "$SUPERVISORD_BIN" -c "$SUPERVISORD_CONF" >"${NEKO_LOG_DIR}/supervisord.boot.log" 2>&1 9>&- &
 echo $! > "$PIDFILE"
 
 # Wait for Neko (live view) and Chromium CDP (agent-browser) together.

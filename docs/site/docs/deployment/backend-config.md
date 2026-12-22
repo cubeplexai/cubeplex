@@ -266,6 +266,7 @@ sandbox:
 | `sandbox.command_default_timeout_seconds` | `3600` | Positive integer seconds, at most `2147483647` (the technical 32-bit seconds limit). The backend rejects out-of-range values, non-integers, booleans, and null at startup. Environment override: `CUBEPLEX_SANDBOX__COMMAND_DEFAULT_TIMEOUT_SECONDS`. |
 | `sandbox.run_user` / `run_uid` / `run_gid` | `cubeplex` / `1000` / `1000` | Agent commands and uploaded files run as this user. Match the sandbox image. Set `run_uid` to `null` to keep the previous root default. Browser stack still starts as root. |
 | `sandbox.resource.cpu` / `memory` | `2` / `4Gi` | Per-sandbox limits. |
+| `sandbox.browser.turn_url` / `turn_username` / `turn_credential` | `""` / `""` / `""` | WebRTC TURN relay for the sandbox live browser (Neko). Injected into the sandbox at browser-start time as `NEKO_WEBRTC_ICESERVERS_{FRONTEND,BACKEND}` so the sandbox image stays environment-agnostic. Example: `turn:<host>:3478`. Environment overrides: `CUBEPLEX_SANDBOX__BROWSER__TURN_URL`, `CUBEPLEX_SANDBOX__BROWSER__TURN_USERNAME`, `CUBEPLEX_SANDBOX__BROWSER__TURN_CREDENTIAL`. |
 
 The background-task reservation layer uses `command_default_timeout_seconds` when
 an execute task omits `timeout_seconds`. An explicit positive timeout takes

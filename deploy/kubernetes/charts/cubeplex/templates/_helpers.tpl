@@ -67,3 +67,7 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- define "cubeplex.tempo.host" -}}
 {{- printf "%s-tempo" .Release.Name -}}
 {{- end -}}
+
+{{- define "cubeplex.coturn.host" -}}
+{{- printf "%s-coturn" .Release.Name -}}
+{{- end -}}

@@ -39,6 +39,11 @@ def test_sandbox_image_enables_neko_implicit_hosting() -> None:
     # Dockerfile sed is single-quoted; do not backslash-escape JS strings.
     assert 'document.querySelector("video")' in text
     assert r"querySelector(\"video\")" not in text
+    # TURN/ICE config must be injected at runtime, not hardcoded in the image.
+    assert "192.168.1.208" not in text
+    assert "NEKO_TURN_URL" not in text
+    assert "NEKO_WEBRTC_ICESERVERS_FRONTEND=" not in text
+    assert "NEKO_WEBRTC_ICESERVERS_BACKEND=" not in text
 
 
 def test_neko_clipboard_close_snippet_stays_an_overlay() -> None:
@@ -211,6 +216,137 @@ exit 1
     assert "restart neko" in log_lines
 
 
+def test_start_browser_restarts_supervisord_only_when_ice_env_changes(
+    tmp_path: Path,
+) -> None:
+    """Fast path stays fast when ICE env matches, and cleanly restarts when it changes."""
+    import os
+    import socket
+    import subprocess
+
+    script_path = _REPO_ROOT / "deploy" / "images" / "sandbox" / "neko" / "start-browser.sh"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    x_tmp = tmp_path / "xtmp"
+    (x_tmp / ".X11-unix").mkdir(parents=True)
+
+    sup_sock = tmp_path / "supervisor.sock"
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(sup_sock))
+
+    sup_log = tmp_path / "supervisorctl.log"
+    new_sup_env_log = tmp_path / "new_supervisord.env"
+    old_ice = '[{"urls":["turn:192.0.2.1:3478"],"username":"u","credential":"old"}]'
+    new_ice = '[{"urls":["turn:192.0.2.2:3478"],"username":"u","credential":"new"}]'
+
+    # Spawn a real dummy process whose /proc/<pid>/environ holds old_ice so
+    # supervisord_ice_matches() and kill -0 exercise the real Linux /proc path.
+    old_proc = subprocess.Popen(
+        ["sleep", "30"],
+        env={
+            **os.environ,
+            "NEKO_WEBRTC_ICESERVERS_BACKEND": old_ice,
+            "NEKO_WEBRTC_ICESERVERS_FRONTEND": old_ice,
+        },
+    )
+
+    (bin_dir / "id").write_text("#!/bin/sh\necho 0\n", encoding="utf-8")
+    (bin_dir / "id").chmod(0o755)
+
+    (bin_dir / "supervisorctl").write_text(
+        f"""#!/bin/sh
+echo "$*" >> "{sup_log}"
+shift 2
+cmd="$1"
+case "$cmd" in
+    pid) echo {old_proc.pid}; exit 0 ;;
+    status) echo "chromium RUNNING pid 100"; exit 0 ;;
+    shutdown) : > "{tmp_path}/restarting"; kill {old_proc.pid} 2>/dev/null || true; exit 0 ;;
+esac
+exit 0
+""",
+        encoding="utf-8",
+    )
+    (bin_dir / "supervisorctl").chmod(0o755)
+
+    (bin_dir / "curl").write_text(
+        f"""#!/bin/sh
+if [ -f "{tmp_path}/restarting" ]; then
+    [ -s "{new_sup_env_log}" ] && exit 0 || exit 7
+fi
+exit 0
+""",
+        encoding="utf-8",
+    )
+    (bin_dir / "curl").chmod(0o755)
+
+    fake_supervisord = bin_dir / "fake-supervisord"
+    fake_supervisord.write_text(
+        f"""#!/bin/sh
+env | grep '^NEKO_WEBRTC_ICESERVERS_' > "{new_sup_env_log}"
+""",
+        encoding="utf-8",
+    )
+    fake_supervisord.chmod(0o755)
+
+    base_env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "SUPERVISORD_BIN": str(fake_supervisord),
+        "SUPERVISORD_CONF": str(tmp_path / "supervisord.conf"),
+        "SUPERVISOR_SOCK": str(sup_sock),
+        "NEKO_LOCK_FILE": str(tmp_path / "neko.lock"),
+        "NEKO_LOG_DIR": str(tmp_path / "logs"),
+        "NEKO_RUNTIME_DIR": str(tmp_path / "runtime"),
+        "PIDFILE": str(tmp_path / "neko.pid"),
+        "BROWSER_PROFILE_DIR": str(tmp_path / "profile"),
+        "X_TMP_DIR": str(x_tmp),
+        "NEKO_HOME_DIR": str(tmp_path / "home"),
+        "DISPLAY": ":99.0",
+    }
+
+    try:
+        # 1) Matching ICE env stays on fast path (no shutdown, old process stays alive).
+        res_same = subprocess.run(
+            ["sh", str(script_path)],
+            env={
+                **base_env,
+                "NEKO_WEBRTC_ICESERVERS_BACKEND": old_ice,
+                "NEKO_WEBRTC_ICESERVERS_FRONTEND": old_ice,
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "neko stack already running" in res_same.stdout
+        assert "shutdown" not in sup_log.read_text(encoding="utf-8")
+        assert old_proc.poll() is None
+
+        # 2) Changed ICE env shuts down old supervisord, waits for exit, and relaunches.
+        res_changed = subprocess.run(
+            ["sh", str(script_path)],
+            env={
+                **base_env,
+                "NEKO_WEBRTC_ICESERVERS_BACKEND": new_ice,
+                "NEKO_WEBRTC_ICESERVERS_FRONTEND": new_ice,
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "neko ICE server config changed; restarting supervisord" in res_changed.stdout
+        assert "neko stack up" in res_changed.stdout
+        assert old_proc.wait(timeout=5) is not None
+        captured = new_sup_env_log.read_text(encoding="utf-8")
+        assert f"NEKO_WEBRTC_ICESERVERS_BACKEND={new_ice}" in captured
+        assert f"NEKO_WEBRTC_ICESERVERS_FRONTEND={new_ice}" in captured
+    finally:
+        srv.close()
+        if old_proc.poll() is None:
+            old_proc.kill()
+            old_proc.wait()
+
+
 def test_launch_chrome_bounds_certutil_so_restart_cannot_wedge() -> None:
     """Unbounded ``certutil -N`` on an existing NSS DB spins and blocks chrome.
 
@@ -345,6 +481,7 @@ class _RecordingSandbox(PosixSandboxMixin):
 
     def __init__(self, exit_code: int = 0) -> None:
         self.commands: list[str] = []
+        self.envs_log: list[dict[str, str] | None] = []
         self._exit_code = exit_code
 
     @property
@@ -371,8 +508,9 @@ class _RecordingSandbox(PosixSandboxMixin):
         envs: dict[str, str] | None = None,
         as_root: bool = False,
     ) -> ExecuteResult:
-        del timeout, envs, as_root
+        del timeout, as_root
         self.commands.append(command)
+        self.envs_log.append(envs)
         return ExecuteResult(output="", exit_code=self._exit_code)
 
     async def upload(self, files: list[tuple[str, bytes]]) -> None: ...
@@ -402,6 +540,55 @@ async def test_start_browser_raises_on_failure() -> None:
     sb = _RecordingSandbox(exit_code=1)
     with pytest.raises(SandboxError, match="failed to start sandbox browser"):
         await sb.start_browser()
+
+
+@pytest.mark.asyncio
+async def test_start_browser_injects_runtime_turn_ice_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Backend injects NEKO_WEBRTC_ICESERVERS_* at runtime from sandbox.browser config."""
+    import json
+
+    from cubeplex.sandbox import posix as posix_mod
+
+    cfg = {
+        "sandbox.browser.turn_url": "turn:203.0.113.10:3478",
+        "sandbox.browser.turn_username": "cubeplex-turn",
+        "sandbox.browser.turn_credential": "s3cr3t",
+    }
+    monkeypatch.setattr(posix_mod.config, "get", lambda key, default="": cfg.get(key, default))
+
+    sb = _RecordingSandbox()
+    await sb.start_browser()
+
+    idx = sb.commands.index("/usr/local/bin/start-browser.sh")
+    passed_env = sb.envs_log[idx]
+    assert passed_env is not None
+    expected = json.dumps(
+        [
+            {
+                "urls": ["turn:203.0.113.10:3478"],
+                "username": "cubeplex-turn",
+                "credential": "s3cr3t",
+            }
+        ],
+        separators=(",", ":"),
+    )
+    assert passed_env["NEKO_WEBRTC_ICESERVERS_FRONTEND"] == expected
+    assert passed_env["NEKO_WEBRTC_ICESERVERS_BACKEND"] == expected
+
+
+@pytest.mark.asyncio
+async def test_start_browser_omits_ice_env_when_turn_url_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cubeplex.sandbox import posix as posix_mod
+
+    monkeypatch.setattr(posix_mod.config, "get", lambda key, default="": "")
+    sb = _RecordingSandbox()
+    await sb.start_browser()
+    idx = sb.commands.index("/usr/local/bin/start-browser.sh")
+    assert sb.envs_log[idx] is None
 
 
 class _BareSandbox(Sandbox):

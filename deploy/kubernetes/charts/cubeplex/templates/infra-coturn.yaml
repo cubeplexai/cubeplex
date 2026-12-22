@@ -1,0 +1,128 @@
+{{- if .Values.coturn.enabled -}}
+{{- $externalIp := required "coturn.externalIp must be set in values.local.yaml when coturn.enabled is true" .Values.coturn.externalIp -}}
+{{- $turnUser := .Values.coturn.auth.username | default "neko" -}}
+{{- $turnPass := required "coturn.auth.password must be set in values.local.yaml when coturn.enabled is true" .Values.coturn.auth.password -}}
+{{- $turnPassNorm := lower (trim $turnPass) -}}
+{{- if or (hasPrefix "change_me" $turnPassNorm) (eq $turnPassNorm "replace_me") (eq $turnPassNorm "use env") -}}
+{{- fail "coturn.auth.password must be a generated secret, not a placeholder" -}}
+{{- end -}}
+{{- $listenIp := .Values.coturn.listeningIp | default $externalIp -}}
+{{- $relayIp := .Values.coturn.relayIp -}}
+{{- if and (not $relayIp) (not .Values.coturn.listeningIp) -}}
+{{- $relayIp = $externalIp -}}
+{{- end -}}
+{{- $listenPort := int (.Values.coturn.listeningPort | default 3478) -}}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "cubeplex.coturn.host" . }}-auth
+  labels:
+    {{- include "cubeplex.labels" . | nindent 4 }}
+    app.kubernetes.io/component: coturn
+type: Opaque
+stringData:
+  username: {{ $turnUser | quote }}
+  password: {{ $turnPass | quote }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "cubeplex.coturn.host" . }}
+  labels:
+    {{- include "cubeplex.labels" . | nindent 4 }}
+    app.kubernetes.io/component: coturn
+spec:
+  replicas: 1
+  # hostNetwork binds fixed host ports (3478 + relay range); Recreate avoids
+  # port collisions between old and new pods during upgrades.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "cubeplex.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: coturn
+  template:
+    metadata:
+      labels:
+        {{- include "cubeplex.labels" . | nindent 8 }}
+        app.kubernetes.io/component: coturn
+      annotations:
+        checksum/auth: {{ printf "%s:%s" $turnUser $turnPass | sha256sum }}
+    spec:
+      hostNetwork: {{ .Values.coturn.hostNetwork }}
+      {{- if .Values.coturn.hostNetwork }}
+      dnsPolicy: ClusterFirstWithHostNet
+      {{- end }}
+      {{- with .Values.coturn.nodeName }}
+      nodeName: {{ . | quote }}
+      {{- end }}
+      {{- with .Values.coturn.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.coturn.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: coturn
+          image: {{ .Values.coturn.image }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - name: TURN_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "cubeplex.coturn.host" . }}-auth
+                  key: username
+            - name: TURN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "cubeplex.coturn.host" . }}-auth
+                  key: password
+          args:
+            - "-n"
+            - "--listening-port={{ $listenPort }}"
+            - "--listening-ip={{ $listenIp }}"
+            {{- if $relayIp }}
+            - "--relay-ip={{ $relayIp }}"
+            {{- end }}
+            - "--external-ip={{ $externalIp }}"
+            - "--realm={{ .Values.coturn.realm | default "cubeplex" }}"
+            - "--fingerprint"
+            - "--lt-cred-mech"
+            - "--user=$(TURN_USER):$(TURN_PASSWORD)"
+            - "--min-port={{ .Values.coturn.minPort | default 49160 }}"
+            - "--max-port={{ .Values.coturn.maxPort | default 49200 }}"
+            {{- if .Values.coturn.noTls }}
+            - "--no-tls"
+            - "--no-dtls"
+            {{- end }}
+            - "--log-file=stdout"
+            {{- range .Values.coturn.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          ports:
+            - name: turn-udp
+              containerPort: {{ $listenPort }}
+              protocol: UDP
+            - name: turn-tcp
+              containerPort: {{ $listenPort }}
+              protocol: TCP
+          readinessProbe:
+            tcpSocket:
+              port: {{ $listenPort }}
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: {{ $listenPort }}
+            initialDelaySeconds: 5
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.coturn.resources | nindent 12 }}
+{{- end }}

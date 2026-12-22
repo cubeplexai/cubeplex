@@ -112,6 +112,19 @@ rustfs:
 #     # [egress].image, this string has to be that same value.
 #     egressImage: "sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/egress:release-1.1.1"
 
+# Bundled coturn TURN relay for Sandbox Live Browser (WebRTC UDP media).
+# Enable this (or point backend.sandbox.browser.turn_url +
+# backend.secrets.sandbox.browser.turn_credential at an external TURN server)
+# so the live browser view works behind NAT / Kubernetes ingress.
+# Open UDP/TCP 3478 and UDP 49160-49200 on the coturn node.
+# coturn:
+#   enabled: true
+#   externalIp: "192.168.1.208"         # IP reachable by both browsers and sandboxes
+#   nodeName: "k8s-test-208"            # pin to the node owning externalIp
+#   auth:
+#     username: "neko"
+#     password: "REPLACE_ME"
+
 # Bundled Tempo is on by default (admin /traces + cubeloop OTLP). To disable
 # and point at an external Tempo instead:
 # tempo:

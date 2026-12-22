@@ -17,6 +17,16 @@
 {{- $cubepodBaseUrl := dig "base_url" "" $cubepodCfg -}}
 {{- $cubepodDefaultTemplate := dig "default_template" "" $cubepodCfg -}}
 {{- $cubepodWarmPool := dig "warm_pool" "" $cubepodCfg -}}
+{{- $browserCfg := (dig "browser" dict $sandboxCfg) | default dict -}}
+{{- $turnUrl := dig "turn_url" "" $browserCfg -}}
+{{- $turnUser := dig "turn_username" "" $browserCfg -}}
+{{- if and .Values.coturn.enabled (not $turnUrl) -}}
+{{- $coturnExternalIp := required "coturn.externalIp must be set in values.local.yaml when coturn.enabled is true" .Values.coturn.externalIp -}}
+{{- $turnUrl = printf "turn:%s:%d" $coturnExternalIp (int (.Values.coturn.listeningPort | default 3478)) -}}
+{{- end -}}
+{{- if and .Values.coturn.enabled (not $turnUser) -}}
+{{- $turnUser = .Values.coturn.auth.username | default "neko" -}}
+{{- end -}}
 {{- if eq $sandboxProvider "cubepod" -}}
 {{- $_ := required "backend.sandbox.cubepod.base_url must be set in values.local.yaml when backend.sandbox.provider is cubepod" $cubepodBaseUrl -}}
 {{- $_ := required "backend.sandbox.cubepod.default_template must not be empty when backend.sandbox.provider is cubepod" $cubepodDefaultTemplate -}}
@@ -64,6 +74,15 @@ data:
           {{- end }}
           {{- if $cubepodWarmPool }}
           warm_pool: {{ $cubepodWarmPool | quote }}
+          {{- end }}
+        {{- end }}
+        {{- if or $turnUrl $turnUser }}
+        browser:
+          {{- if $turnUrl }}
+          turn_url: {{ $turnUrl | quote }}
+          {{- end }}
+          {{- if $turnUser }}
+          turn_username: {{ $turnUser | quote }}
           {{- end }}
         {{- end }}
         {{- if .Values.egress.enabled }}

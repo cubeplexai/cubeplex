@@ -103,11 +103,8 @@ if [[ -n "$PROXY" ]]; then
   )
 fi
 
-# Production must not ship the test-cluster coturn defaults baked into the
-# Dockerfile; pass these when building an image that leaves your machine.
-for v in NEKO_TURN_URL NEKO_TURN_USER NEKO_TURN_CRED; do
-  [[ -z "${!v:-}" ]] || BUILD_ARGS+=(--build-arg "$v=${!v}")
-done
+# WebRTC TURN/ICE servers are injected at runtime by the CubePlex backend
+# (sandbox.browser.turn_*), so the sandbox image stays environment-agnostic.
 
 # ~54MB of OFL fonts, downloaded not committed. COPY fonts/ fails without them.
 if [[ -z "$(ls -A fonts 2>/dev/null)" ]]; then

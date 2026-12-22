@@ -164,6 +164,14 @@ default:
       enabled: true
       mount_path: "/workspace"
       pvc_prefix: "cubeplex-user" # PVC naming: cubeplex-user-{user_id[:8]}
+    browser:
+      # WebRTC TURN/STUN relay for Neko live view. Injected into the sandbox
+      # at browser-start time as NEKO_WEBRTC_ICESERVERS_{FRONTEND,BACKEND},
+      # keeping the sandbox image environment-agnostic.
+      # ENV: CUBEPLEX_SANDBOX__BROWSER__TURN_URL / TURN_USERNAME / TURN_CREDENTIAL
+      turn_url: ""
+      turn_username: ""
+      turn_credential: ""
 
   # Skill marketplace (M3) — catalog-driven; replaces filesystem-based skills loader.
   skills:

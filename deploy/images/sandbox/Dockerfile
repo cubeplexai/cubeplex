@@ -324,17 +324,10 @@ COPY neko/start-browser.sh /usr/local/bin/start-browser.sh
 COPY neko/launch-chrome.sh /usr/local/bin/launch-chrome.sh
 RUN chmod +x /usr/local/bin/start-browser.sh /usr/local/bin/launch-chrome.sh
 
-# WebRTC needs a TURN server: the OpenSandbox gateway proxies HTTP/WS only, so
-# Neko's media (UDP) can't traverse it — without a relay, ICE fails and the live
-# view never shows a picture. Point Neko at a coturn reachable from both the
-# viewer's browser and the sandbox pod. These are build-time overridable:
-#   docker build --build-arg NEKO_TURN_URL=turn:<host>:3478 \
-#                --build-arg NEKO_TURN_USER=... --build-arg NEKO_TURN_CRED=...
-# Defaults target the test-cluster coturn; production MUST override them.
-ARG NEKO_TURN_URL=turn:192.168.1.208:3478
-ARG NEKO_TURN_USER=neko
-ARG NEKO_TURN_CRED=neko
-
+# WebRTC TURN/ICE servers (NEKO_WEBRTC_ICESERVERS_FRONTEND / _BACKEND) are
+# injected at runtime by the CubePlex backend (`sandbox.browser.turn_*`) when
+# invoking start-browser.sh, keeping this image environment-agnostic.
+#
 # Desktop 1280×900 (16:10-ish) instead of Neko's default 1280×720 (16:9).
 # Side-panel live view is tall; a taller virtual desktop fills more of the
 # rail when letterboxed and looks less flat during watch/takeover (#424).
@@ -352,9 +345,7 @@ ENV USER=cubeplex \
     NEKO_PLUGINS_ENABLED=true \
     NEKO_PLUGINS_DIR=/etc/neko/plugins/ \
     NEKO_SESSION_IMPLICIT_HOSTING=true \
-    NEKO_WEBRTC_ICELITE=false \
-    NEKO_WEBRTC_ICESERVERS_FRONTEND="[{\"urls\":[\"${NEKO_TURN_URL}\"],\"username\":\"${NEKO_TURN_USER}\",\"credential\":\"${NEKO_TURN_CRED}\"}]" \
-    NEKO_WEBRTC_ICESERVERS_BACKEND="[{\"urls\":[\"${NEKO_TURN_URL}\"],\"username\":\"${NEKO_TURN_USER}\",\"credential\":\"${NEKO_TURN_CRED}\"}]"
+    NEKO_WEBRTC_ICELITE=false
 
 # ---------------------------------------------------------------------------
 # User-installable runtime layer on /workspace (PVC). Configured AFTER all

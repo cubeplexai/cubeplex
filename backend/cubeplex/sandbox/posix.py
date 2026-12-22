@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import base64
+import json
 import re
 import shlex
 from datetime import timedelta
+from typing import Any
 
 from loguru import logger
 
+from cubeplex.config import config
 from cubeplex.sandbox.base import (
     BrowserEndpoint,
     Sandbox,
@@ -24,6 +27,29 @@ from cubeplex.sandbox.panel_token import (
 
 _TERMINAL_ENV_FILE = "/run/cubeplex/sandbox-env.sh"
 _POSIX_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def get_browser_neko_env() -> dict[str, str]:
+    """Build Neko WebRTC ICE server env vars from ``sandbox.browser`` config.
+
+    Returns an empty dict when ``sandbox.browser.turn_url`` is unset so the
+    sandbox uses whatever ICE configuration (if any) is already in its env.
+    """
+    turn_url = str(config.get("sandbox.browser.turn_url", "") or "").strip()
+    if not turn_url:
+        return {}
+    entry: dict[str, Any] = {"urls": [turn_url]}
+    username = str(config.get("sandbox.browser.turn_username", "") or "").strip()
+    credential = str(config.get("sandbox.browser.turn_credential", "") or "").strip()
+    if username:
+        entry["username"] = username
+    if credential:
+        entry["credential"] = credential
+    ice_json = json.dumps([entry], separators=(",", ":"))
+    return {
+        "NEKO_WEBRTC_ICESERVERS_FRONTEND": ice_json,
+        "NEKO_WEBRTC_ICESERVERS_BACKEND": ice_json,
+    }
 
 
 class PosixSandboxMixin(Sandbox):
@@ -148,7 +174,13 @@ class PosixSandboxMixin(Sandbox):
         if not self.capabilities.browser:
             raise SandboxCapabilityUnsupportedError("browser", self.provider_name)
         await self.install_browser_tab_follow()
-        res = await self.execute("/usr/local/bin/start-browser.sh", timeout=120, as_root=True)
+        neko_env = get_browser_neko_env()
+        res = await self.execute(
+            "/usr/local/bin/start-browser.sh",
+            timeout=120,
+            envs=neko_env or None,
+            as_root=True,
+        )
         if isinstance(res.exit_code, int) and res.exit_code != 0:
             raise SandboxError(f"failed to start sandbox browser: {res.output}")
 
