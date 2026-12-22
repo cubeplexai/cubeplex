@@ -87,6 +87,130 @@ def test_start_browser_preserves_neko_json_env_without_sourcing_it() -> None:
     assert '. "$NEKO_ENV_FILE"' not in script
 
 
+def test_start_browser_heals_stale_x11_lock_and_down_neko_when_stack_already_up(
+    tmp_path: Path,
+) -> None:
+    """Fast path must heal stale X11 locks and down Neko even when Chromium CDP is up.
+
+    After snapshot/resume, a stale ``/tmp/.X99-lock`` leaves ``x-server`` FATAL
+    and ``neko`` unable to bind port 8080. Previously ``start-browser.sh`` only
+    checked ``ensure_chromium`` on the already-running path and exited 0 while
+    live-view returned 502.
+    """
+    import os
+    import socket
+    import subprocess
+
+    script_path = _REPO_ROOT / "deploy" / "images" / "sandbox" / "neko" / "start-browser.sh"
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    x_tmp = tmp_path / "xtmp"
+    (x_tmp / ".X11-unix").mkdir(parents=True)
+    # Stale lock pointing at a dead PID + stale sockets.
+    (x_tmp / ".X99-lock").write_text("     999999\n", encoding="utf-8")
+    (x_tmp / ".X11-unix" / "X99").write_text("", encoding="utf-8")
+    (x_tmp / "xf86-input-neko.sock").write_text("", encoding="utf-8")
+
+    # Create a real UNIX socket so `[ -S "$SUPERVISOR_SOCK" ]` is true.
+    sup_sock = tmp_path / "supervisor.sock"
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(sup_sock))
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    sup_log = tmp_path / "supervisorctl.log"
+
+    # Stub `id` to report root so the script stays in-process without sudo.
+    (bin_dir / "id").write_text("#!/bin/sh\necho 0\n", encoding="utf-8")
+    (bin_dir / "id").chmod(0o755)
+
+    # Stub `supervisorctl`: x-server/openbox start FATAL, chromium RUNNING.
+    # Starting x-server creates the input socket; restarting neko flips neko_up.
+    (bin_dir / "supervisorctl").write_text(
+        f"""#!/bin/sh
+echo "$*" >> "{sup_log}"
+shift 2
+cmd="$1"
+prog="${{2:-}}"
+case "$cmd" in
+    pid) echo 1234; exit 0 ;;
+    status)
+        if [ "$prog" = "chromium" ]; then
+            echo "chromium RUNNING pid 100"
+            exit 0
+        fi
+        if [ -f "{state_dir}/$prog.running" ]; then
+            echo "$prog RUNNING pid 101"
+            exit 0
+        fi
+        echo "$prog FATAL"
+        exit 3
+        ;;
+    start|restart)
+        : > "{state_dir}/$prog.running"
+        if [ "$prog" = "x-server" ]; then
+            python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.bind("{x_tmp}/xf86-input-neko.sock")'
+        fi
+        if [ "$prog" = "neko" ]; then
+            : > "{state_dir}/neko.ready"
+        fi
+        exit 0
+        ;;
+esac
+""",
+        encoding="utf-8",
+    )
+    (bin_dir / "supervisorctl").chmod(0o755)
+
+    # Stub `curl`: CDP 9222 is already up; Neko 8080 only answers after restart.
+    (bin_dir / "curl").write_text(
+        f"""#!/bin/sh
+for arg in "$@"; do
+    case "$arg" in
+        *9222*) exit 0 ;;
+        *8080*) [ -f "{state_dir}/neko.ready" ] && exit 0 || exit 7 ;;
+    esac
+done
+exit 1
+""",
+        encoding="utf-8",
+    )
+    (bin_dir / "curl").chmod(0o755)
+
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "SUPERVISORD_CONF": str(tmp_path / "supervisord.conf"),
+        "SUPERVISOR_SOCK": str(sup_sock),
+        "NEKO_LOCK_FILE": str(tmp_path / "neko.lock"),
+        "PIDFILE": str(tmp_path / "neko.pid"),
+        "BROWSER_PROFILE_DIR": str(tmp_path / "profile"),
+        "X_TMP_DIR": str(x_tmp),
+        "NEKO_HOME_DIR": str(tmp_path / "home"),
+        "DISPLAY": ":99.0",
+    }
+
+    try:
+        res = subprocess.run(
+            ["sh", str(script_path)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    finally:
+        srv.close()
+
+    assert "neko ready (port 8080)" in res.stdout
+    assert "chromium already ready (CDP 9222)" in res.stdout
+    assert not (x_tmp / ".X99-lock").exists()
+    log_lines = sup_log.read_text(encoding="utf-8")
+    assert "start x-server" in log_lines
+    assert "start openbox" in log_lines
+    assert "restart neko" in log_lines
+
+
 def test_launch_chrome_bounds_certutil_so_restart_cannot_wedge() -> None:
     """Unbounded ``certutil -N`` on an existing NSS DB spins and blocks chrome.
 
