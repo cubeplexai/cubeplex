@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { StringDecoder } from 'node:string_decoder'
 import { BridgeRpcError, type ApprovalCallback } from './fsRunner'
-import type { PolicyEngine } from './policyEngine'
+import { suggestSafeShellPrefix, type PolicyEngine } from './policyEngine'
 import {
   buildWindowsShellArgs,
   isBlockedWindowsEnvKey,
@@ -151,6 +151,7 @@ export class ShellRunner {
 
     let decision = this.policy.evaluateShell(
       typeof params.cwd === 'string' ? params.cwd : undefined,
+      command,
     )
     if (!decision.allowed || !decision.canonicalPath) {
       throw new BridgeRpcError(
@@ -169,6 +170,7 @@ export class ShellRunner {
         )
       }
       const approvedCanonicalPath = decision.canonicalPath
+      const suggestedPrefix = suggestSafeShellPrefix(command)
       const envEntries = Object.entries(extraEnvs)
       const envSection =
         envEntries.length > 0
@@ -184,6 +186,15 @@ export class ShellRunner {
           method: 'execute',
           target: approvedCanonicalPath,
           summary: `Run command in ${approvedCanonicalPath}:\n${command}${envSection}`,
+          ...(suggestedPrefix
+            ? {
+                allowRuleSuggestion: {
+                  kind: 'shell_prefix' as const,
+                  pattern: suggestedPrefix,
+                  label: suggestedPrefix,
+                },
+              }
+            : {}),
           isStale: () => this.policy.isKillSwitchActive() || this.cancelledPending.has(requestId),
         })
       } finally {
@@ -204,7 +215,10 @@ export class ShellRunner {
       if (this.policy.isKillSwitchActive()) {
         throw new BridgeRpcError('USER_ABORTED', 'Aborted by user kill switch')
       }
-      decision = this.policy.evaluateShell(typeof params.cwd === 'string' ? params.cwd : undefined)
+      decision = this.policy.evaluateShell(
+        typeof params.cwd === 'string' ? params.cwd : undefined,
+        command,
+      )
       if (!decision.allowed || !decision.canonicalPath) {
         throw new BridgeRpcError(
           decision.denyCode ?? 'PERMISSION_DENIED',
