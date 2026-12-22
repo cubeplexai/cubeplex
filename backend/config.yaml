@@ -322,7 +322,7 @@ default:
 
   # Attachments Configuration (M7 file upload)
   attachments:
-    max_file_bytes: 52428800
+    max_file_bytes: 209715200
     max_per_message: 10
     max_per_conversation_bytes: 524288000
     orphan_ttl_seconds: 3600
@@ -350,6 +350,14 @@ default:
       - application/x-tar
       - application/x-bzip2
       - application/gzip
+      - video/mp4
+      - video/webm
+      - video/quicktime
+      - video/x-msvideo
+      - video/x-matroska
+      - video/matroska
+      - video/ogg
+      - video/x-m4v
 
     thumbnail:
       max_long_edge: 256
