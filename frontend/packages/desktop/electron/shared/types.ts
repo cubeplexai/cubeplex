@@ -69,6 +69,7 @@ export interface BrowserBridgeState {
   connected: boolean
   relayPort: number | null
   pairingToken: string
+  pairingUri?: string | null
   authorizedTabs: BrowserTabItem[]
 }
 
@@ -96,6 +97,61 @@ export interface BridgeStateSnapshot {
 
 export type LocalApprovalDecision = 'deny' | 'approve_once' | 'trust_session'
 
+export interface LocalAllowRuleSuggestion {
+  kind: 'shell_prefix' | 'fs_path' | 'browser_domain'
+  pattern: string
+  label?: string
+}
+
+export interface PolicyAllowRuleDto {
+  id: string
+  kind: 'shell_prefix' | 'fs_path' | 'browser_domain'
+  pattern: string
+  label?: string
+  createdAt: string
+}
+
+export interface FileCheckpointDto {
+  id: string
+  path: string
+  existedBefore: boolean
+  backupPath: string | null
+  createdAt: string
+  operation: 'write_bytes' | 'delete'
+  conversationId?: string
+  sizeBytes?: number
+}
+
+export interface QuickEntrySubmitEvent {
+  prompt: string
+  attachScreenContext: boolean
+  screenThumbnailDataUrl?: string | null
+}
+
+export interface LocalFileEntryDto {
+  name: string
+  path: string
+  isDirectory: boolean
+  sizeBytes: number
+  updatedAt: string
+}
+
+export interface LocalFileSearchResultDto {
+  path: string
+  relativePath: string
+  rootLabel: string
+  name: string
+}
+
+export interface LocalFilePreviewDto {
+  path: string
+  name: string
+  content: string
+  truncated: boolean
+  sizeBytes: number
+  encoding: 'utf-8'
+}
+
 export interface LocalApprovalRequest {
   requestId: string
   riskLevel: 'L1' | 'L2'
@@ -104,6 +160,7 @@ export interface LocalApprovalRequest {
   target: string
   summary: string
   allowTrustL1: boolean
+  allowRuleSuggestion?: LocalAllowRuleSuggestion
 }
 
 export type DesktopUpdateStatus =
@@ -205,6 +262,34 @@ export interface CubeplexDesktopBridge {
   app?: {
     onNewChat(cb: () => void): () => void
     onOpenSettings(cb: () => void): () => void
+    onQuickEntrySubmit?(cb: (payload: QuickEntrySubmitEvent) => void): () => void
+  }
+  quickEntry?: {
+    submit(payload: {
+      prompt: string
+      attachScreenContext: boolean
+    }): Promise<{ ok: boolean; attachedScreen: boolean }>
+    dismiss(): Promise<void>
+    resize(height: number): Promise<number>
+    openMainWindow(): Promise<void>
+    captureScreen(): Promise<string | null>
+  }
+  localFiles?: {
+    listDir(dirPath: string): Promise<LocalFileEntryDto[]>
+    search(query: string, limit?: number): Promise<LocalFileSearchResultDto[]>
+    readPreview(filePath: string, maxBytes?: number): Promise<LocalFilePreviewDto>
+  }
+  policy?: {
+    listAllowRules(): Promise<PolicyAllowRuleDto[]>
+    addAllowRule(rule: LocalAllowRuleSuggestion): Promise<PolicyAllowRuleDto>
+    removeAllowRule(ruleId: string): Promise<void>
+  }
+  checkpoints?: {
+    list(filter?: { path?: string; conversationId?: string }): Promise<FileCheckpointDto[]>
+    restore(
+      checkpointId: string,
+    ): Promise<{ restored: boolean; checkpointId: string; path: string }>
+    revertFile(filePath: string): Promise<{ restored: boolean; checkpointId: string; path: string }>
   }
   platform: DesktopPlatform
   appVersion: string

@@ -21,8 +21,10 @@ import { buildContentSecurityPolicy } from './csp'
 import { FloatingKillBarController } from './floatingKillBar'
 import { LocalApprovalManager } from './localApprovalManager'
 import { DesktopNotificationService } from './notifications'
+import { registerPolicyAndCheckpointIpc } from './policyCheckpointIpc'
 import { PowerBlockerManager } from './powerBlocker'
 import { ProfileStore } from './profiles'
+import { QuickEntryWindowController, registerQuickEntryAndFilesIpc } from './quickEntryWindow'
 import {
   applyLoginItemSettings,
   GlobalShortcutManager,
@@ -33,8 +35,10 @@ import { TrayManager } from './trayManager'
 import { DesktopUpdateManager } from './updater'
 import { WindowStateStore } from './windowState'
 import { BrowserAdapter } from '../bridge/browserAdapter'
+import { CheckpointManager } from '../bridge/checkpointManager'
 import { FsRunner } from '../bridge/fsRunner'
 import { GuiAutomationAdapter } from '../bridge/guiAdapter'
+import { LocalFileIndex } from '../bridge/localFileIndex'
 import { PolicyEngine, resolveCanonicalPath } from '../bridge/policyEngine'
 import { ShellRunner } from '../bridge/shellRunner'
 import { SkillCacheManager } from '../bridge/skillCacheManager'
@@ -47,6 +51,7 @@ import {
   type DesktopPlatform,
   type DesktopSettings,
   type DesktopShortcuts,
+  type LocalAllowRuleSuggestion,
   type LocalApprovalDecision,
 } from '../shared/types'
 
@@ -335,6 +340,7 @@ async function bootstrap(): Promise<void> {
     method: string
     target: string
     summary: string
+    allowRuleSuggestion?: LocalAllowRuleSuggestion
     isStale?: () => boolean
   }): Promise<boolean> => {
     const allowTrustL1 = req.riskLevel === 'L1' && policy.getApprovalMode() === 'ask'
@@ -348,6 +354,7 @@ async function bootstrap(): Promise<void> {
         target: req.target,
         summary: req.summary,
         allowTrustL1,
+        allowRuleSuggestion: req.allowRuleSuggestion,
         isStale: req.isStale,
       })
       if (mainWindow && !mainWindow.isDestroyed()) {
@@ -389,16 +396,22 @@ async function bootstrap(): Promise<void> {
     return decision === 'approve_once'
   }
 
+  const checkpointManager = new CheckpointManager(policy, { dataDir })
+  const localFileIndex = new LocalFileIndex(policy)
   const fsRunner = new FsRunner(policy, {
     onChangedFilesUpdated: () => emitBridgeState(),
     requestApproval: requestLocalApproval,
+    checkpointManager,
   })
   const shellRunner = new ShellRunner(policy, {
     requestApproval: requestLocalApproval,
   })
   let bridgeClient: BridgeWsClient | null = null
 
+  const relayCipher = createSafeStorageCipher()
   const browserAdapter = new BrowserAdapter(policy, {
+    dataDir,
+    cipher: relayCipher.isAvailable?.() ? relayCipher : undefined,
     onStateChanged: () => {
       bridgeClient?.sendCapabilitiesUpdate()
       emitBridgeState()
@@ -542,17 +555,13 @@ async function bootstrap(): Promise<void> {
   }
 
   let showOrCreateWindow = () => {}
+  let quickEntry: QuickEntryWindowController | null = null
 
   const shortcutManager = new GlobalShortcutManager({
     onKillSwitch: triggerEmergencyStop,
     onQuickEntry: () => {
-      if (
-        mainWindow &&
-        !mainWindow.isDestroyed() &&
-        mainWindow.isVisible() &&
-        mainWindow.isFocused()
-      ) {
-        mainWindow.hide()
+      if (quickEntry) {
+        quickEntry.toggle()
       } else {
         showOrCreateWindow()
       }
@@ -560,6 +569,13 @@ async function bootstrap(): Promise<void> {
   })
   shortcutManager.apply(settings.shortcuts ?? DEFAULT_DESKTOP_SHORTCUTS)
   applyLoginItemSettings(Boolean(settings.openAtLogin), app)
+
+  registerPolicyAndCheckpointIpc({
+    ipcMain,
+    policy,
+    checkpointManager,
+    emitBridgeState,
+  })
 
   ipcMain.handle('cubeplex:bridge:get-state', () => buildBridgeSnapshot())
   ipcMain.handle('cubeplex:bridge:add-root-dialog', async () => {
@@ -832,6 +848,22 @@ async function bootstrap(): Promise<void> {
   const allowedOrigin = devServerUrl ? new URL(devServerUrl).origin : null
   const allowedFileUrl = pathToFileURL(distIndexPath).href
 
+  quickEntry = new QuickEntryWindowController({
+    preloadPath: path.join(__dirname, '../preload/index.js'),
+    devServerUrl,
+    distIndexPath,
+    onSubmit: (payload) => {
+      showOrCreateWindow()
+      sendToWindow('cubeplex:app:quick-entry-submit', payload)
+    },
+    onOpenMainWindow: showOrCreateWindow,
+  })
+  registerQuickEntryAndFilesIpc({
+    ipcMain,
+    quickEntry,
+    localFileIndex,
+  })
+
   const cspHeader = buildContentSecurityPolicy(allowedOrigin)
   session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
     const cleanUrl = details.url.split('#')[0].split('?')[0]
@@ -1039,6 +1071,7 @@ async function bootstrap(): Promise<void> {
     resolveAllPendingApprovalsAsDeny()
     powerBlocker.dispose()
     shortcutManager.dispose()
+    quickEntry?.dispose()
     trayManager?.dispose()
     floatingKillBar.dispose()
     notificationService.dispose()

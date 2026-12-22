@@ -39,6 +39,7 @@ export class LocalApprovalManager {
       target: req.target,
       summary: req.summary,
       allowTrustL1: req.allowTrustL1,
+      ...(req.allowRuleSuggestion ? { allowRuleSuggestion: req.allowRuleSuggestion } : {}),
     }
     return new Promise<LocalApprovalDecision>((resolve) => {
       this.pending.set(requestId, { payload, resolve, isStale: req.isStale })
