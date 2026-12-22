@@ -1,7 +1,8 @@
 import { constants as fsConstants } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import type { PolicyDecision, PolicyEngine } from './policyEngine'
+import type { CheckpointManager } from './checkpointManager'
+import type { PolicyAllowRuleInput, PolicyDecision, PolicyEngine } from './policyEngine'
 
 const DEFAULT_MAX_TEXT_BYTES = 2 * 1024 * 1024
 const DEFAULT_MAX_BINARY_BYTES = 10 * 1024 * 1024
@@ -29,6 +30,7 @@ export type ApprovalCallback = (req: {
   method: string
   target: string
   summary: string
+  allowRuleSuggestion?: PolicyAllowRuleInput
   isStale?: () => boolean
 }) => Promise<boolean>
 
@@ -36,6 +38,7 @@ export class FsRunner {
   private readonly policy: PolicyEngine
   private readonly onChangedFilesUpdated?: () => void
   private readonly requestApproval?: ApprovalCallback
+  private readonly checkpointManager?: CheckpointManager
   private changedFiles: ChangedFileEntry[] = []
   private readonly pendingApprovals = new Set<string>()
   private readonly cancelledPending = new Set<string>()
@@ -46,11 +49,13 @@ export class FsRunner {
     opts?: {
       onChangedFilesUpdated?: () => void
       requestApproval?: ApprovalCallback
+      checkpointManager?: CheckpointManager
     },
   ) {
     this.policy = policy
     this.onChangedFilesUpdated = opts?.onChangedFilesUpdated
     this.requestApproval = opts?.requestApproval
+    this.checkpointManager = opts?.checkpointManager
   }
 
   getChangedFiles(): ChangedFileEntry[] {
@@ -306,9 +311,18 @@ export class FsRunner {
           }
         }
         const canonical = decision.canonicalPath
+        const conversationId =
+          typeof params.conversation_id === 'string' && params.conversation_id.trim()
+            ? params.conversation_id.trim()
+            : undefined
         try {
           await fs.mkdir(path.dirname(canonical), { recursive: true })
           await this.ensureNotSymlink(canonical)
+          await this.checkpointManager?.recordBeforeMutation({
+            path: canonical,
+            operation: 'write_bytes',
+            conversationId,
+          })
           const flags =
             fsConstants.O_WRONLY |
             fsConstants.O_CREAT |
@@ -322,6 +336,84 @@ export class FsRunner {
           }
           this.recordChangedFile(canonical)
           return { written: buf.length, path: canonical }
+        } catch (err) {
+          if (err instanceof BridgeRpcError) throw err
+          throw this.mapFsError(err)
+        }
+      }
+
+      case 'delete': {
+        if (requestId && this.pendingApprovals.has(requestId)) {
+          throw new BridgeRpcError('INVALID_PARAMS', 'Duplicate in-flight request_id')
+        }
+        let decision = this.assertPath(rawPath, 'L1')
+        if (decision.requiresApproval) {
+          if (!this.requestApproval) {
+            throw new BridgeRpcError(
+              'PERMISSION_DENIED',
+              'User approval is required for local file deletes in current approval mode',
+            )
+          }
+          const startEpoch = this.epoch
+          const approvedCanonicalPath = decision.canonicalPath
+          if (requestId) this.pendingApprovals.add(requestId)
+          let approved = false
+          let wasCancelled = false
+          try {
+            approved = await this.requestApproval({
+              riskLevel: 'L1',
+              namespace: 'fs',
+              method: 'delete',
+              target: approvedCanonicalPath,
+              summary: `Delete ${approvedCanonicalPath}`,
+              isStale: () =>
+                this.epoch !== startEpoch ||
+                this.policy.isKillSwitchActive() ||
+                (requestId ? this.cancelledPending.has(requestId) : false),
+            })
+          } finally {
+            if (requestId) {
+              this.pendingApprovals.delete(requestId)
+              wasCancelled = this.cancelledPending.delete(requestId)
+            }
+          }
+          if (wasCancelled || this.epoch !== startEpoch) {
+            throw new BridgeRpcError(
+              this.policy.isKillSwitchActive() ? 'USER_ABORTED' : 'RPC_CANCELLED',
+              this.policy.isKillSwitchActive()
+                ? 'Aborted by user kill switch'
+                : 'File delete cancelled while awaiting approval',
+            )
+          }
+          if (!approved) {
+            throw new BridgeRpcError('PERMISSION_DENIED', 'User denied local file delete')
+          }
+          if (this.policy.isKillSwitchActive()) {
+            throw new BridgeRpcError('USER_ABORTED', 'Aborted by user kill switch')
+          }
+          decision = this.assertPath(rawPath, 'L1')
+          if (decision.canonicalPath !== approvedCanonicalPath) {
+            throw new BridgeRpcError(
+              'PERMISSION_DENIED',
+              'Target path changed while awaiting approval',
+            )
+          }
+        }
+        const canonical = decision.canonicalPath
+        const conversationId =
+          typeof params.conversation_id === 'string' && params.conversation_id.trim()
+            ? params.conversation_id.trim()
+            : undefined
+        try {
+          await this.ensureNotSymlink(canonical)
+          await this.checkpointManager?.recordBeforeMutation({
+            path: canonical,
+            operation: 'delete',
+            conversationId,
+          })
+          await fs.unlink(canonical)
+          this.recordChangedFile(canonical)
+          return { deleted: true, path: canonical }
         } catch (err) {
           if (err instanceof BridgeRpcError) throw err
           throw this.mapFsError(err)
