@@ -6,6 +6,7 @@ import type {
   DesktopApprovalMode,
   DesktopNotificationRequest,
   DesktopSettings,
+  DesktopShortcuts,
   DesktopUpdateState,
   LocalApprovalDecision,
   LocalApprovalRequest,
@@ -113,6 +114,31 @@ const bridge: CubeplexDesktopBridge = {
   killBar: {
     show: (actionText: string) => ipcRenderer.invoke('cubeplex:killbar:show', actionText),
     hide: () => ipcRenderer.invoke('cubeplex:killbar:hide'),
+  },
+  shortcuts: {
+    getStatus: () => ipcRenderer.invoke('cubeplex:shortcuts:get-status'),
+    update: (patch: Partial<DesktopShortcuts>) =>
+      ipcRenderer.invoke('cubeplex:shortcuts:update', patch),
+    reset: () => ipcRenderer.invoke('cubeplex:shortcuts:reset'),
+  },
+  powerBlocker: {
+    setActiveRun: (active: boolean) => ipcRenderer.invoke('cubeplex:power:set-active-run', active),
+  },
+  app: {
+    onNewChat: (cb: () => void) => {
+      const listener = () => cb()
+      ipcRenderer.on('cubeplex:app:new-chat', listener)
+      return () => {
+        ipcRenderer.removeListener('cubeplex:app:new-chat', listener)
+      }
+    },
+    onOpenSettings: (cb: () => void) => {
+      const listener = () => cb()
+      ipcRenderer.on('cubeplex:app:open-settings', listener)
+      return () => {
+        ipcRenderer.removeListener('cubeplex:app:open-settings', listener)
+      }
+    },
   },
   platform: process.platform === 'win32' ? 'windows' : 'macos',
   appVersion: (ipcRenderer.sendSync('cubeplex:app:get-version') as string | undefined) || '0.11.0',

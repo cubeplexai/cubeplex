@@ -20,11 +20,28 @@ export interface AuthState {
   error?: string | null
 }
 
+export interface DesktopShortcuts {
+  killSwitch: string
+  quickEntry: string
+}
+
+export const DEFAULT_DESKTOP_SHORTCUTS: DesktopShortcuts = {
+  killSwitch: 'CommandOrControl+Shift+.',
+  quickEntry: 'Alt+Space',
+}
+
+export interface ShortcutRegistrationResult {
+  shortcuts: DesktopShortcuts
+  errors: Partial<Record<keyof DesktopShortcuts, string>>
+}
+
 export interface DesktopSettings {
   hideToTrayOnClose: boolean
   theme: DesktopTheme
   locale: DesktopLocale
   onboardingCompleted: boolean
+  openAtLogin?: boolean
+  shortcuts?: DesktopShortcuts
 }
 
 export type BridgeStatus = 'disconnected' | 'connecting' | 'connected'
@@ -176,6 +193,18 @@ export interface CubeplexDesktopBridge {
   killBar?: {
     show(actionText: string): Promise<void>
     hide(): Promise<void>
+  }
+  shortcuts?: {
+    getStatus(): Promise<ShortcutRegistrationResult>
+    update(patch: Partial<DesktopShortcuts>): Promise<ShortcutRegistrationResult>
+    reset(): Promise<ShortcutRegistrationResult>
+  }
+  powerBlocker?: {
+    setActiveRun(active: boolean): Promise<void>
+  }
+  app?: {
+    onNewChat(cb: () => void): () => void
+    onOpenSettings(cb: () => void): () => void
   }
   platform: DesktopPlatform
   appVersion: string

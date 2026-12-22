@@ -144,6 +144,15 @@ const EXTENDED_EN = {
   closeSettings: 'Close settings',
   deviceIdLabel: 'Device ID',
   versionLabel: 'Version',
+  launchAtLogin: 'Launch at login',
+  launchAtLoginDesc: 'Start CubePlex Desktop automatically when you sign in.',
+  shortcutQuickEntry: 'Quick Entry (Show / Hide)',
+  shortcutQuickEntryDesc: 'Toggle or bring CubePlex Desktop to the front from anywhere.',
+  shortcutRecord: 'Record',
+  shortcutRecordingHint: 'Press keys…',
+  shortcutCancel: 'Cancel',
+  shortcutResetDefaults: 'Reset to Defaults',
+  shortcutNeedModifier: 'Include at least one modifier key (Cmd/Ctrl, Alt, or Shift).',
 } as const
 
 export type ExtendedMessageKey = keyof typeof EXTENDED_EN
@@ -284,6 +293,15 @@ const EXTENDED_ZH: Record<ExtendedMessageKey, string> = {
   closeSettings: '关闭设置',
   deviceIdLabel: '设备 ID',
   versionLabel: '版本',
+  launchAtLogin: '登录时自动启动',
+  launchAtLoginDesc: '登录系统时自动启动 CubePlex 桌面端。',
+  shortcutQuickEntry: '快速唤起（显示 / 隐藏）',
+  shortcutQuickEntryDesc: '在任意位置快速唤起或隐藏 CubePlex 桌面端窗口。',
+  shortcutRecord: '录制',
+  shortcutRecordingHint: '请按下组合键…',
+  shortcutCancel: '取消',
+  shortcutResetDefaults: '恢复默认',
+  shortcutNeedModifier: '请至少包含一个修饰键（Cmd/Ctrl、Alt 或 Shift）。',
 }
 
 export const EXTENDED_MESSAGES: Record<DesktopLocale, Record<ExtendedMessageKey, string>> = {
