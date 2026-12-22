@@ -3,6 +3,14 @@ import type { IncomingMessage } from 'node:http'
 import { WebSocketServer, type WebSocket } from 'ws'
 import { BridgeRpcError } from './fsRunner'
 import type { PolicyEngine } from './policyEngine'
+import {
+  buildCandidatePorts,
+  buildPairingUri,
+  loadOrCreateRelayConfig,
+  removeActiveRelayMetadata,
+  writeActiveRelayMetadata,
+  type RelaySecretCipher,
+} from './relayDiscovery'
 
 export interface AuthorizedBrowserTab {
   tabId: string
@@ -15,7 +23,17 @@ export interface BrowserAdapterSnapshot {
   connected: boolean
   relayPort: number | null
   pairingToken: string
+  pairingUri: string | null
   authorizedTabs: AuthorizedBrowserTab[]
+}
+
+export interface BrowserAdapterOptions {
+  onStateChanged?: () => void
+  dataDir?: string
+  preferredPort?: number
+  fallbackPorts?: readonly number[]
+  cipher?: RelaySecretCipher
+  pairingToken?: string
 }
 
 interface PendingBrowserRpc {
@@ -80,6 +98,9 @@ function validateSafeBrowserUrl(raw: unknown, allowAboutBlank: boolean): string 
 export class BrowserAdapter {
   private readonly policy: PolicyEngine
   private readonly onStateChanged?: () => void
+  private readonly dataDir?: string
+  private readonly preferredPort?: number
+  private readonly fallbackPorts?: readonly number[]
   private readonly pairingToken: string
   private wss: WebSocketServer | null = null
   private relayPort: number | null = null
@@ -87,10 +108,31 @@ export class BrowserAdapter {
   private authorizedTabs = new Map<string, AuthorizedBrowserTab>()
   private pending = new Map<string, PendingBrowserRpc>()
 
-  constructor(policy: PolicyEngine, opts?: { onStateChanged?: () => void }) {
+  constructor(policy: PolicyEngine, opts?: BrowserAdapterOptions) {
     this.policy = policy
     this.onStateChanged = opts?.onStateChanged
-    this.pairingToken = crypto.randomBytes(24).toString('base64url')
+    this.dataDir = opts?.dataDir
+    this.fallbackPorts = opts?.fallbackPorts
+
+    if (opts?.pairingToken) {
+      this.pairingToken = opts.pairingToken
+      this.preferredPort = opts.preferredPort
+    } else if (opts?.dataDir) {
+      const persisted = loadOrCreateRelayConfig(opts.dataDir, {
+        cipher: opts.cipher,
+        preferredPort: opts.preferredPort,
+      })
+      this.pairingToken = persisted.pairingToken
+      this.preferredPort = opts.preferredPort ?? persisted.preferredPort
+    } else {
+      this.pairingToken = crypto.randomBytes(24).toString('base64url')
+      this.preferredPort = opts?.preferredPort
+    }
+  }
+
+  getPairingUri(): string | null {
+    if (this.relayPort === null) return null
+    return buildPairingUri(this.relayPort, this.pairingToken)
   }
 
   getSnapshot(): BrowserAdapterSnapshot {
@@ -98,6 +140,7 @@ export class BrowserAdapter {
       connected: Boolean(this.extSocket && this.extSocket.readyState === 1),
       relayPort: this.relayPort,
       pairingToken: this.pairingToken,
+      pairingUri: this.getPairingUri(),
       authorizedTabs: Array.from(this.authorizedTabs.values()),
     }
   }
@@ -106,13 +149,108 @@ export class BrowserAdapter {
     return Boolean(this.extSocket && this.extSocket.readyState === 1)
   }
 
-  async startRelay(): Promise<number> {
-    if (this.wss && this.relayPort !== null) return this.relayPort
+  private attachSocketHandlers(wss: WebSocketServer): void {
+    wss.on('connection', (socket: WebSocket, req: IncomingMessage) => {
+      socket.on('error', () => {
+        // Handled via close cleanup; prevent uncaught EventEmitter crash.
+      })
 
-    return new Promise<number>((resolve, reject) => {
+      let reqUrl: URL
+      try {
+        reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1')
+      } catch {
+        socket.close(1008, 'Invalid request URL')
+        return
+      }
+      const token = reqUrl.searchParams.get('token') ?? ''
+      if (!timingSafeEqualToken(token, this.pairingToken)) {
+        socket.close(4401, 'Invalid pairing token')
+        return
+      }
+
+      if (this.extSocket && this.extSocket !== socket) {
+        const prior = this.extSocket
+        this.extSocket = null
+        this.authorizedTabs.clear()
+        this.rejectAllPending('BROWSER_EXTENSION_OFFLINE', 'Replaced by newer extension connection')
+        try {
+          prior.close(4002, 'Replaced by newer extension connection')
+        } catch {
+          // ignore
+        }
+      }
+      this.extSocket = socket
+      this.onStateChanged?.()
+
+      socket.on('message', (raw) => {
+        if (this.extSocket !== socket) return
+        let msg: Record<string, unknown>
+        try {
+          msg = JSON.parse(raw.toString('utf-8')) as Record<string, unknown>
+        } catch {
+          return
+        }
+        if (msg.type === 'ping') {
+          if (socket.readyState === 1) {
+            socket.send(JSON.stringify({ type: 'pong', ts: msg.ts ?? null }))
+          }
+          return
+        }
+        if (msg.type === 'tabs.update' && Array.isArray(msg.tabs)) {
+          this.authorizedTabs.clear()
+          for (const t of msg.tabs) {
+            if (
+              t &&
+              typeof t === 'object' &&
+              typeof (t as { tabId?: unknown }).tabId === 'string'
+            ) {
+              const tab = t as AuthorizedBrowserTab
+              this.authorizedTabs.set(tab.tabId, {
+                tabId: tab.tabId,
+                url: String(tab.url ?? ''),
+                title: String(tab.title ?? ''),
+                active: Boolean(tab.active),
+              })
+            }
+          }
+          this.onStateChanged?.()
+          return
+        }
+        if (msg.type === 'rpc.response' && typeof msg.request_id === 'string') {
+          const entry = this.pending.get(msg.request_id)
+          if (!entry) return
+          this.pending.delete(msg.request_id)
+          clearTimeout(entry.timer)
+          if (msg.ok) {
+            entry.resolve((msg.result as Record<string, unknown>) ?? {})
+          } else {
+            const errObj = (msg.error as { code?: string; message?: string }) ?? {}
+            entry.reject(
+              new BridgeRpcError(
+                errObj.code ?? 'INTERNAL_ERROR',
+                errObj.message ?? 'Browser RPC failed',
+              ),
+            )
+          }
+        }
+      })
+
+      socket.on('close', () => {
+        if (this.extSocket === socket) {
+          this.extSocket = null
+          this.authorizedTabs.clear()
+          this.rejectAllPending('BROWSER_EXTENSION_OFFLINE', 'Browser extension disconnected')
+          this.onStateChanged?.()
+        }
+      })
+    })
+  }
+
+  private tryBindPort(port: number): Promise<{ wss: WebSocketServer; port: number }> {
+    return new Promise((resolve, reject) => {
       const wss = new WebSocketServer({
         host: '127.0.0.1',
-        port: 0,
+        port,
         verifyClient: (info, done) => {
           if (!isAllowedRelayOrigin(info.origin)) {
             done(false, 403, 'Forbidden origin')
@@ -135,118 +273,60 @@ export class BrowserAdapter {
           done(true)
         },
       })
-      wss.on('error', reject)
-      wss.on('listening', () => {
+
+      const onError = (err: Error) => {
+        try {
+          wss.close()
+        } catch {
+          // ignore
+        }
+        reject(err)
+      }
+
+      wss.once('error', onError)
+      wss.once('listening', () => {
+        wss.off('error', onError)
         const addr = wss.address()
         if (!addr || typeof addr === 'string') {
           wss.close()
           reject(new Error('Failed to bind browser relay server'))
           return
         }
-        this.wss = wss
-        this.relayPort = addr.port
-        this.onStateChanged?.()
-        resolve(addr.port)
-      })
-
-      wss.on('connection', (socket: WebSocket, req: IncomingMessage) => {
-        socket.on('error', () => {
-          // Handled via close cleanup; prevent uncaught EventEmitter crash.
-        })
-
-        let reqUrl: URL
-        try {
-          reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1')
-        } catch {
-          socket.close(1008, 'Invalid request URL')
-          return
-        }
-        const token = reqUrl.searchParams.get('token') ?? ''
-        if (!timingSafeEqualToken(token, this.pairingToken)) {
-          socket.close(4401, 'Invalid pairing token')
-          return
-        }
-
-        if (this.extSocket && this.extSocket !== socket) {
-          const prior = this.extSocket
-          this.extSocket = null
-          this.authorizedTabs.clear()
-          this.rejectAllPending(
-            'BROWSER_EXTENSION_OFFLINE',
-            'Replaced by newer extension connection',
-          )
-          try {
-            prior.close(4002, 'Replaced by newer extension connection')
-          } catch {
-            // ignore
-          }
-        }
-        this.extSocket = socket
-        this.onStateChanged?.()
-
-        socket.on('message', (raw) => {
-          if (this.extSocket !== socket) return
-          let msg: Record<string, unknown>
-          try {
-            msg = JSON.parse(raw.toString('utf-8')) as Record<string, unknown>
-          } catch {
-            return
-          }
-          if (msg.type === 'ping') {
-            if (socket.readyState === 1) {
-              socket.send(JSON.stringify({ type: 'pong', ts: msg.ts ?? null }))
-            }
-            return
-          }
-          if (msg.type === 'tabs.update' && Array.isArray(msg.tabs)) {
-            this.authorizedTabs.clear()
-            for (const t of msg.tabs) {
-              if (
-                t &&
-                typeof t === 'object' &&
-                typeof (t as { tabId?: unknown }).tabId === 'string'
-              ) {
-                const tab = t as AuthorizedBrowserTab
-                this.authorizedTabs.set(tab.tabId, {
-                  tabId: tab.tabId,
-                  url: String(tab.url ?? ''),
-                  title: String(tab.title ?? ''),
-                  active: Boolean(tab.active),
-                })
-              }
-            }
-            this.onStateChanged?.()
-            return
-          }
-          if (msg.type === 'rpc.response' && typeof msg.request_id === 'string') {
-            const entry = this.pending.get(msg.request_id)
-            if (!entry) return
-            this.pending.delete(msg.request_id)
-            clearTimeout(entry.timer)
-            if (msg.ok) {
-              entry.resolve((msg.result as Record<string, unknown>) ?? {})
-            } else {
-              const errObj = (msg.error as { code?: string; message?: string }) ?? {}
-              entry.reject(
-                new BridgeRpcError(
-                  errObj.code ?? 'INTERNAL_ERROR',
-                  errObj.message ?? 'Browser RPC failed',
-                ),
-              )
-            }
-          }
-        })
-
-        socket.on('close', () => {
-          if (this.extSocket === socket) {
-            this.extSocket = null
-            this.authorizedTabs.clear()
-            this.rejectAllPending('BROWSER_EXTENSION_OFFLINE', 'Browser extension disconnected')
-            this.onStateChanged?.()
-          }
-        })
+        resolve({ wss, port: addr.port })
       })
     })
+  }
+
+  async startRelay(): Promise<number> {
+    if (this.wss && this.relayPort !== null) return this.relayPort
+
+    const candidates = buildCandidatePorts(this.preferredPort, this.fallbackPorts)
+    let lastError: unknown = null
+
+    for (const candidatePort of candidates) {
+      try {
+        const { wss, port } = await this.tryBindPort(candidatePort)
+        this.wss = wss
+        this.relayPort = port
+        this.attachSocketHandlers(wss)
+        if (this.dataDir) {
+          writeActiveRelayMetadata(this.dataDir, port)
+        }
+        this.onStateChanged?.()
+        return port
+      } catch (err) {
+        lastError = err
+        const code = (err as NodeJS.ErrnoException | null)?.code
+        if (code === 'EADDRINUSE' || code === 'EACCES') {
+          continue
+        }
+        throw err
+      }
+    }
+
+    throw lastError instanceof Error
+      ? lastError
+      : new Error('Failed to bind browser relay server on any candidate port')
   }
 
   private rejectAllPending(code: string, message: string): void {
@@ -402,8 +482,18 @@ export class BrowserAdapter {
       this.extSocket = null
     }
     if (this.wss) {
-      this.wss.close()
+      const server = this.wss
       this.wss = null
+      await new Promise<void>((resolve) => {
+        try {
+          server.close(() => resolve())
+        } catch {
+          resolve()
+        }
+      })
+    }
+    if (this.dataDir) {
+      removeActiveRelayMetadata(this.dataDir, process.pid)
     }
     this.relayPort = null
   }

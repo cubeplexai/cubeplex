@@ -8,6 +8,16 @@ files:
   - dist-electron/**/*
   - assets/icon.png
   - package.json
+extraResources:
+  - from: resources/bin
+    to: bin
+    filter:
+      - '**/*'
+      - '!.gitkeep'
+publish:
+  - provider: github
+    owner: cubeplex-ai
+    repo: cubeplex
 protocols:
   - name: CubePlex Desktop Protocol
     schemes:
