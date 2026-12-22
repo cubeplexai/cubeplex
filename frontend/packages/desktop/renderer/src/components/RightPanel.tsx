@@ -21,6 +21,12 @@ import { extractTaskFileChanges } from '../lib/taskFileChanges'
 import { ArtifactsPanel } from './ArtifactsPanel'
 import { BackgroundTasksPanel } from './BackgroundTasksPanel'
 import { CloudSandboxPanel } from './CloudSandboxPanel'
+import {
+  LocalFileTree,
+  type LocalFileMentionTarget,
+  type LocalFilePreviewResult,
+  type LocalFileTreeEntry,
+} from './LocalFileTree'
 import { LocalTaskChangesPanel } from './LocalTaskChangesPanel'
 
 export type RightPanelTab = 'environment' | 'artifacts' | 'tasks'
@@ -55,6 +61,9 @@ interface RightPanelProps {
   onBackgroundTasksChanged?: (tasks: BackgroundTask[]) => void
   locale?: DesktopLocale
   onOpenExternalUrl: (url: string) => void
+  onListDir?: (dirPath: string) => Promise<LocalFileTreeEntry[]>
+  onReadFilePreview?: (filePath: string) => Promise<LocalFilePreviewResult>
+  onMentionFile?: (target: LocalFileMentionTarget) => void
 }
 
 const MIN_PANEL_WIDTH = 280
@@ -90,6 +99,9 @@ export function RightPanel({
   onBackgroundTasksChanged,
   locale = 'en',
   onOpenExternalUrl,
+  onListDir,
+  onReadFilePreview,
+  onMentionFile,
 }: RightPanelProps) {
   const [envSubTab, setEnvSubTab] = useState<'files' | 'browser' | 'computer'>('files')
   const [panelWidth, setPanelWidth] = useState<number>(360)
@@ -558,6 +570,18 @@ export function RightPanel({
                     <p className="rounded-md border border-dashed border-border px-3 py-3 text-muted-foreground">
                       {te(locale, 'noFoldersAuthorizedDesc')}
                     </p>
+                  ) : onListDir ? (
+                    <LocalFileTree
+                      roots={bridgeState.roots}
+                      platform={platform}
+                      locale={locale}
+                      onListDir={onListDir}
+                      onReadFilePreview={onReadFilePreview}
+                      onRevealPath={onRevealPath}
+                      onOpenTerminal={onOpenTerminal}
+                      onRemoveRoot={onRemoveRoot}
+                      onMentionFile={onMentionFile}
+                    />
                   ) : (
                     <div className="space-y-1.5">
                       {bridgeState.roots.map((root) => (

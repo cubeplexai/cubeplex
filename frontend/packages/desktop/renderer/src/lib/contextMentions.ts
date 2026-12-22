@@ -2,9 +2,16 @@ import type { AuthorizedRoot, BrowserTabItem } from '@shared/types'
 
 export type AuthorizedBrowserTab = BrowserTabItem
 
+export interface AuthorizedFileCandidate {
+  path: string
+  relativePath: string
+  rootLabel: string
+  name: string
+}
+
 export interface ContextReference {
   id: string
-  kind: 'folder' | 'browser_tab'
+  kind: 'folder' | 'file' | 'browser_tab'
   label: string
   detail: string
   value: string
@@ -66,6 +73,7 @@ export function filterContextCandidates(
   roots: AuthorizedRoot[],
   tabs: AuthorizedBrowserTab[],
   query: string,
+  files: AuthorizedFileCandidate[] = [],
 ): ContextReference[] {
   const folderRefs: ContextReference[] = roots.map((root) => ({
     id: `folder:${root.id}`,
@@ -75,6 +83,20 @@ export function filterContextCandidates(
     value: root.path,
   }))
 
+  const fileRefs: ContextReference[] = files.map((file) => {
+    const label = file.name.trim() || pathBasename(file.path)
+    const rel = file.relativePath.trim()
+    const detail =
+      file.rootLabel.trim() && rel ? `${file.rootLabel.trim()}/${rel}` : rel || file.path
+    return {
+      id: `file:${file.path}`,
+      kind: 'file',
+      label,
+      detail,
+      value: file.path,
+    }
+  })
+
   const tabRefs: ContextReference[] = tabs.map((tab) => ({
     id: `tab:${tab.tabId}`,
     kind: 'browser_tab',
@@ -83,12 +105,17 @@ export function filterContextCandidates(
     value: tab.url,
   }))
 
-  const all = [...folderRefs, ...tabRefs]
+  const all = [...folderRefs, ...fileRefs, ...tabRefs]
   const q = query.trim().toLowerCase()
   if (!q) return all
 
   return all.filter((ref) => {
-    const kindKeywords = ref.kind === 'folder' ? 'folder directory local' : 'browser tab web page'
+    const kindKeywords =
+      ref.kind === 'folder'
+        ? 'folder directory local'
+        : ref.kind === 'file'
+          ? 'file local code document'
+          : 'browser tab web page'
     return (
       ref.label.toLowerCase().includes(q) ||
       ref.detail.toLowerCase().includes(q) ||
@@ -145,7 +172,8 @@ export function buildMessageWithContext(
 
   if (uniqueRefs.length > 0) {
     const refLines = uniqueRefs.map((ref) => {
-      const prefix = ref.kind === 'folder' ? 'Local folder' : 'Browser tab'
+      const prefix =
+        ref.kind === 'folder' ? 'Local folder' : ref.kind === 'file' ? 'Local file' : 'Browser tab'
       if (ref.label && ref.label !== ref.value) {
         return `- ${prefix}: ${ref.label} (${ref.value})`
       }
