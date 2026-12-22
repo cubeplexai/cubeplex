@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import {
   AlertTriangle,
   CheckCircle2,
@@ -6,16 +6,21 @@ import {
   Keyboard,
   Lock,
   RefreshCw,
+  RotateCcw,
   Shield,
   SlidersHorizontal,
 } from 'lucide-react'
-import type {
-  DesktopApprovalMode,
-  DesktopLocale,
-  DesktopPlatform,
-  DesktopUpdateState,
-  DesktopUpdateStatus,
+import {
+  DEFAULT_DESKTOP_SHORTCUTS,
+  type DesktopApprovalMode,
+  type DesktopLocale,
+  type DesktopPlatform,
+  type DesktopShortcuts,
+  type DesktopUpdateState,
+  type DesktopUpdateStatus,
+  type ShortcutRegistrationResult,
 } from '@shared/types'
+import { te } from '../lib/i18nExtended'
 
 export type { DesktopUpdateState, DesktopUpdateStatus }
 export type SettingsTabId = 'general' | 'shortcuts' | 'security' | 'updates'
@@ -30,6 +35,11 @@ export interface SettingsNavRailProps {
 export interface SettingsShortcutsPaneProps {
   platform: DesktopPlatform
   locale?: DesktopLocale
+  shortcuts?: DesktopShortcuts
+  onUpdateShortcuts?: (
+    patch: Partial<DesktopShortcuts>,
+  ) => Promise<ShortcutRegistrationResult | void>
+  onResetShortcuts?: () => Promise<ShortcutRegistrationResult | void>
 }
 
 export interface SettingsSecurityPaneProps {
@@ -132,17 +142,102 @@ interface ShortcutItem {
   isGlobal?: boolean
 }
 
-const SHORTCUTS: ShortcutItem[] = [
-  {
-    id: 'kill-switch',
-    labelEn: 'Emergency Kill Switch',
-    labelZh: '紧急熔断停止',
-    descEn: 'Immediately stops local shell, browser, and GUI automation.',
-    descZh: '立即中止本地终端、浏览器和桌面 GUI 自动化操作。',
-    keysMac: ['⌘', '⇧', '.'],
-    keysWin: ['Ctrl', 'Shift', '.'],
-    isGlobal: true,
+const IGNORED_RECORD_KEYS = new Set(['Control', 'Shift', 'Alt', 'Meta', 'OS', 'Dead', 'Process'])
+
+export function formatAcceleratorTokens(accelerator: string, platform: DesktopPlatform): string[] {
+  const isMac = platform === 'macos'
+  return accelerator
+    .split('+')
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .map((token) => {
+      switch (token.toLowerCase()) {
+        case 'commandorcontrol':
+        case 'cmdorctrl':
+          return isMac ? '⌘' : 'Ctrl'
+        case 'command':
+        case 'cmd':
+          return isMac ? '⌘' : 'Win'
+        case 'control':
+        case 'ctrl':
+          return isMac ? '⌃' : 'Ctrl'
+        case 'alt':
+        case 'option':
+          return isMac ? '⌥' : 'Alt'
+        case 'shift':
+          return isMac ? '⇧' : 'Shift'
+        case 'super':
+        case 'meta':
+          return isMac ? '⌘' : 'Win'
+        case 'space':
+          return 'Space'
+        default:
+          return token.length === 1 ? token.toUpperCase() : token
+      }
+    })
+}
+
+export function keyboardEventToAccelerator(
+  e: {
+    key: string
+    code?: string
+    metaKey: boolean
+    ctrlKey: boolean
+    altKey: boolean
+    shiftKey: boolean
   },
+  platform: DesktopPlatform,
+): string | null {
+  if (IGNORED_RECORD_KEYS.has(e.key)) return null
+  const isMac = platform === 'macos'
+  const modifiers: string[] = []
+  if ((isMac && e.metaKey) || (!isMac && e.ctrlKey)) {
+    modifiers.push('CommandOrControl')
+  } else {
+    if (e.ctrlKey) modifiers.push('Control')
+    if (e.metaKey) modifiers.push('Super')
+  }
+  if (e.altKey) modifiers.push('Alt')
+  if (e.shiftKey) modifiers.push('Shift')
+
+  if (modifiers.length === 0) return null
+
+  let mainKey = ''
+  if (e.key === ' ' || e.code === 'Space') {
+    mainKey = 'Space'
+  } else if (e.code?.startsWith('Key') && e.code.length === 4) {
+    mainKey = e.code.slice(3).toUpperCase()
+  } else if (e.code?.startsWith('Digit') && e.code.length === 6) {
+    mainKey = e.code.slice(5)
+  } else if (e.key.length === 1) {
+    mainKey = e.key.toUpperCase()
+  } else {
+    const specialMap: Record<string, string> = {
+      ArrowUp: 'Up',
+      ArrowDown: 'Down',
+      ArrowLeft: 'Left',
+      ArrowRight: 'Right',
+      Backspace: 'Backspace',
+      Delete: 'Delete',
+      Enter: 'Enter',
+      Tab: 'Tab',
+      Home: 'Home',
+      End: 'End',
+      PageUp: 'PageUp',
+      PageDown: 'PageDown',
+    }
+    if (/^F([1-9]|1[0-9]|2[0-4])$/.test(e.key)) {
+      mainKey = e.key
+    } else if (specialMap[e.key]) {
+      mainKey = specialMap[e.key]
+    }
+  }
+
+  if (!mainKey) return null
+  return [...modifiers, mainKey].join('+')
+}
+
+const APP_SHORTCUTS: ShortcutItem[] = [
   {
     id: 'new-chat',
     labelEn: 'New conversation',
@@ -190,36 +285,206 @@ const SHORTCUTS: ShortcutItem[] = [
   },
 ]
 
-export function SettingsShortcutsPane({ platform, locale = 'en' }: SettingsShortcutsPaneProps) {
+export function SettingsShortcutsPane({
+  platform,
+  locale = 'en',
+  shortcuts = DEFAULT_DESKTOP_SHORTCUTS,
+  onUpdateShortcuts,
+  onResetShortcuts,
+}: SettingsShortcutsPaneProps) {
   const isZh = locale === 'zh'
   const isMac = platform === 'macos'
+  const [recordingKey, setRecordingKey] = useState<keyof DesktopShortcuts | null>(null)
+  const [errors, setErrors] = useState<Partial<Record<keyof DesktopShortcuts, string>>>({})
+  const [saving, setSaving] = useState(false)
+
+  useEffect(() => {
+    const api = typeof window !== 'undefined' ? window.cubeplexDesktop?.shortcuts : undefined
+    if (!api) return
+    let active = true
+    void api
+      .getStatus()
+      .then((res) => {
+        if (active) setErrors(res.errors ?? {})
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!recordingKey) return
+    const handleKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault()
+      e.stopPropagation()
+      if (e.key === 'Escape') {
+        setRecordingKey(null)
+        return
+      }
+      if (IGNORED_RECORD_KEYS.has(e.key)) return
+      const accel = keyboardEventToAccelerator(e, platform)
+      if (!accel) {
+        setErrors((prev) => ({
+          ...prev,
+          [recordingKey]: te(locale, 'shortcutNeedModifier'),
+        }))
+        return
+      }
+      const targetKey = recordingKey
+      setRecordingKey(null)
+      setSaving(true)
+      void Promise.resolve(onUpdateShortcuts?.({ [targetKey]: accel }))
+        .then((res) => {
+          if (res && typeof res === 'object' && 'errors' in res) {
+            setErrors(res.errors ?? {})
+          } else {
+            setErrors((prev) => {
+              const next = { ...prev }
+              delete next[targetKey]
+              return next
+            })
+          }
+        })
+        .finally(() => {
+          setSaving(false)
+        })
+    }
+    window.addEventListener('keydown', handleKeyDown, true)
+    return () => window.removeEventListener('keydown', handleKeyDown, true)
+  }, [recordingKey, platform, locale, onUpdateShortcuts])
+
+  const globalItems: Array<{
+    key: keyof DesktopShortcuts
+    label: string
+    desc: string
+    accelerator: string
+  }> = [
+    {
+      key: 'killSwitch',
+      label: isZh ? '紧急熔断停止' : 'Emergency Kill Switch',
+      desc: isZh
+        ? '立即中止本地终端、浏览器和桌面 GUI 自动化操作。'
+        : 'Immediately stops local shell, browser, and GUI automation.',
+      accelerator: shortcuts.killSwitch || DEFAULT_DESKTOP_SHORTCUTS.killSwitch,
+    },
+    {
+      key: 'quickEntry',
+      label: te(locale, 'shortcutQuickEntry'),
+      desc: te(locale, 'shortcutQuickEntryDesc'),
+      accelerator: shortcuts.quickEntry || DEFAULT_DESKTOP_SHORTCUTS.quickEntry,
+    },
+  ]
+
+  const isDefault =
+    shortcuts.killSwitch === DEFAULT_DESKTOP_SHORTCUTS.killSwitch &&
+    shortcuts.quickEntry === DEFAULT_DESKTOP_SHORTCUTS.quickEntry
 
   return (
     <div className="space-y-3 text-xs">
-      <div>
-        <h4 className="font-semibold text-foreground">
-          {isZh ? '键盘快捷键' : 'Keyboard Shortcuts'}
-        </h4>
-        <p className="mt-0.5 text-muted-foreground">
-          {isZh
-            ? `当前平台：${isMac ? 'macOS' : 'Windows'}。带“全局”标记的快捷键在后台也可触发。`
-            : `Showing bindings for ${isMac ? 'macOS' : 'Windows'}. Global shortcuts work even when CubePlex is in the background.`}
-        </p>
+      <div className="flex items-start justify-between gap-2">
+        <div>
+          <h4 className="font-semibold text-foreground">
+            {isZh ? '键盘快捷键' : 'Keyboard Shortcuts'}
+          </h4>
+          <p className="mt-0.5 text-muted-foreground">
+            {isZh
+              ? `当前平台：${isMac ? 'macOS' : 'Windows'}。带“全局”标记的快捷键支持自定义并在后台触发。`
+              : `Showing bindings for ${isMac ? 'macOS' : 'Windows'}. Global shortcuts can be customized and work in the background.`}
+          </p>
+        </div>
+        {onResetShortcuts ? (
+          <button
+            type="button"
+            disabled={saving || (isDefault && Object.keys(errors).length === 0)}
+            onClick={() => {
+              setRecordingKey(null)
+              setSaving(true)
+              void Promise.resolve(onResetShortcuts())
+                .then((res) => {
+                  if (res && typeof res === 'object' && 'errors' in res) {
+                    setErrors(res.errors ?? {})
+                  } else {
+                    setErrors({})
+                  }
+                })
+                .finally(() => setSaving(false))
+            }}
+            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border bg-background px-2 py-1 text-[11px] font-medium text-foreground hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <RotateCcw className="size-3" />
+            <span>{te(locale, 'shortcutResetDefaults')}</span>
+          </button>
+        ) : null}
       </div>
 
       <div className="divide-y divide-border rounded-md border border-border">
-        {SHORTCUTS.map((item) => {
+        {globalItems.map((item) => {
+          const isRecording = recordingKey === item.key
+          const tokens = formatAcceleratorTokens(item.accelerator, platform)
+          const itemError = errors[item.key]
+          return (
+            <div key={item.key} className="space-y-1.5 px-3 py-2.5">
+              <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 font-medium text-foreground">
+                    <span>{item.label}</span>
+                    <span className="rounded bg-destructive/15 px-1.5 py-0.5 text-[10px] font-medium text-destructive">
+                      {isZh ? '全局' : 'Global'}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-muted-foreground">{item.desc}</div>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {isRecording ? (
+                    <span className="rounded border border-primary bg-primary/10 px-2 py-0.5 font-mono text-[11px] font-medium text-primary">
+                      {te(locale, 'shortcutRecordingHint')}
+                    </span>
+                  ) : (
+                    <div className="flex items-center gap-1">
+                      {tokens.map((key, idx) => (
+                        <kbd
+                          key={`${item.key}-${idx}-${key}`}
+                          className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[11px] font-medium text-foreground"
+                        >
+                          {key}
+                        </kbd>
+                      ))}
+                    </div>
+                  )}
+                  {onUpdateShortcuts ? (
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => setRecordingKey(isRecording ? null : item.key)}
+                      className={`rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                        isRecording
+                          ? 'border-primary bg-primary/10 text-primary'
+                          : 'border-border bg-background text-foreground hover:bg-muted'
+                      }`}
+                    >
+                      {isRecording ? te(locale, 'shortcutCancel') : te(locale, 'shortcutRecord')}
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+              {itemError ? (
+                <div className="flex items-center gap-1.5 rounded bg-destructive/10 px-2 py-1 text-[11px] text-destructive">
+                  <AlertTriangle className="size-3 shrink-0" />
+                  <span>{itemError}</span>
+                </div>
+              ) : null}
+            </div>
+          )
+        })}
+
+        {APP_SHORTCUTS.map((item) => {
           const keys = isMac ? item.keysMac : item.keysWin
           return (
             <div key={item.id} className="flex items-center justify-between gap-3 px-3 py-2.5">
               <div className="min-w-0">
                 <div className="flex items-center gap-1.5 font-medium text-foreground">
                   <span>{isZh ? item.labelZh : item.labelEn}</span>
-                  {item.isGlobal ? (
-                    <span className="rounded bg-destructive/15 px-1.5 py-0.5 text-[10px] font-medium text-destructive">
-                      {isZh ? '全局' : 'Global'}
-                    </span>
-                  ) : null}
                 </div>
                 <div className="text-[11px] text-muted-foreground">
                   {isZh ? item.descZh : item.descEn}
