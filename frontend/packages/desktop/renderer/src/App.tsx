@@ -950,6 +950,7 @@ export function App() {
 
   // Desktop keyboard shortcuts: Cmd/Ctrl+N (new chat), Cmd/Ctrl+K (search), Cmd/Ctrl+, (settings), Cmd/Ctrl+B (sidebar).
   const newChatRef = useRef<() => void>(() => {})
+  const quickEntrySendRef = useRef<(content: string) => void>(() => {})
   const isAuthedRef = useRef(false)
   useEffect(() => {
     isAuthedRef.current = Boolean(auth?.authenticated)
@@ -991,6 +992,44 @@ export function App() {
     },
     [bridge.bridge],
   )
+
+  const handleAlwaysAllowLocalApproval = useCallback(
+    (
+      requestId: string,
+      suggestion: { kind: 'shell_prefix' | 'fs_path' | 'browser_domain'; pattern: string },
+    ) => {
+      void bridge.policy
+        ?.addAllowRule(suggestion)
+        .catch(() => {})
+        .finally(() => {
+          handleRespondLocalApproval(requestId, 'approve_once')
+        })
+    },
+    [bridge.policy, handleRespondLocalApproval],
+  )
+
+  useEffect(() => {
+    void bridge.powerBlocker?.setActiveRun(isStreaming).catch(() => {})
+  }, [bridge.powerBlocker, isStreaming])
+
+  useEffect(() => {
+    const unsubNewChat = bridge.app?.onNewChat(() => {
+      newChatRef.current()
+    })
+    const unsubSettings = bridge.app?.onOpenSettings(() => {
+      setSettingsOpen(true)
+    })
+    const unsubQuickEntry = bridge.app?.onQuickEntrySubmit?.((payload) => {
+      if (payload?.prompt?.trim()) {
+        quickEntrySendRef.current(payload.prompt.trim())
+      }
+    })
+    return () => {
+      unsubNewChat?.()
+      unsubSettings?.()
+      unsubQuickEntry?.()
+    }
+  }, [bridge.app])
 
   const handleNewChat = async () => {
     if (!apiClient || !activeWorkspaceId) return
@@ -1855,6 +1894,10 @@ export function App() {
     }
   }, [bridge.settings, settings.onboardingCompleted])
 
+  quickEntrySendRef.current = (content: string) => {
+    void handleSend(content)
+  }
+
   const activeConv = useMemo(() => {
     if (!activeConversationId) return undefined
     const direct = conversations.find((c) => c.id === activeConversationId)
@@ -1872,6 +1915,7 @@ export function App() {
         request={localApprovalQueue[0]}
         locale={settings.locale}
         onRespond={handleRespondLocalApproval}
+        onAlwaysAllow={bridge.policy ? handleAlwaysAllowLocalApproval : undefined}
       />
     ) : null
 
@@ -2133,6 +2177,19 @@ export function App() {
           onOpenExternalUrl={(url) => {
             void bridge.shell.openExternal(url).catch(() => {})
           }}
+          onListDir={
+            bridge.localFiles ? (dirPath) => bridge.localFiles!.listDir(dirPath) : undefined
+          }
+          onReadFilePreview={
+            bridge.localFiles ? (filePath) => bridge.localFiles!.readPreview(filePath) : undefined
+          }
+          onRevertFile={
+            bridge.checkpoints
+              ? async (filePath) => {
+                  await bridge.checkpoints!.revertFile(filePath)
+                }
+              : undefined
+          }
         />
       )}
 

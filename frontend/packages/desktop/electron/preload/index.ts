@@ -10,6 +10,7 @@ import type {
   DesktopUpdateState,
   LocalApprovalDecision,
   LocalApprovalRequest,
+  QuickEntrySubmitEvent,
 } from '../shared/types'
 
 const bridge: CubeplexDesktopBridge = {
@@ -139,6 +140,40 @@ const bridge: CubeplexDesktopBridge = {
         ipcRenderer.removeListener('cubeplex:app:open-settings', listener)
       }
     },
+    onQuickEntrySubmit: (cb: (payload: QuickEntrySubmitEvent) => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, payload: QuickEntrySubmitEvent) =>
+        cb(payload)
+      ipcRenderer.on('cubeplex:app:quick-entry-submit', listener)
+      return () => {
+        ipcRenderer.removeListener('cubeplex:app:quick-entry-submit', listener)
+      }
+    },
+  },
+  quickEntry: {
+    submit: (payload) => ipcRenderer.invoke('cubeplex:quick-entry:submit', payload),
+    dismiss: () => ipcRenderer.invoke('cubeplex:quick-entry:dismiss'),
+    resize: (height: number) => ipcRenderer.invoke('cubeplex:quick-entry:resize', height),
+    openMainWindow: () => ipcRenderer.invoke('cubeplex:quick-entry:open-main'),
+    captureScreen: () => ipcRenderer.invoke('cubeplex:quick-entry:capture-screen'),
+  },
+  localFiles: {
+    listDir: (dirPath: string) => ipcRenderer.invoke('cubeplex:files:list-dir', dirPath),
+    search: (query: string, limit?: number) =>
+      ipcRenderer.invoke('cubeplex:files:search', query, limit),
+    readPreview: (filePath: string, maxBytes?: number) =>
+      ipcRenderer.invoke('cubeplex:files:read-preview', filePath, maxBytes),
+  },
+  policy: {
+    listAllowRules: () => ipcRenderer.invoke('cubeplex:bridge:list-allow-rules'),
+    addAllowRule: (rule) => ipcRenderer.invoke('cubeplex:bridge:add-allow-rule', rule),
+    removeAllowRule: (ruleId: string) =>
+      ipcRenderer.invoke('cubeplex:bridge:remove-allow-rule', ruleId),
+  },
+  checkpoints: {
+    list: (filter) => ipcRenderer.invoke('cubeplex:bridge:list-checkpoints', filter),
+    restore: (checkpointId: string) =>
+      ipcRenderer.invoke('cubeplex:bridge:restore-checkpoint', checkpointId),
+    revertFile: (filePath: string) => ipcRenderer.invoke('cubeplex:bridge:revert-file', filePath),
   },
   platform: process.platform === 'win32' ? 'windows' : 'macos',
   appVersion: (ipcRenderer.sendSync('cubeplex:app:get-version') as string | undefined) || '0.11.0',

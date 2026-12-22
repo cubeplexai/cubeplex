@@ -64,6 +64,7 @@ interface RightPanelProps {
   onListDir?: (dirPath: string) => Promise<LocalFileTreeEntry[]>
   onReadFilePreview?: (filePath: string) => Promise<LocalFilePreviewResult>
   onMentionFile?: (target: LocalFileMentionTarget) => void
+  onRevertFile?: (filePath: string) => void | Promise<void>
 }
 
 const MIN_PANEL_WIDTH = 280
@@ -102,6 +103,7 @@ export function RightPanel({
   onListDir,
   onReadFilePreview,
   onMentionFile,
+  onRevertFile,
 }: RightPanelProps) {
   const [envSubTab, setEnvSubTab] = useState<'files' | 'browser' | 'computer'>('files')
   const [panelWidth, setPanelWidth] = useState<number>(360)
@@ -549,6 +551,7 @@ export function RightPanel({
                   locale={locale}
                   onRevealPath={onRevealPath}
                   onOpenTerminal={onOpenTerminal}
+                  onRevertFile={onRevertFile}
                 />
 
                 {/* Authorized Folders */}
