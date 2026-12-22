@@ -1,11 +1,14 @@
 import { useEffect, useState } from 'react'
 import { X } from 'lucide-react'
-import type {
-  DesktopApprovalMode,
-  DesktopPlatform,
-  DesktopSettings,
-  DesktopUpdateState,
-  ServerProfile,
+import {
+  DEFAULT_DESKTOP_SHORTCUTS,
+  type DesktopApprovalMode,
+  type DesktopPlatform,
+  type DesktopSettings,
+  type DesktopShortcuts,
+  type DesktopUpdateState,
+  type ServerProfile,
+  type ShortcutRegistrationResult,
 } from '@shared/types'
 import { t } from '../lib/i18n'
 import { te } from '../lib/i18nExtended'
@@ -65,6 +68,7 @@ export function SettingsModal({
   useEffect(() => {
     if (!open) return
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return
       if (e.key === 'Escape') onClose()
     }
     window.addEventListener('keydown', onKeyDown)
@@ -177,6 +181,19 @@ export function SettingsModal({
                   />
                 </label>
 
+                <label className="flex items-center justify-between gap-3 rounded-md border border-border px-3 py-2">
+                  <div>
+                    <div className="font-medium text-foreground">{te(locale, 'launchAtLogin')}</div>
+                    <div className="text-muted-foreground">{te(locale, 'launchAtLoginDesc')}</div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(settings.openAtLogin)}
+                    onChange={(e) => void onUpdateSettings({ openAtLogin: e.target.checked })}
+                    className="accent-primary"
+                  />
+                </label>
+
                 <div className="flex items-center justify-between rounded-md border border-border px-3 py-2">
                   <div>
                     <div className="font-medium text-foreground">
@@ -206,7 +223,38 @@ export function SettingsModal({
                 </div>
               </div>
             ) : activeTab === 'shortcuts' ? (
-              <SettingsShortcutsPane platform={platform} locale={locale} />
+              <SettingsShortcutsPane
+                platform={platform}
+                locale={locale}
+                shortcuts={settings.shortcuts ?? DEFAULT_DESKTOP_SHORTCUTS}
+                onUpdateShortcuts={async (
+                  patch: Partial<DesktopShortcuts>,
+                ): Promise<ShortcutRegistrationResult> => {
+                  const desktopShortcutsApi = window.cubeplexDesktop?.shortcuts
+                  if (desktopShortcutsApi) {
+                    const result = await desktopShortcutsApi.update(patch)
+                    await onUpdateSettings({ shortcuts: result.shortcuts })
+                    return result
+                  }
+                  const next: DesktopShortcuts = {
+                    ...(settings.shortcuts ?? DEFAULT_DESKTOP_SHORTCUTS),
+                    ...patch,
+                  }
+                  await onUpdateSettings({ shortcuts: next })
+                  return { shortcuts: next, errors: {} }
+                }}
+                onResetShortcuts={async (): Promise<ShortcutRegistrationResult> => {
+                  const desktopShortcutsApi = window.cubeplexDesktop?.shortcuts
+                  if (desktopShortcutsApi) {
+                    const result = await desktopShortcutsApi.reset()
+                    await onUpdateSettings({ shortcuts: result.shortcuts })
+                    return result
+                  }
+                  const next = { ...DEFAULT_DESKTOP_SHORTCUTS }
+                  await onUpdateSettings({ shortcuts: next })
+                  return { shortcuts: next, errors: {} }
+                }}
+              />
             ) : activeTab === 'security' ? (
               <SettingsSecurityPane
                 platform={platform}

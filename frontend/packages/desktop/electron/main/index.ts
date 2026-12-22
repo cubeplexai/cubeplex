@@ -8,24 +8,30 @@ import {
   BrowserWindow,
   desktopCapturer,
   dialog,
-  globalShortcut,
   ipcMain,
-  Menu,
   nativeImage,
   protocol,
   safeStorage,
   session,
   shell,
   systemPreferences,
-  Tray,
 } from 'electron'
 import { DesktopAuthManager, type TokenCipher } from './auth'
 import { buildContentSecurityPolicy } from './csp'
 import { FloatingKillBarController } from './floatingKillBar'
 import { LocalApprovalManager } from './localApprovalManager'
 import { DesktopNotificationService } from './notifications'
+import { PowerBlockerManager } from './powerBlocker'
 import { ProfileStore } from './profiles'
+import {
+  applyLoginItemSettings,
+  GlobalShortcutManager,
+  installApplicationMenu,
+  sanitizeShortcutsPatch,
+} from './shortcutManager'
+import { TrayManager } from './trayManager'
 import { DesktopUpdateManager } from './updater'
+import { WindowStateStore } from './windowState'
 import { BrowserAdapter } from '../bridge/browserAdapter'
 import { FsRunner } from '../bridge/fsRunner'
 import { GuiAutomationAdapter } from '../bridge/guiAdapter'
@@ -33,13 +39,15 @@ import { PolicyEngine, resolveCanonicalPath } from '../bridge/policyEngine'
 import { ShellRunner } from '../bridge/shellRunner'
 import { SkillCacheManager } from '../bridge/skillCacheManager'
 import { BridgeWsClient } from '../bridge/wsClient'
-import type {
-  AuthState,
-  BridgeStateSnapshot,
-  DesktopApprovalMode,
-  DesktopPlatform,
-  DesktopSettings,
-  LocalApprovalDecision,
+import {
+  DEFAULT_DESKTOP_SHORTCUTS,
+  type AuthState,
+  type BridgeStateSnapshot,
+  type DesktopApprovalMode,
+  type DesktopPlatform,
+  type DesktopSettings,
+  type DesktopShortcuts,
+  type LocalApprovalDecision,
 } from '../shared/types'
 
 protocol.registerSchemesAsPrivileged([
@@ -58,6 +66,8 @@ const DEFAULT_SETTINGS: DesktopSettings = {
   theme: 'system',
   locale: 'en',
   onboardingCompleted: false,
+  openAtLogin: false,
+  shortcuts: { ...DEFAULT_DESKTOP_SHORTCUTS },
 }
 
 function createSafeStorageCipher(): TokenCipher {
@@ -93,6 +103,7 @@ const VALID_LOCALES = new Set<DesktopSettings['locale']>(['en', 'zh'])
 function sanitizeSettingsPatch(current: DesktopSettings, patch: unknown): DesktopSettings {
   if (!patch || typeof patch !== 'object') return current
   const raw = patch as Record<string, unknown>
+  const currentShortcuts = current.shortcuts ?? DEFAULT_DESKTOP_SHORTCUTS
   return {
     hideToTrayOnClose:
       typeof raw.hideToTrayOnClose === 'boolean'
@@ -110,6 +121,14 @@ function sanitizeSettingsPatch(current: DesktopSettings, patch: unknown): Deskto
       typeof raw.onboardingCompleted === 'boolean'
         ? raw.onboardingCompleted
         : current.onboardingCompleted,
+    openAtLogin:
+      typeof raw.openAtLogin === 'boolean'
+        ? raw.openAtLogin
+        : (current.openAtLogin ?? DEFAULT_SETTINGS.openAtLogin),
+    shortcuts:
+      raw.shortcuts && typeof raw.shortcuts === 'object'
+        ? sanitizeShortcutsPatch(currentShortcuts, raw.shortcuts)
+        : { ...currentShortcuts },
   }
 }
 
@@ -149,7 +168,6 @@ function validateSafeLocalPath(targetPath: string, allowedDirs: string[]): strin
 }
 
 let mainWindow: BrowserWindow | null = null
-let tray: Tray | null = null
 let isQuitting = false
 let pendingDeepLinkUrl: string | null = null
 let deepLinkHandler: ((url: string) => void) | null = null
@@ -173,9 +191,14 @@ function loadSettings(dataDir: string): DesktopSettings {
       theme: parsed.theme ?? DEFAULT_SETTINGS.theme,
       locale: parsed.locale ?? DEFAULT_SETTINGS.locale,
       onboardingCompleted: parsed.onboardingCompleted ?? DEFAULT_SETTINGS.onboardingCompleted,
+      openAtLogin: parsed.openAtLogin ?? DEFAULT_SETTINGS.openAtLogin,
+      shortcuts: sanitizeShortcutsPatch(DEFAULT_DESKTOP_SHORTCUTS, parsed.shortcuts),
     }
   } catch {
-    return { ...DEFAULT_SETTINGS }
+    return {
+      ...DEFAULT_SETTINGS,
+      shortcuts: { ...DEFAULT_DESKTOP_SHORTCUTS },
+    }
   }
 }
 
@@ -271,6 +294,10 @@ async function bootstrap(): Promise<void> {
   const dataDir = path.join(app.getPath('userData'), 'cubeplex-desktop')
   const skillsCacheRoot = path.join(dataDir, 'skills-cache')
   let settings = loadSettings(dataDir)
+  const windowStateStore = new WindowStateStore({ dataDir })
+  const powerBlocker = new PowerBlockerManager()
+  let trayManager: TrayManager | null = null
+  let stopTrackingWindowState: (() => void) | null = null
   const profiles = new ProfileStore(dataDir)
   const policy = new PolicyEngine({ dataDir })
   const skillCacheManager = new SkillCacheManager(skillsCacheRoot, policy, {
@@ -279,8 +306,14 @@ async function bootstrap(): Promise<void> {
 
   let emitBridgeState = () => {}
   const approvalManager = new LocalApprovalManager({
-    onRequest: (payload) => sendToWindow('cubeplex:bridge:approval-request', payload),
-    onResolved: (requestId) => sendToWindow('cubeplex:bridge:approval-resolved', requestId),
+    onRequest: (payload) => {
+      sendToWindow('cubeplex:bridge:approval-request', payload)
+      trayManager?.update({ pendingApprovalCount: approvalManager.listPending().length })
+    },
+    onResolved: (requestId) => {
+      sendToWindow('cubeplex:bridge:approval-resolved', requestId)
+      trayManager?.update({ pendingApprovalCount: approvalManager.listPending().length })
+    },
   })
 
   const resolveAllPendingApprovalsAsDeny = () => {
@@ -307,11 +340,7 @@ async function bootstrap(): Promise<void> {
     const allowTrustL1 = req.riskLevel === 'L1' && policy.getApprovalMode() === 'ask'
     let decision: LocalApprovalDecision = 'deny'
 
-    if (
-      mainWindow &&
-      !mainWindow.isDestroyed() &&
-      (mainWindow.isVisible() || mainWindow.isMinimized())
-    ) {
+    if (mainWindow && !mainWindow.isDestroyed()) {
       const pendingPromise = approvalManager.request({
         riskLevel: req.riskLevel,
         namespace: req.namespace,
@@ -325,7 +354,7 @@ async function bootstrap(): Promise<void> {
         if (mainWindow.isFocused()) {
           mainWindow.show()
         } else {
-          notificationService.notifyLocalApproval(req.summary)
+          notificationService.notifyLocalApproval(req.summary, req.target)
         }
       }
       decision = await pendingPromise
@@ -432,7 +461,12 @@ async function bootstrap(): Promise<void> {
   })
 
   emitBridgeState = () => {
-    sendToWindow('cubeplex:bridge-changed', buildBridgeSnapshot())
+    const snap = buildBridgeSnapshot()
+    sendToWindow('cubeplex:bridge-changed', snap)
+    trayManager?.update({
+      bridgeStatus: snap.status,
+      killSwitchActive: snap.killSwitchActive,
+    })
   }
 
   bridgeClient = new BridgeWsClient({
@@ -459,6 +493,11 @@ async function bootstrap(): Promise<void> {
       else approvalManager.cancelStale()
     },
     onRpcActivityChanged: ({ inFlightCount, activeAction }) => {
+      powerBlocker.setRpcInFlightCount(inFlightCount)
+      trayManager?.update({
+        inFlightRpcCount: inFlightCount,
+        activeAction: inFlightCount > 0 ? activeAction : null,
+      })
       if (inFlightCount > 0 && activeAction) {
         floatingKillBar.show(activeAction, settings.locale)
       } else {
@@ -490,11 +529,37 @@ async function bootstrap(): Promise<void> {
   })
   syncBridgeWithAuth(auth.getState())
 
-  globalShortcut.register('CommandOrControl+Shift+.', () => {
+  const triggerEmergencyStop = () => {
     floatingKillBar.hide()
     bridgeClient.triggerEmergencyStop()
     emitBridgeState()
+  }
+
+  const resumeFromKillSwitch = () => {
+    policy.resetKillSwitch()
+    bridgeClient?.sendCapabilitiesUpdate()
+    emitBridgeState()
+  }
+
+  let showOrCreateWindow = () => {}
+
+  const shortcutManager = new GlobalShortcutManager({
+    onKillSwitch: triggerEmergencyStop,
+    onQuickEntry: () => {
+      if (
+        mainWindow &&
+        !mainWindow.isDestroyed() &&
+        mainWindow.isVisible() &&
+        mainWindow.isFocused()
+      ) {
+        mainWindow.hide()
+      } else {
+        showOrCreateWindow()
+      }
+    },
   })
+  shortcutManager.apply(settings.shortcuts ?? DEFAULT_DESKTOP_SHORTCUTS)
+  applyLoginItemSettings(Boolean(settings.openAtLogin), app)
 
   ipcMain.handle('cubeplex:bridge:get-state', () => buildBridgeSnapshot())
   ipcMain.handle('cubeplex:bridge:add-root-dialog', async () => {
@@ -522,14 +587,10 @@ async function bootstrap(): Promise<void> {
     emitBridgeState()
   })
   ipcMain.handle('cubeplex:bridge:kill-switch', () => {
-    floatingKillBar.hide()
-    bridgeClient.triggerEmergencyStop()
-    emitBridgeState()
+    triggerEmergencyStop()
   })
   ipcMain.handle('cubeplex:bridge:resume-kill-switch', () => {
-    policy.resetKillSwitch()
-    bridgeClient?.sendCapabilitiesUpdate()
-    emitBridgeState()
+    resumeFromKillSwitch()
   })
   ipcMain.handle('cubeplex:bridge:browser-disconnect-tab', async (_ev, tabId: string) => {
     if (typeof tabId !== 'string' || !tabId) return
@@ -607,11 +668,66 @@ async function bootstrap(): Promise<void> {
   )
   ipcMain.handle('cubeplex:auth:logout', (_ev, profileId?: string) => auth.logout(profileId))
 
+  const syncAppMenu = () => {
+    installApplicationMenu({
+      locale: settings.locale,
+      onNewChat: () => {
+        showOrCreateWindow()
+        sendToWindow('cubeplex:app:new-chat', null)
+      },
+      onOpenSettings: () => {
+        showOrCreateWindow()
+        sendToWindow('cubeplex:app:open-settings', null)
+      },
+      onQuit: () => {
+        isQuitting = true
+        app.quit()
+      },
+    })
+  }
+
   ipcMain.handle('cubeplex:settings:get', () => settings)
   ipcMain.handle('cubeplex:settings:update', (_ev, patch: Partial<DesktopSettings>) => {
+    const prevOpenAtLogin = Boolean(settings.openAtLogin)
+    const prevLocale = settings.locale
+    const hasShortcutsPatch = Boolean(
+      patch && typeof patch === 'object' && 'shortcuts' in patch && patch.shortcuts,
+    )
     settings = sanitizeSettingsPatch(settings, patch)
+    if (Boolean(settings.openAtLogin) !== prevOpenAtLogin) {
+      applyLoginItemSettings(Boolean(settings.openAtLogin), app)
+    }
+    if (hasShortcutsPatch) {
+      const result = shortcutManager.apply(settings.shortcuts ?? DEFAULT_DESKTOP_SHORTCUTS)
+      settings = { ...settings, shortcuts: result.shortcuts }
+    }
     saveSettings(dataDir, settings)
+    if (settings.locale !== prevLocale) {
+      trayManager?.update({ locale: settings.locale })
+      syncAppMenu()
+    }
     return settings
+  })
+
+  ipcMain.handle('cubeplex:shortcuts:get-status', () => shortcutManager.getStatus())
+  ipcMain.handle('cubeplex:shortcuts:update', (_ev, patch: Partial<DesktopShortcuts>) => {
+    const nextShortcuts = sanitizeShortcutsPatch(
+      settings.shortcuts ?? DEFAULT_DESKTOP_SHORTCUTS,
+      patch,
+    )
+    const result = shortcutManager.apply(nextShortcuts)
+    settings = { ...settings, shortcuts: result.shortcuts }
+    saveSettings(dataDir, settings)
+    return result
+  })
+  ipcMain.handle('cubeplex:shortcuts:reset', () => {
+    const result = shortcutManager.reset()
+    settings = { ...settings, shortcuts: result.shortcuts }
+    saveSettings(dataDir, settings)
+    return result
+  })
+  ipcMain.handle('cubeplex:power:set-active-run', (_ev, active: boolean) => {
+    powerBlocker.setActiveRun(Boolean(active))
   })
 
   ipcMain.handle('cubeplex:shell:open-external', async (_ev, url: string) => {
@@ -759,9 +875,14 @@ async function bootstrap(): Promise<void> {
       app.dock?.setIcon(appIcon)
     }
 
+    const savedWindowState = windowStateStore.load()
+
     mainWindow = new BrowserWindow({
-      width: 1280,
-      height: 820,
+      width: savedWindowState.width,
+      height: savedWindowState.height,
+      ...(savedWindowState.x !== undefined && savedWindowState.y !== undefined
+        ? { x: savedWindowState.x, y: savedWindowState.y }
+        : {}),
       minWidth: 960,
       minHeight: 640,
       ...(appIcon && !appIcon.isEmpty() ? { icon: appIcon } : {}),
@@ -773,6 +894,12 @@ async function bootstrap(): Promise<void> {
         sandbox: true,
       },
     })
+
+    if (savedWindowState.isMaximized) {
+      mainWindow.maximize()
+    }
+    stopTrackingWindowState?.()
+    stopTrackingWindowState = windowStateStore.track(mainWindow)
 
     mainWindow.webContents.setWindowOpenHandler(({ url }) => {
       if (isAllowedExternalUrl(url)) {
@@ -825,14 +952,9 @@ async function bootstrap(): Promise<void> {
       resolveAllPendingApprovalsAsDeny()
     })
 
-    mainWindow.on('hide', () => {
-      resolveAllPendingApprovalsAsDeny()
-    })
-
     mainWindow.on('close', (event) => {
       if (!isQuitting && settings.hideToTrayOnClose) {
         event.preventDefault()
-        resolveAllPendingApprovalsAsDeny()
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.hide()
         }
@@ -840,6 +962,8 @@ async function bootstrap(): Promise<void> {
     })
 
     mainWindow.on('closed', () => {
+      stopTrackingWindowState?.()
+      stopTrackingWindowState = null
       resolveAllPendingApprovalsAsDeny()
       mainWindow = null
     })
@@ -851,7 +975,7 @@ async function bootstrap(): Promise<void> {
     }
   }
 
-  const showOrCreateWindow = () => {
+  showOrCreateWindow = () => {
     if (!mainWindow || mainWindow.isDestroyed()) {
       createWindow()
       return
@@ -862,28 +986,30 @@ async function bootstrap(): Promise<void> {
   }
 
   const trayIconPath = path.resolve(__dirname, '../../assets/icon.png')
-  const trayImage = fs.existsSync(trayIconPath)
-    ? nativeImage.createFromPath(trayIconPath).resize({ width: 18, height: 18 })
-    : nativeImage.createEmpty()
-  tray = new Tray(trayImage)
-  tray.setToolTip('CubePlex Desktop')
-  tray.setContextMenu(
-    Menu.buildFromTemplate([
-      {
-        label: 'Show CubePlex Desktop',
-        click: showOrCreateWindow,
+  trayManager = new TrayManager({
+    iconPath: trayIconPath,
+    initialState: {
+      bridgeStatus: bridgeClient.getStatus(),
+      killSwitchActive: policy.isKillSwitchActive(),
+      pendingApprovalCount: approvalManager.listPending().length,
+      locale: settings.locale,
+    },
+    handlers: {
+      onShowWindow: showOrCreateWindow,
+      onNewChat: () => {
+        showOrCreateWindow()
+        sendToWindow('cubeplex:app:new-chat', null)
       },
-      { type: 'separator' },
-      {
-        label: 'Quit',
-        click: () => {
-          isQuitting = true
-          app.quit()
-        },
+      onTriggerKillSwitch: triggerEmergencyStop,
+      onResumeKillSwitch: resumeFromKillSwitch,
+      onQuit: () => {
+        isQuitting = true
+        app.quit()
       },
-    ]),
-  )
+    },
+  })
 
+  syncAppMenu()
   createWindow()
 
   deepLinkHandler = (url: string) => {
@@ -908,11 +1034,15 @@ async function bootstrap(): Promise<void> {
 
   app.on('before-quit', () => {
     isQuitting = true
+    stopTrackingWindowState?.()
+    stopTrackingWindowState = null
     resolveAllPendingApprovalsAsDeny()
+    powerBlocker.dispose()
+    shortcutManager.dispose()
+    trayManager?.dispose()
     floatingKillBar.dispose()
     notificationService.dispose()
     updateManager.dispose()
-    globalShortcut.unregisterAll()
     bridgeClient.stop()
     shellRunner.killAll()
     guiAdapter.killAll()
