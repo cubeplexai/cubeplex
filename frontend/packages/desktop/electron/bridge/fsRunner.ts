@@ -119,8 +119,9 @@ export class FsRunner {
   private assertPath(
     rawPath: string,
     risk: 'L0' | 'L1',
+    scopeKey?: string,
   ): PolicyDecision & { canonicalPath: string } {
-    const decision = this.policy.evaluatePath(rawPath, risk)
+    const decision = this.policy.evaluatePath(rawPath, risk, scopeKey)
     if (!decision.allowed || !decision.canonicalPath) {
       throw new BridgeRpcError(
         decision.denyCode ?? 'PERMISSION_DENIED',
@@ -148,11 +149,12 @@ export class FsRunner {
     method: string,
     params: Record<string, unknown>,
     requestId?: string,
+    scopeKey?: string,
   ): Promise<Record<string, unknown>> {
     const rawPath = String(params.path ?? '')
     switch (method) {
       case 'list_dir': {
-        const { canonicalPath: canonical } = this.assertPath(rawPath || '.', 'L0')
+        const { canonicalPath: canonical } = this.assertPath(rawPath || '.', 'L0', scopeKey)
         let dirents
         try {
           dirents = await fs.readdir(canonical, { withFileTypes: true })
@@ -164,7 +166,7 @@ export class FsRunner {
           const full = path.join(canonical, d.name)
           // Evaluate every entry against PolicyEngine so list_dir never leaks
           // metadata for sensitive paths (e.g. .ssh, .aws, NTUSER.DAT) or symlinks.
-          const entryDecision = this.policy.evaluatePath(full, 'L0')
+          const entryDecision = this.policy.evaluatePath(full, 'L0', scopeKey)
           if (!entryDecision.allowed) continue
           try {
             const st = await fs.stat(full)
@@ -183,7 +185,7 @@ export class FsRunner {
       }
 
       case 'stat_file': {
-        const { canonicalPath: canonical } = this.assertPath(rawPath, 'L0')
+        const { canonicalPath: canonical } = this.assertPath(rawPath, 'L0', scopeKey)
         try {
           const st = await fs.stat(canonical)
           return {
@@ -199,7 +201,7 @@ export class FsRunner {
       }
 
       case 'read_text': {
-        const { canonicalPath: canonical } = this.assertPath(rawPath, 'L0')
+        const { canonicalPath: canonical } = this.assertPath(rawPath, 'L0', scopeKey)
         const maxBytes =
           typeof params.max_bytes === 'number' && params.max_bytes > 0
             ? Math.min(params.max_bytes, DEFAULT_MAX_BINARY_BYTES)
@@ -222,7 +224,7 @@ export class FsRunner {
       }
 
       case 'read_bytes': {
-        const { canonicalPath: canonical } = this.assertPath(rawPath, 'L0')
+        const { canonicalPath: canonical } = this.assertPath(rawPath, 'L0', scopeKey)
         try {
           await this.ensureNotSymlink(canonical)
           const openFlags =

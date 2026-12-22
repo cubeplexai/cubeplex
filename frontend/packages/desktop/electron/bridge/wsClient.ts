@@ -4,6 +4,7 @@ import { BridgeRpcError, type FsRunner } from './fsRunner'
 import type { GuiAutomationAdapter } from './guiAdapter'
 import type { PolicyEngine } from './policyEngine'
 import type { ShellRunner } from './shellRunner'
+import type { SkillCacheManager } from './skillCacheManager'
 import type { DesktopPlatform } from '../shared/types'
 
 export type BridgeConnectionStatus = 'disconnected' | 'connecting' | 'connected'
@@ -16,6 +17,7 @@ interface BridgeWsClientOptions {
   shellRunner: ShellRunner
   browserAdapter?: BrowserAdapter
   guiAdapter?: GuiAutomationAdapter
+  skillCacheManager?: SkillCacheManager
   getConnectionInfo: () => Promise<{
     baseUrl: string
     deviceId: string
@@ -73,6 +75,8 @@ export class BridgeWsClient {
     this.opts.fsRunner.killAll()
     this.opts.shellRunner.killAll()
     this.opts.guiAdapter?.killAll()
+    this.opts.skillCacheManager?.killAll()
+    this.opts.policy.clearManagedReadOnlyRoots()
     this.activeRunIds.clear()
     if (this.inFlightRequestIds.size > 0) {
       this.inFlightRequestIds.clear()
@@ -110,6 +114,8 @@ export class BridgeWsClient {
     this.opts.fsRunner.killAll()
     this.opts.shellRunner.killAll()
     this.opts.guiAdapter?.killAll()
+    this.opts.skillCacheManager?.killAll()
+    this.opts.policy.clearManagedReadOnlyRoots()
     void this.opts.browserAdapter?.disconnectAll()
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.sendJson({
@@ -254,6 +260,8 @@ export class BridgeWsClient {
       this.opts.fsRunner.killAll()
       this.opts.shellRunner.killAll()
       this.opts.guiAdapter?.killAll()
+      this.opts.skillCacheManager?.killAll()
+      this.opts.policy.clearManagedReadOnlyRoots()
       this.opts.onCancel?.(true)
       this.activeRunIds.clear()
       if (this.inFlightRequestIds.size > 0) {
@@ -287,6 +295,7 @@ export class BridgeWsClient {
   private async handleRpcRequest(frame: Record<string, unknown>): Promise<void> {
     const requestId = String(frame.request_id ?? '')
     const runId = String(frame.run_id ?? '')
+    const conversationId = typeof frame.conversation_id === 'string' ? frame.conversation_id : ''
     const namespace = String(frame.namespace ?? '')
     const method = String(frame.method ?? '')
     const params =
@@ -321,12 +330,14 @@ export class BridgeWsClient {
     try {
       let result: Record<string, unknown>
       if (namespace === 'fs') {
-        result = await this.opts.fsRunner.handle(method, params, requestId)
+        result = await this.opts.fsRunner.handle(method, params, requestId, conversationId)
       } else if (namespace === 'browser' && this.opts.browserAdapter) {
         const timeoutMs = typeof frame.timeout_ms === 'number' ? frame.timeout_ms : undefined
         result = await this.opts.browserAdapter.handle(method, params, requestId, timeoutMs)
       } else if (namespace === 'gui' && this.opts.guiAdapter) {
         result = await this.opts.guiAdapter.handle(requestId, method, params)
+      } else if (namespace === 'skills' && this.opts.skillCacheManager) {
+        result = await this.opts.skillCacheManager.handle(method, params, conversationId)
       } else if (namespace === 'shell' && method === 'execute') {
         result = await this.opts.shellRunner.execute(requestId, params, (stream, data) => {
           this.sendJson({

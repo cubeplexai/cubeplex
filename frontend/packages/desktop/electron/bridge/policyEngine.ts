@@ -66,7 +66,7 @@ function normalizeForComparison(p: string, platform: NodeJS.Platform): string {
   return platform === 'darwin' || platform === 'win32' ? resolved.toLowerCase() : resolved
 }
 
-function isContainedIn(child: string, parent: string, platform: NodeJS.Platform): boolean {
+export function isContainedIn(child: string, parent: string, platform: NodeJS.Platform): boolean {
   const normChild = normalizeForComparison(child, platform)
   const normParent = normalizeForComparison(parent, platform)
   const rel = path.relative(normParent, normChild)
@@ -127,6 +127,8 @@ export class PolicyEngine {
   private readonly platform: NodeJS.Platform
   private readonly homeDir: string
   private roots: AuthorizedRootRecord[] = []
+  private readonly managedReadOnlyRoots = new Set<string>()
+  private readonly scopedManagedReadOnlyRoots = new Map<string, Map<string, string>>()
   private approvalMode: ApprovalMode = 'ask'
   private aborted = false
 
@@ -135,11 +137,17 @@ export class PolicyEngine {
     platform?: NodeJS.Platform
     homeDir?: string
     initialRoots?: AuthorizedRootRecord[]
+    managedReadOnlyRoots?: string[]
   }) {
     this.filePath = opts?.dataDir ? path.join(opts.dataDir, 'authorized-roots.json') : null
     this.platform = opts?.platform ?? process.platform
     this.homeDir = opts?.homeDir ?? os.homedir()
     this.roots = opts?.initialRoots ? [...opts.initialRoots] : this.loadRoots()
+    for (const p of opts?.managedReadOnlyRoots ?? []) {
+      if (typeof p === 'string' && p.trim().length > 0) {
+        this.managedReadOnlyRoots.add(p)
+      }
+    }
   }
 
   private loadRoots(): AuthorizedRootRecord[] {
@@ -245,6 +253,21 @@ export class PolicyEngine {
     this.saveRoots()
   }
 
+  grantManagedReadOnlyRoot(scopeKey: string, slotKey: string, canonicalPath: string): void {
+    if (!scopeKey.trim() || !slotKey.trim() || !canonicalPath.trim()) return
+    let slots = this.scopedManagedReadOnlyRoots.get(scopeKey)
+    if (!slots) {
+      slots = new Map()
+      this.scopedManagedReadOnlyRoots.set(scopeKey, slots)
+    }
+    slots.set(slotKey, canonicalPath)
+  }
+
+  clearManagedReadOnlyRoots(): void {
+    this.managedReadOnlyRoots.clear()
+    this.scopedManagedReadOnlyRoots.clear()
+  }
+
   private isSensitivePath(canonicalPath: string): boolean {
     const lower = canonicalPath.replace(/\\/g, '/').toLowerCase()
     for (const prefix of SENSITIVE_SYSTEM_PREFIXES) {
@@ -279,7 +302,7 @@ export class PolicyEngine {
     return this.approvalMode !== 'full_auto'
   }
 
-  evaluatePath(rawPath: string, riskLevel: RiskLevel): PolicyDecision {
+  evaluatePath(rawPath: string, riskLevel: RiskLevel, scopeKey?: string): PolicyDecision {
     if (this.aborted) {
       return {
         allowed: false,
@@ -353,6 +376,55 @@ export class PolicyEngine {
       }
     })
     if (!insideAuthorizedRoot) {
+      let insideManagedReadOnly = false
+      for (const rootPath of this.managedReadOnlyRoots) {
+        try {
+          if (isContainedIn(canonical, resolveCanonicalPath(rootPath), this.platform)) {
+            insideManagedReadOnly = true
+            break
+          }
+        } catch {
+          // Ignore unresolvable managed root entries.
+        }
+      }
+      if (!insideManagedReadOnly && scopeKey) {
+        const scopedSlots = this.scopedManagedReadOnlyRoots.get(scopeKey)
+        if (scopedSlots) {
+          for (const rootPath of scopedSlots.values()) {
+            try {
+              const resolvedRoot = resolveCanonicalPath(rootPath)
+              if (
+                normalizeForComparison(resolvedRoot, this.platform) ===
+                  normalizeForComparison(rootPath, this.platform) &&
+                isContainedIn(canonical, resolvedRoot, this.platform)
+              ) {
+                insideManagedReadOnly = true
+                break
+              }
+            } catch {
+              // Ignore unresolvable managed root entries.
+            }
+          }
+        }
+      }
+      if (insideManagedReadOnly) {
+        if (riskLevel === 'L0') {
+          return {
+            allowed: true,
+            requiresApproval: false,
+            riskLevel: 'L0',
+            canonicalPath: canonical,
+          }
+        }
+        return {
+          allowed: false,
+          requiresApproval: false,
+          riskLevel,
+          denyCode: 'PATH_OUT_OF_SCOPE',
+          canonicalPath: canonical,
+          reason: `Path is inside read-only managed directory: ${canonical}`,
+        }
+      }
       return {
         allowed: false,
         requiresApproval: false,

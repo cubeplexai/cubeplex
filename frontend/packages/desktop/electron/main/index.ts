@@ -31,6 +31,7 @@ import { FsRunner } from '../bridge/fsRunner'
 import { GuiAutomationAdapter } from '../bridge/guiAdapter'
 import { PolicyEngine, resolveCanonicalPath } from '../bridge/policyEngine'
 import { ShellRunner } from '../bridge/shellRunner'
+import { SkillCacheManager } from '../bridge/skillCacheManager'
 import { BridgeWsClient } from '../bridge/wsClient'
 import type {
   AuthState,
@@ -268,9 +269,13 @@ async function bootstrap(): Promise<void> {
   })
 
   const dataDir = path.join(app.getPath('userData'), 'cubeplex-desktop')
+  const skillsCacheRoot = path.join(dataDir, 'skills-cache')
   let settings = loadSettings(dataDir)
   const profiles = new ProfileStore(dataDir)
   const policy = new PolicyEngine({ dataDir })
+  const skillCacheManager = new SkillCacheManager(skillsCacheRoot, policy, {
+    getProfileId: () => profiles.getActive().id,
+  })
 
   let emitBridgeState = () => {}
   const approvalManager = new LocalApprovalManager({
@@ -438,6 +443,7 @@ async function bootstrap(): Promise<void> {
     shellRunner,
     browserAdapter,
     guiAdapter,
+    skillCacheManager,
     getConnectionInfo: async () => {
       const activeProfile = profiles.getActive()
       const state = auth.getState(activeProfile.id)

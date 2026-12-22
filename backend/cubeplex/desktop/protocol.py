@@ -6,7 +6,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
-RpcNamespace = Literal["fs", "shell", "browser", "gui"]
+RpcNamespace = Literal["fs", "shell", "browser", "gui", "skills"]
 
 
 class AuthorizedRoot(BaseModel):

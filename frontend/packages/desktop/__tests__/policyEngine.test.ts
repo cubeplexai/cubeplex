@@ -264,4 +264,55 @@ describe('PolicyEngine, FsRunner & ShellRunner', () => {
     ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
     expect(capturedShellSummary).toContain('SAFE_ONE=1')
   })
+
+  it('allows L0 reads inside managedReadOnlyRoots without approval but denies writes and shell cwd', () => {
+    const tmp = makeTempDir('cubeplex-managed-')
+    const cacheRoot = path.join(tmp, 'skills-cache')
+    const skillFile = path.join(cacheRoot, 'ws-1', 'writing', '1.0.0', 'references', 'guide.md')
+    fs.mkdirSync(path.dirname(skillFile), { recursive: true })
+    fs.writeFileSync(skillFile, 'hello', 'utf-8')
+
+    const outsideFile = path.join(tmp, 'secret.txt')
+    fs.writeFileSync(outsideFile, 'secret', 'utf-8')
+    const escapeLink = path.join(cacheRoot, 'ws-1', 'writing', '1.0.0', 'escape.txt')
+    fs.symlinkSync(outsideFile, escapeLink)
+
+    const policy = new PolicyEngine({
+      homeDir: tmp,
+      managedReadOnlyRoots: [cacheRoot],
+    })
+
+    expect(policy.listRoots()).toEqual([])
+    expect(policy.evaluatePath(skillFile, 'L0')).toMatchObject({
+      allowed: true,
+      requiresApproval: false,
+      riskLevel: 'L0',
+    })
+    expect(policy.evaluatePath(skillFile, 'L1')).toMatchObject({
+      allowed: false,
+      denyCode: 'PATH_OUT_OF_SCOPE',
+    })
+    expect(policy.evaluatePath(skillFile, 'L2')).toMatchObject({
+      allowed: false,
+      denyCode: 'PATH_OUT_OF_SCOPE',
+    })
+    expect(policy.evaluateShell(cacheRoot)).toMatchObject({
+      allowed: false,
+      denyCode: 'PATH_OUT_OF_SCOPE',
+    })
+    expect(policy.evaluateShell('.')).toMatchObject({
+      allowed: false,
+      denyCode: 'PATH_OUT_OF_SCOPE',
+    })
+    expect(policy.evaluatePath(escapeLink, 'L0')).toMatchObject({
+      allowed: false,
+      denyCode: 'PATH_OUT_OF_SCOPE',
+    })
+
+    policy.activateKillSwitch()
+    expect(policy.evaluatePath(skillFile, 'L0')).toMatchObject({
+      allowed: false,
+      denyCode: 'KILL_SWITCH_ACTIVE',
+    })
+  })
 })
