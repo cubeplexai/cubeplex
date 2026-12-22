@@ -63,6 +63,11 @@ backend:
       base_url: ""
       default_template: "cubeplex-ubuntu24-desktop"
       warm_pool: ""
+    # Optional external TURN relay for Sandbox Live Browser (Neko WebRTC).
+    # Populated automatically when `coturn.enabled: true`.
+    browser:
+      turn_url: ""
+      turn_username: ""
   resources:
     requests:
       cpu: "200m"
@@ -111,6 +116,8 @@ backend:
       api_key: ""
       cubepod:
         api_key: ""
+      browser:
+        turn_credential: ""
 
 frontend:
   replicaCount: 1
@@ -259,6 +266,45 @@ tempo:
     limits:
       cpu: "1"
       memory: "1Gi"
+
+# ── Bundled TURN relay (coturn) for Sandbox Live Browser WebRTC ──────────
+# Neko streams the sandbox Chromium desktop over WebRTC (UDP), which cannot
+# traverse the HTTP/WS panel proxy. Enable this to deploy a managed coturn
+# Deployment (hostNetwork) or leave disabled and configure an external TURN
+# server under backend.sandbox.browser / backend.secrets.sandbox.browser.
+coturn:
+  enabled: false
+  image: coturn/coturn:4.6.3
+  # IP reachable by BOTH the viewer's browser and sandbox pods (e.g. a node IP).
+  # Required when coturn.enabled is true.
+  externalIp: ""
+  # Optional: defaults to externalIp. Set "0.0.0.0" if externalIp is a NAT/LB
+  # address not directly bound on the node's network interface.
+  listeningIp: ""
+  relayIp: ""
+  # Pin to the node that owns externalIp (recommended when using hostNetwork).
+  nodeName: ""
+  nodeSelector: {}
+  tolerations: []
+  hostNetwork: true
+  listeningPort: 3478
+  minPort: 49160
+  maxPort: 49200
+  realm: "cubeplex"
+  auth:
+    username: "neko"
+    password: ""      # required in values.local.yaml when coturn.enabled is true
+  # Disable TLS/DTLS for plaintext/LAN setups; set false and pass certs in
+  # extraArgs when terminating TLS on coturn.
+  noTls: true
+  extraArgs: []
+  resources:
+    requests:
+      cpu: "50m"
+      memory: "64Mi"
+    limits:
+      cpu: "500m"
+      memory: "256Mi"
 
 # ── Egress secret-injection (MITM webhook + backend mTLS exchange) ───────
 # Default off. Turning on:

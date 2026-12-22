@@ -334,6 +334,45 @@ manage OSEP-0011 signing keys. The panels' origin is `api.public_url`, which
 must be **browser-reachable and forward WebSocket** (the panels proxy Neko/ttyd
 over WS) — the same URL you already set for the backend.
 
+#### Live browser WebRTC TURN relay (`coturn`)
+
+The panel reverse proxy carries HTTP and WebSocket signaling, while Neko streams
+the live Chromium desktop over **WebRTC (UDP)**. In Kubernetes, browsers cannot
+reach pod IPs directly, so you need a TURN relay reachable by both viewers and
+sandbox pods. The sandbox image is environment-agnostic — the backend injects
+the TURN configuration at runtime when starting the browser.
+
+Option A — enable the chart's bundled `coturn` `Deployment` (uses `hostNetwork`
+on a node whose IP is reachable by both browsers and sandboxes; open TCP/UDP
+`3478` and UDP `49160-49200` on that node):
+
+```yaml
+coturn:
+  enabled: true
+  externalIp: "<node-ip>"          # reachable by both viewers and sandbox pods
+  nodeName: "<node-name>"          # pin to the node that owns externalIp
+  auth:
+    username: "neko"
+    password: "<strong-password>"
+```
+
+When `coturn.enabled: true`, the chart automatically wires `turn_url`,
+`turn_username`, and `turn_credential` into the backend ConfigMap/Secret.
+
+Option B — use an external or managed TURN server (leave `coturn.enabled: false`):
+
+```yaml
+backend:
+  sandbox:
+    browser:
+      turn_url: "turn:turn.example.com:3478"
+      turn_username: "cubeplex"
+  secrets:
+    sandbox:
+      browser:
+        turn_credential: "<turn-password>"
+```
+
 If your node pool runs CRI-O (see the [image-name troubleshooting
 entry](#imageinspecterror--short-name-mode-is-enforcing-returns-ambiguous-list)),
 the OpenSandbox subchart's own images need the same `docker.io/` qualification, and its

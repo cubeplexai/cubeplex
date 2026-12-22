@@ -236,14 +236,36 @@ ensure_chromium() {
     return 1
 }
 
+# Check whether the running supervisord already has the requested ICE server
+# config. If the agent booted start-browser.sh without TURN (or TURN config
+# changed), restart supervisord so neko picks up the new NEKO_WEBRTC_ICESERVERS_*.
+supervisord_ice_matches() {
+    [ -n "${NEKO_WEBRTC_ICESERVERS_BACKEND:-}" ] || return 0
+    _spid=$(supervisorctl -c "$SUPERVISORD_CONF" pid 2>/dev/null || true)
+    [ -n "$_spid" ] && [ -r "/proc/$_spid/environ" ] || return 0
+    _cur=$(tr '\0' '\n' < "/proc/$_spid/environ" 2>/dev/null \
+        | sed -n 's/^NEKO_WEBRTC_ICESERVERS_BACKEND=//p' | head -n 1)
+    [ "$_cur" = "$NEKO_WEBRTC_ICESERVERS_BACKEND" ]
+}
+
 # Idempotency check must target the same supervisord (config/socket) we start
 # below. Use a daemon-level `pid` check, not bare `status`: `supervisorctl
 # status` returns non-zero if any managed child is down, which would falsely
 # fall through and launch a second supervisord against the running one.
 if [ -S "$SUPERVISOR_SOCK" ] && supervisorctl -c "$SUPERVISORD_CONF" pid >/dev/null 2>&1; then
-    echo "neko stack already running"
-    ensure_neko && ensure_chromium
-    exit $?
+    if supervisord_ice_matches; then
+        echo "neko stack already running"
+        ensure_neko && ensure_chromium
+        exit $?
+    fi
+    echo "neko ICE server config changed; restarting supervisord"
+    supervisorctl -c "$SUPERVISORD_CONF" shutdown >/dev/null 2>&1 || true
+    _si=0
+    while [ "$_si" -lt 10 ]; do
+        supervisorctl -c "$SUPERVISORD_CONF" pid >/dev/null 2>&1 || break
+        _si=$((_si + 1))
+        sleep 1
+    done
 fi
 
 mkdir -p /var/log/neko /tmp/runtime-neko

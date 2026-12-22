@@ -39,6 +39,11 @@ def test_sandbox_image_enables_neko_implicit_hosting() -> None:
     # Dockerfile sed is single-quoted; do not backslash-escape JS strings.
     assert 'document.querySelector("video")' in text
     assert r"querySelector(\"video\")" not in text
+    # TURN/ICE config must be injected at runtime, not hardcoded in the image.
+    assert "192.168.1.208" not in text
+    assert "NEKO_TURN_URL" not in text
+    assert "NEKO_WEBRTC_ICESERVERS_FRONTEND=" not in text
+    assert "NEKO_WEBRTC_ICESERVERS_BACKEND=" not in text
 
 
 def test_neko_clipboard_close_snippet_stays_an_overlay() -> None:
@@ -345,6 +350,7 @@ class _RecordingSandbox(PosixSandboxMixin):
 
     def __init__(self, exit_code: int = 0) -> None:
         self.commands: list[str] = []
+        self.envs_log: list[dict[str, str] | None] = []
         self._exit_code = exit_code
 
     @property
@@ -371,8 +377,9 @@ class _RecordingSandbox(PosixSandboxMixin):
         envs: dict[str, str] | None = None,
         as_root: bool = False,
     ) -> ExecuteResult:
-        del timeout, envs, as_root
+        del timeout, as_root
         self.commands.append(command)
+        self.envs_log.append(envs)
         return ExecuteResult(output="", exit_code=self._exit_code)
 
     async def upload(self, files: list[tuple[str, bytes]]) -> None: ...
@@ -402,6 +409,55 @@ async def test_start_browser_raises_on_failure() -> None:
     sb = _RecordingSandbox(exit_code=1)
     with pytest.raises(SandboxError, match="failed to start sandbox browser"):
         await sb.start_browser()
+
+
+@pytest.mark.asyncio
+async def test_start_browser_injects_runtime_turn_ice_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Backend injects NEKO_WEBRTC_ICESERVERS_* at runtime from sandbox.browser config."""
+    import json
+
+    from cubeplex.sandbox import posix as posix_mod
+
+    cfg = {
+        "sandbox.browser.turn_url": "turn:203.0.113.10:3478",
+        "sandbox.browser.turn_username": "cubeplex-turn",
+        "sandbox.browser.turn_credential": "s3cr3t",
+    }
+    monkeypatch.setattr(posix_mod.config, "get", lambda key, default="": cfg.get(key, default))
+
+    sb = _RecordingSandbox()
+    await sb.start_browser()
+
+    idx = sb.commands.index("/usr/local/bin/start-browser.sh")
+    passed_env = sb.envs_log[idx]
+    assert passed_env is not None
+    expected = json.dumps(
+        [
+            {
+                "urls": ["turn:203.0.113.10:3478"],
+                "username": "cubeplex-turn",
+                "credential": "s3cr3t",
+            }
+        ],
+        separators=(",", ":"),
+    )
+    assert passed_env["NEKO_WEBRTC_ICESERVERS_FRONTEND"] == expected
+    assert passed_env["NEKO_WEBRTC_ICESERVERS_BACKEND"] == expected
+
+
+@pytest.mark.asyncio
+async def test_start_browser_omits_ice_env_when_turn_url_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cubeplex.sandbox import posix as posix_mod
+
+    monkeypatch.setattr(posix_mod.config, "get", lambda key, default="": "")
+    sb = _RecordingSandbox()
+    await sb.start_browser()
+    idx = sb.commands.index("/usr/local/bin/start-browser.sh")
+    assert sb.envs_log[idx] is None
 
 
 class _BareSandbox(Sandbox):

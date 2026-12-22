@@ -313,6 +313,44 @@ OpenSandbox 的 `gateway`/`ingress` 组件——它们通过 CubePlex 自己的�
 **浏览器可达且能转发 WebSocket**（面板通过 WS 代理 Neko/ttyd）——就是你给
 backend 配的那个 URL。
 
+#### 实时浏览器 WebRTC TURN 中继（`coturn`）
+
+面板反向代理只转发 HTTP 和 WebSocket 信令，而 Neko 通过 **WebRTC（UDP）**
+推流实时桌面画面。在 Kubernetes 环境中，用户浏览器无法直连沙箱 Pod IP，因此
+需要一个用户浏览器与沙箱 Pod 都能访问的 TURN 中继。沙箱镜像本身保持环境无
+关——后端会在启动浏览器时动态注入 TURN 配置。
+
+方式 A —— 启用 chart 自带的 `coturn` `Deployment`（使用 `hostNetwork` 固定调
+度到某个用户与沙箱均可达的节点；需在该节点放行 TCP/UDP `3478` 及 UDP
+`49160-49200` 端口）：
+
+```yaml
+coturn:
+  enabled: true
+  externalIp: "<node-ip>"          # 用户浏览器与沙箱 Pod 均可达的 IP
+  nodeName: "<node-name>"          # 固定调度到拥有 externalIp 的节点
+  auth:
+    username: "neko"
+    password: "<strong-password>"
+```
+
+启用 `coturn.enabled: true` 后，chart 会自动把 `turn_url`、`turn_username`、
+`turn_credential` 注入到 backend 的 ConfigMap 与 Secret 中。
+
+方式 B —— 使用外部或托管 TURN 服务（保持 `coturn.enabled: false`）：
+
+```yaml
+backend:
+  sandbox:
+    browser:
+      turn_url: "turn:turn.example.com:3478"
+      turn_username: "cubeplex"
+  secrets:
+    sandbox:
+      browser:
+        turn_credential: "<turn-password>"
+```
+
 如果你的节点池跑的是 CRI-O（参见[镜像名相关的故障排查条目](#imageinspecterror--short-name-mode-is-enforcing-returns-ambiguous-list)），
 OpenSandbox subchart 自己的镜像也需要同样加上 `docker.io/` 前缀，而且它的
 `configToml` 需要显式设置 `[server] api_key`（**不会**继承
