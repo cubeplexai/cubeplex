@@ -6,6 +6,12 @@
 .worktrees
 .claude
 tmp
+local
+backend/cubeloop-traces
+backend/cubepi-traces
+backend/logs
+backend/tmp
+backend/skills_cache
 **/node_modules
 **/__pycache__
 **/.pytest_cache
