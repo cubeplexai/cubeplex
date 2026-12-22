@@ -47,6 +47,12 @@ jobs:
           pnpm --filter @cubeplex/desktop test
           pnpm --filter @cubeplex/desktop build
 
+      - name: Stage agent-desktop binary
+        working-directory: frontend/packages/desktop
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/fetch-agent-desktop.mjs --platform darwin --arch ${{ matrix.arch }} --skip-if-missing
+
       - name: Package macOS installer
         working-directory: frontend/packages/desktop
         env:
@@ -65,6 +71,8 @@ jobs:
           path: |
             frontend/packages/desktop/release/*.dmg
             frontend/packages/desktop/release/*.zip
+            frontend/packages/desktop/release/*.yml
+            frontend/packages/desktop/release/*.blockmap
 
   build-windows:
     name: Build Windows (${{ matrix.arch }})
@@ -100,6 +108,15 @@ jobs:
           pnpm --filter @cubeplex/desktop test
           pnpm --filter @cubeplex/desktop build
 
+      - name: Stage agent-desktop binary
+        working-directory: frontend/packages/desktop
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          node scripts/fetch-agent-desktop.mjs --platform win32 --arch ${{ matrix.arch }} --skip-if-missing
+
       - name: Package Windows NSIS installer
         working-directory: frontend/packages/desktop
         shell: pwsh
@@ -117,6 +134,8 @@ jobs:
           if-no-files-found: error
           path: |
             frontend/packages/desktop/release/*.exe
+            frontend/packages/desktop/release/*.yml
+            frontend/packages/desktop/release/*.blockmap
 
   publish-release:
     name: Publish Desktop GitHub Release
@@ -135,7 +154,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p release-files
-          find dist-artifacts -type f \( -name '*.dmg' -o -name '*.zip' -o -name '*.exe' \) -exec cp {} release-files/ \;
+          find dist-artifacts -type f \( -name '*.dmg' -o -name '*.zip' -o -name '*.exe' -o -name '*.yml' -o -name '*.blockmap' \) -exec cp {} release-files/ \;
           if gh release view "${{ github.ref_name }}" >/dev/null 2>&1; then
             gh release upload "${{ github.ref_name }}" release-files/* --clobber
           else
