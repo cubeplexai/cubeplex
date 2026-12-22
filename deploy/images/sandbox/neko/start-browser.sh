@@ -45,16 +45,28 @@ fi
 # leaves a root-owned profile on the PVC that CubePlex can never write again.
 export USER="${SUDO_USER:-${USER:-cubeplex}}"
 
-PIDFILE=/var/run/neko-supervisord.pid
-SUPERVISORD_CONF=/etc/neko/supervisord.conf
-CDP_URL="http://127.0.0.1:9222/json/version"
-NEKO_URL="http://127.0.0.1:8080/"
+PIDFILE="${PIDFILE:-/var/run/neko-supervisord.pid}"
+SUPERVISORD_CONF="${SUPERVISORD_CONF:-/etc/neko/supervisord.conf}"
+SUPERVISOR_SOCK="${SUPERVISOR_SOCK:-/var/run/supervisor.sock}"
+NEKO_LOCK_FILE="${NEKO_LOCK_FILE:-/var/run/neko-start.lock}"
+BROWSER_PROFILE_DIR="${BROWSER_PROFILE_DIR:-/workspace/.cubeplex-browser-profile}"
+CDP_URL="${CDP_URL:-http://127.0.0.1:9222/json/version}"
+NEKO_URL="${NEKO_URL:-http://127.0.0.1:8080/}"
+
+DISPLAY_SPEC="${DISPLAY:-:99.0}"
+DISPLAY_NUM="${DISPLAY_SPEC#:}"
+DISPLAY_NUM="${DISPLAY_NUM%%.*}"
+DISPLAY_NUM="${DISPLAY_NUM:-99}"
+X_TMP_DIR="${X_TMP_DIR:-/tmp}"
+X_LOCK="${X_TMP_DIR}/.X${DISPLAY_NUM}-lock"
+X_SOCK="${X_TMP_DIR}/.X11-unix/X${DISPLAY_NUM}"
+NEKO_INPUT_SOCK="${X_TMP_DIR}/xf86-input-neko.sock"
 
 # Serialize concurrent invocations: without a lock, two pings can both pass the
 # pre-check before the supervisor socket exists and both launch supervisord,
 # racing on the socket/ports. flock makes check+start atomic; the lock releases
 # when the script (fd 9) exits.
-exec 9>/var/run/neko-start.lock
+exec 9>"$NEKO_LOCK_FILE"
 flock 9
 
 cdp_ready() {
@@ -68,13 +80,59 @@ neko_ready() {
 # Profile must exist and be owned by the sandbox user before every Chromium
 # (re)start — same reason as cold boot.
 ensure_profile() {
-    mkdir -p /workspace/.cubeplex-browser-profile
-    chown -R cubeplex:cubeplex /workspace/.cubeplex-browser-profile 2>/dev/null || true
+    mkdir -p "$BROWSER_PROFILE_DIR"
+    chown -R cubeplex:cubeplex "$BROWSER_PROFILE_DIR" 2>/dev/null || true
+}
+
+# Check whether the PID recorded in Xorg's lock file is still a live X server.
+# Snapshot/resume or an unclean stop can leave /tmp/.X99-lock behind; Xorg then
+# refuses to start as cubeplex ("Could not create server lock file").
+x_lock_alive() {
+    [ -f "$X_LOCK" ] || return 1
+    _xpid=$(tr -dc '0-9' < "$X_LOCK" 2>/dev/null || true)
+    [ -n "$_xpid" ] || return 1
+    kill -0 "$_xpid" 2>/dev/null || return 1
+    if [ -r "/proc/$_xpid/cmdline" ]; then
+        tr '\0' ' ' < "/proc/$_xpid/cmdline" 2>/dev/null | grep -qiE '(^|/)X(org)?([[:space:]]|$)'
+        return $?
+    fi
+    return 0
+}
+
+NEKO_HOME_DIR="${NEKO_HOME_DIR:-/home/${USER}}"
+mkdir_x11_ok() {
+    mkdir -p "${X_TMP_DIR}/.X11-unix"
+    chmod 1777 "${X_TMP_DIR}/.X11-unix" 2>/dev/null || true
+    mkdir -p "${NEKO_HOME_DIR}/.config" 2>/dev/null || true
+    chown -R cubeplex:cubeplex "$NEKO_HOME_DIR" 2>/dev/null || true
+}
+
+# Clear stale X11 lock/sockets before starting Xorg, or fix input-socket
+# ownership if Xorg is already running under root so neko (cubeplex) can dial it.
+prepare_x11() {
+    mkdir_x11_ok
+    if ! x_lock_alive; then
+        rm -f "$X_LOCK" "$X_SOCK" "$NEKO_INPUT_SOCK"
+    elif [ -S "$NEKO_INPUT_SOCK" ]; then
+        chown cubeplex:cubeplex "$NEKO_INPUT_SOCK" 2>/dev/null || true
+        chmod 666 "$NEKO_INPUT_SOCK" 2>/dev/null || true
+    fi
+}
+
+prog_running() {
+    supervisorctl -c "$SUPERVISORD_CONF" status "$1" 2>/dev/null | grep -q RUNNING
+}
+
+start_or_restart() {
+    _prog="$1"
+    if ! supervisorctl -c "$SUPERVISORD_CONF" start "$_prog" >/dev/null 2>&1; then
+        supervisorctl -c "$SUPERVISORD_CONF" restart "$_prog" >/dev/null
+    fi
 }
 
 # Chromium status line is e.g. "chromium   RUNNING   pid 123, uptime ..."
 chromium_running() {
-    supervisorctl -c "$SUPERVISORD_CONF" status chromium 2>/dev/null | grep -q RUNNING
+    prog_running chromium
 }
 
 # Wait until CDP answers (agent-browser connect) and optionally Neko (live view).
@@ -90,6 +148,61 @@ wait_for_ready() {
         i=$((i + 1))
         sleep 1
     done
+    return 1
+}
+
+wait_for_neko() {
+    i=0
+    while [ "$i" -lt 30 ]; do
+        if neko_ready; then
+            return 0
+        fi
+        i=$((i + 1))
+        sleep 1
+    done
+    return 1
+}
+
+# Supervisord is up, but x-server/openbox/neko may be FATAL or crash-looping
+# (e.g. stale /tmp/.X99-lock after resume or root-owned xf86-input-neko.sock).
+ensure_neko() {
+    if neko_ready; then
+        echo "neko already ready (port 8080)"
+        return 0
+    fi
+
+    prepare_x11
+
+    if ! x_lock_alive && ! prog_running x-server; then
+        echo "x-server not running; starting"
+        start_or_restart x-server
+        _xi=0
+        while [ "$_xi" -lt 5 ]; do
+            [ -S "$NEKO_INPUT_SOCK" ] && break
+            _xi=$((_xi + 1))
+            sleep 1
+        done
+    fi
+
+    if [ -S "$NEKO_INPUT_SOCK" ]; then
+        chown cubeplex:cubeplex "$NEKO_INPUT_SOCK" 2>/dev/null || true
+        chmod 666 "$NEKO_INPUT_SOCK" 2>/dev/null || true
+    fi
+
+    if ! prog_running openbox; then
+        start_or_restart openbox
+    fi
+
+    echo "neko not ready (port 8080); restarting"
+    supervisorctl -c "$SUPERVISORD_CONF" restart neko >/dev/null
+
+    if wait_for_neko; then
+        echo "neko ready (port 8080)"
+        return 0
+    fi
+
+    echo "neko failed to become ready on port 8080; see /var/log/neko/neko.log" >&2
+    supervisorctl -c "$SUPERVISORD_CONF" status >&2 || true
     return 1
 }
 
@@ -110,9 +223,7 @@ ensure_chromium() {
         # FATAL/STOPPED/EXITED/BACKOFF — start clears FATAL; restart is a
         # fallback if the process is in a weird transitional state.
         echo "chromium not running; starting"
-        if ! supervisorctl -c "$SUPERVISORD_CONF" start chromium >/dev/null 2>&1; then
-            supervisorctl -c "$SUPERVISORD_CONF" restart chromium >/dev/null
-        fi
+        start_or_restart chromium
     fi
 
     if wait_for_ready 0; then
@@ -129,14 +240,15 @@ ensure_chromium() {
 # below. Use a daemon-level `pid` check, not bare `status`: `supervisorctl
 # status` returns non-zero if any managed child is down, which would falsely
 # fall through and launch a second supervisord against the running one.
-if [ -S /var/run/supervisor.sock ] && supervisorctl -c "$SUPERVISORD_CONF" pid >/dev/null 2>&1; then
+if [ -S "$SUPERVISOR_SOCK" ] && supervisorctl -c "$SUPERVISORD_CONF" pid >/dev/null 2>&1; then
     echo "neko stack already running"
-    ensure_chromium
+    ensure_neko && ensure_chromium
     exit $?
 fi
 
 mkdir -p /var/log/neko /tmp/runtime-neko
 chown cubeplex:cubeplex /var/log/neko /tmp/runtime-neko 2>/dev/null || true
+prepare_x11
 ensure_profile
 
 # Daemonize supervisord; it brings up Xorg, openbox, pulseaudio, neko, chromium.
