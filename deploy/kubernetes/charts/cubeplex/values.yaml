@@ -281,6 +281,9 @@ coturn:
   # Optional: defaults to externalIp. Set "0.0.0.0" if externalIp is a NAT/LB
   # address not directly bound on the node's network interface.
   listeningIp: ""
+  # Optional: defaults to externalIp only when listeningIp is unset. Leave empty
+  # behind NAT (with listeningIp: "0.0.0.0") so coturn auto-detects the node's
+  # local interface IP, or set the node's private NIC IP explicitly.
   relayIp: ""
   # Pin to the node that owns externalIp (recommended when using hostNetwork).
   nodeName: ""

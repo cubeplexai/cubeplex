@@ -22,7 +22,7 @@
 {{- $turnUser := dig "turn_username" "" $browserCfg -}}
 {{- if and .Values.coturn.enabled (not $turnUrl) -}}
 {{- $coturnExternalIp := required "coturn.externalIp must be set in values.local.yaml when coturn.enabled is true" .Values.coturn.externalIp -}}
-{{- $turnUrl = printf "turn:%s:%v" $coturnExternalIp (.Values.coturn.listeningPort | default 3478) -}}
+{{- $turnUrl = printf "turn:%s:%d" $coturnExternalIp (int (.Values.coturn.listeningPort | default 3478)) -}}
 {{- end -}}
 {{- if and .Values.coturn.enabled (not $turnUser) -}}
 {{- $turnUser = .Values.coturn.auth.username | default "neko" -}}

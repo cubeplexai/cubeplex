@@ -2,8 +2,15 @@
 {{- $externalIp := required "coturn.externalIp must be set in values.local.yaml when coturn.enabled is true" .Values.coturn.externalIp -}}
 {{- $turnUser := .Values.coturn.auth.username | default "neko" -}}
 {{- $turnPass := required "coturn.auth.password must be set in values.local.yaml when coturn.enabled is true" .Values.coturn.auth.password -}}
+{{- $turnPassNorm := lower (trim $turnPass) -}}
+{{- if or (hasPrefix "change_me" $turnPassNorm) (eq $turnPassNorm "replace_me") (eq $turnPassNorm "use env") -}}
+{{- fail "coturn.auth.password must be a generated secret, not a placeholder" -}}
+{{- end -}}
 {{- $listenIp := .Values.coturn.listeningIp | default $externalIp -}}
-{{- $relayIp := .Values.coturn.relayIp | default $externalIp -}}
+{{- $relayIp := .Values.coturn.relayIp -}}
+{{- if and (not $relayIp) (not .Values.coturn.listeningIp) -}}
+{{- $relayIp = $externalIp -}}
+{{- end -}}
 {{- $listenPort := int (.Values.coturn.listeningPort | default 3478) -}}
 apiVersion: v1
 kind: Secret
@@ -58,11 +65,9 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.image.pullSecrets }}
+      {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:
-        {{- range . }}
-        - name: {{ . }}
-        {{- end }}
+        {{- toYaml . | nindent 8 }}
       {{- end }}
       containers:
         - name: coturn
@@ -83,7 +88,9 @@ spec:
             - "-n"
             - "--listening-port={{ $listenPort }}"
             - "--listening-ip={{ $listenIp }}"
+            {{- if $relayIp }}
             - "--relay-ip={{ $relayIp }}"
+            {{- end }}
             - "--external-ip={{ $externalIp }}"
             - "--realm={{ .Values.coturn.realm | default "cubeplex" }}"
             - "--fingerprint"
