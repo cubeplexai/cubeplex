@@ -11,7 +11,10 @@ export interface FloatingKillBarWindowLike {
   isVisible(): boolean
   setBounds(bounds: Rectangle): void
   setAlwaysOnTop(flag: boolean, level?: 'floating' | 'screen-saver' | 'normal'): void
-  setVisibleOnAllWorkspaces?(visible: boolean, options?: { visibleOnFullScreen?: boolean }): void
+  setVisibleOnAllWorkspaces?(
+    visible: boolean,
+    options?: { visibleOnFullScreen?: boolean; skipTransformProcessType?: boolean },
+  ): void
   loadURL(url: string): Promise<void> | void
   showInactive?(): void
   show(): void
@@ -261,7 +264,10 @@ export class FloatingKillBarController {
 
     try {
       win.setAlwaysOnTop(true, 'floating')
-      win.setVisibleOnAllWorkspaces?.(true, { visibleOnFullScreen: true })
+      win.setVisibleOnAllWorkspaces?.(true, {
+        visibleOnFullScreen: true,
+        skipTransformProcessType: true,
+      })
     } catch {
       // Non-fatal on platforms/mocks that do not support workspace pinning.
     }
