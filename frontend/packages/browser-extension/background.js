@@ -10,6 +10,7 @@ let connectionState = 'disconnected' // 'disconnected' | 'connecting' | 'connect
 let currentPort = null
 let currentToken = ''
 let connectAttemptId = 0
+let pairAttemptId = 0
 let lastError = ''
 let manualDisconnect = false
 
@@ -531,7 +532,8 @@ function scheduleReconnect() {
 function connectRelay(port, token, opts = {}) {
   return new Promise((resolve) => {
     const retryOnFailure = opts.retryOnFailure !== false
-    const attemptId = ++connectAttemptId
+    const startConnectId = retryOnFailure ? ++connectAttemptId : connectAttemptId
+    const myPairId = retryOnFailure ? 0 : ++pairAttemptId
 
     if (retryOnFailure) {
       clearReconnectTimer()
@@ -552,10 +554,14 @@ function connectRelay(port, token, opts = {}) {
     }
 
     let settled = false
-    const finish = (ok, error) => {
+    const isSuperseded = () =>
+      retryOnFailure
+        ? startConnectId !== connectAttemptId
+        : myPairId !== pairAttemptId || startConnectId !== connectAttemptId
+    const finish = (ok, error, superseded = false) => {
       if (settled) return
       settled = true
-      resolve(ok ? { ok: true, port } : { ok: false, error })
+      resolve(ok ? { ok: true, port } : { ok: false, error, superseded })
     }
 
     const ws = new WebSocket(`ws://127.0.0.1:${port}/relay?token=${encodeURIComponent(token)}`)
@@ -564,28 +570,29 @@ function connectRelay(port, token, opts = {}) {
     }
 
     ws.addEventListener('open', () => {
-      if (attemptId !== connectAttemptId || (retryOnFailure && socket !== ws)) {
+      if (isSuperseded() || (retryOnFailure && socket !== ws)) {
         try {
           ws.close()
         } catch {
           // ignore
         }
-        finish(false, 'Superseded by newer connection attempt')
+        finish(false, 'Superseded by newer connection attempt', true)
         return
       }
       setTimeout(() => {
         if (ws.readyState !== WebSocket.OPEN) return
-        if (attemptId !== connectAttemptId) {
+        if (isSuperseded()) {
           try {
             ws.close()
           } catch {
             // ignore
           }
-          finish(false, 'Superseded by newer connection attempt')
+          finish(false, 'Superseded by newer connection attempt', true)
           return
         }
         if (!retryOnFailure) {
           // Promote verified manual pair socket and cleanly retire any live socket.
+          connectAttemptId += 1
           clearReconnectTimer()
           stopKeepalive()
           manualDisconnect = false
@@ -625,7 +632,7 @@ function connectRelay(port, token, opts = {}) {
       const isAuthFailure = ev.code === 4401
       const reason = isAuthFailure ? 'Invalid pairing token' : `Relay closed (${ev.code})`
       if (!settled) {
-        finish(false, reason)
+        finish(false, reason, isSuperseded())
       }
       if (wasActive) {
         if (isAuthFailure || manualDisconnect) {
@@ -638,7 +645,7 @@ function connectRelay(port, token, opts = {}) {
     })
 
     ws.addEventListener('error', () => {
-      finish(false, `Could not connect to 127.0.0.1:${port}`)
+      finish(false, `Could not connect to 127.0.0.1:${port}`, isSuperseded())
     })
 
     ws.addEventListener('message', (event) => {
@@ -762,14 +769,16 @@ async function autoDetectDesktop() {
 
 async function initAutoConnect() {
   try {
+    const startId = connectAttemptId
     const stored = await chrome.storage.local.get(['port', 'token'])
+    if (startId !== connectAttemptId || (socket && socket.readyState === WebSocket.OPEN)) {
+      return
+    }
     const port = Number(stored?.port)
     const token = typeof stored?.token === 'string' ? stored.token.trim() : ''
     if (Number.isInteger(port) && port >= 1 && port <= 65535 && token) {
-      currentPort = port
-      currentToken = token
       const res = await connectRelay(port, token, { isReconnect: true })
-      if (!res.ok && res.error !== 'Invalid pairing token') {
+      if (!res.ok && !res.superseded && res.error !== 'Invalid pairing token' && !socket) {
         scheduleReconnect()
       }
     }
