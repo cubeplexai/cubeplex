@@ -652,9 +652,7 @@ export function App() {
         setThinkingLevel('default')
         setWorkspaceSkills([...skillsRes.workspace_skills, ...skillsRes.org_skills])
         setWorkspaceMcpConnectors(mcpList)
-        setActiveConversationId((prev) =>
-          prev && convs.some((c) => c.id === prev) ? prev : (convs[0]?.id ?? null),
-        )
+        setActiveConversationId((prev) => (prev && convs.some((c) => c.id === prev) ? prev : null))
       })
       .catch((err: unknown) => {
         if (!active) return
