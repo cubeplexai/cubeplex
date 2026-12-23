@@ -21,6 +21,9 @@ const FALLBACK_RELAY_PORTS = Array.from({ length: 11 }, (_, idx) => DEFAULT_RELA
 const RECONNECT_BASE_DELAY_MS = 1_000
 const RECONNECT_MAX_DELAY_MS = 30_000
 const PROBE_TIMEOUT_MS = 600
+const STORAGE_KEY_AUTO_AUTHORIZE_OPENED_TABS = 'autoAuthorizeOpenedTabs'
+const AGENT_TAB_GROUP_TITLE = 'CubePlex'
+const AGENT_TAB_GROUP_COLOR = 'blue'
 
 const SUPPORTED_TAB_METHODS = new Set([
   'navigate',
@@ -320,6 +323,46 @@ function sendRpcError(requestId, code, message) {
   }
 }
 
+async function isAutoAuthorizeOpenedTabsEnabled() {
+  try {
+    const stored = await chrome.storage.local.get([STORAGE_KEY_AUTO_AUTHORIZE_OPENED_TABS])
+    return stored?.[STORAGE_KEY_AUTO_AUTHORIZE_OPENED_TABS] !== false
+  } catch {
+    return true
+  }
+}
+
+async function assignTabToAgentGroup(tab) {
+  if (tab?.id == null || typeof chrome.tabs?.group !== 'function') return -1
+  try {
+    let targetGroupId = -1
+    if (typeof chrome.tabGroups?.query === 'function') {
+      const query = { title: AGENT_TAB_GROUP_TITLE }
+      if (typeof tab.windowId === 'number') {
+        query.windowId = tab.windowId
+      }
+      const existing = await chrome.tabGroups.query(query)
+      if (Array.isArray(existing) && existing.length > 0 && typeof existing[0]?.id === 'number') {
+        targetGroupId = existing[0].id
+      }
+    }
+    if (targetGroupId >= 0) {
+      await chrome.tabs.group({ groupId: targetGroupId, tabIds: [tab.id] })
+      return targetGroupId
+    }
+    const createdGroupId = await chrome.tabs.group({ tabIds: [tab.id] })
+    if (typeof chrome.tabGroups?.update === 'function' && typeof createdGroupId === 'number') {
+      await chrome.tabGroups.update(createdGroupId, {
+        title: AGENT_TAB_GROUP_TITLE,
+        color: AGENT_TAB_GROUP_COLOR,
+      })
+    }
+    return typeof createdGroupId === 'number' ? createdGroupId : -1
+  } catch {
+    return -1
+  }
+}
+
 async function handleRpc(frame) {
   const { request_id: requestId, method, params = {} } = frame
   const startEpoch = detachEpoch
@@ -334,6 +377,17 @@ async function handleRpc(frame) {
         return
       }
       const created = await chrome.tabs.create({ url: String(url) })
+      const autoAuthorize = await isAutoAuthorizeOpenedTabsEnabled()
+      let authorized = false
+      let groupId = -1
+      if (autoAuthorize && created?.id != null) {
+        groupId = await assignTabToAgentGroup(created)
+        if (detachEpoch === startEpoch) {
+          authorizedTabIds.add(created.id)
+          authorized = true
+          await broadcastTabs()
+        }
+      }
       if (socket && socket.readyState === WebSocket.OPEN) {
         socket.send(
           JSON.stringify({
@@ -343,7 +397,8 @@ async function handleRpc(frame) {
             result: {
               tabId: String(created.id ?? ''),
               url: created.url || created.pendingUrl || String(url),
-              authorized: false,
+              authorized,
+              ...(groupId >= 0 ? { groupId } : {}),
             },
           }),
         )
@@ -938,6 +993,8 @@ async function buildPopupState() {
     activeTab = null
   }
 
+  const autoAuthorizeOpenedTabs = await isAutoAuthorizeOpenedTabsEnabled()
+
   return {
     ok: true,
     connectionState,
@@ -945,6 +1002,7 @@ async function buildPopupState() {
     port: currentPort,
     lastError,
     pendingPairCode,
+    autoAuthorizeOpenedTabs,
     authorizedTabs,
     activeTab,
   }
@@ -1115,6 +1173,16 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       .detach({ tabId })
       .catch(() => {})
       .then(() => broadcastTabs())
+      .then(() => buildPopupState())
+      .then((state) => sendResponse(state))
+      .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }))
+    return true
+  }
+
+  if (message.type === 'set_auto_authorize_opened_tabs') {
+    const enabled = Boolean(message.enabled)
+    void chrome.storage.local
+      .set({ [STORAGE_KEY_AUTO_AUTHORIZE_OPENED_TABS]: enabled })
       .then(() => buildPopupState())
       .then((state) => sendResponse(state))
       .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }))

@@ -9,7 +9,7 @@
     "48": "icons/icon48.png",
     "128": "icons/icon128.png"
   },
-  "permissions": ["debugger", "tabs", "storage"],
+  "permissions": ["debugger", "tabs", "tabGroups", "storage"],
   "action": {
     "default_popup": "popup.html",
     "default_title": "CubePlex Browser Relay",
