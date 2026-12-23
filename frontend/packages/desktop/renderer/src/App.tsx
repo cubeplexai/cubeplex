@@ -1061,11 +1061,13 @@ export function App() {
     const queued = pendingQuickEntryRef.current.splice(0)
     pendingNewChatRef.current = false
     if (!runNewChat && queued.length === 0) return
+    const drainWsId = activeWorkspaceId
     void (async () => {
       if (runNewChat && (queued.length === 0 || activeConvIdRef.current !== null)) {
         await newChatRef.current()
       }
       for (const payload of queued) {
+        if (!isWorkspaceReadyRef.current || activeWorkspaceIdRef.current !== drainWsId) break
         await quickEntrySendRef.current(payload)
       }
     })()
@@ -1078,8 +1080,14 @@ export function App() {
     const myToken = ++streamTokenRef.current
     try {
       const created = await createConversation(apiClient, '')
-      if (streamTokenRef.current !== myToken) return
+      if (
+        streamTokenRef.current !== myToken ||
+        activeWorkspaceIdRef.current !== activeWorkspaceId
+      ) {
+        return
+      }
       skipBootstrapForConvRef.current = created.id
+      activeConvIdRef.current = created.id
       setConversations((prev) => [created, ...prev])
       setActiveConversationId(created.id)
       setMessages([])
@@ -1940,14 +1948,15 @@ export function App() {
   quickEntrySendRef.current = async (payload: QuickEntrySubmitEvent) => {
     const text = payload.prompt.trim()
     if (!text) return
+    if (sendingRef.current || pendingHitl || quickEntryInFlightRef.current) return
     if (!payload.screenThumbnailDataUrl || !apiClient || !activeWorkspaceId) {
       await handleSend(text)
       return
     }
-    if (sendingRef.current || pendingHitl || quickEntryInFlightRef.current) return
     quickEntryInFlightRef.current = true
     const targetWsId = activeWorkspaceId
     const initialConvId = activeConvIdRef.current ?? activeConversationId
+    let expectedConvId = initialConvId
     const dataUrl = payload.screenThumbnailDataUrl
     try {
       const match = /^data:([^;,]+);base64,(.+)$/.exec(dataUrl)
@@ -1965,6 +1974,7 @@ export function App() {
       let convId = initialConvId
       if (!convId && draftCreatePromiseRef.current) {
         convId = (await draftCreatePromiseRef.current) ?? activeConvIdRef.current
+        expectedConvId = convId
       }
       if (activeWorkspaceIdRef.current !== targetWsId) return
       if (!convId) {
@@ -1980,6 +1990,7 @@ export function App() {
         setConversations((prev) => [created, ...prev])
         setActiveConversationId(created.id)
         convId = created.id
+        expectedConvId = created.id
       }
       const dto = await uploadAttachment(apiClient, convId, file)
       if (activeWorkspaceIdRef.current !== targetWsId || activeConvIdRef.current !== convId) {
@@ -1993,7 +2004,7 @@ export function App() {
     } catch {
       if (
         activeWorkspaceIdRef.current === targetWsId &&
-        (activeConvIdRef.current ?? activeConversationId) === initialConvId
+        (activeConvIdRef.current ?? activeConversationId) === expectedConvId
       ) {
         await handleSend(text)
       }
