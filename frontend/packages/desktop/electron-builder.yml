@@ -23,6 +23,7 @@ extraResources:
       - 'background.js'
       - 'popup.html'
       - 'popup.js'
+      - 'icons/*.png'
 publish:
   - provider: github
     owner: cubeplex-ai

@@ -2,7 +2,16 @@ import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 
-const EXTENSION_FILES = ['manifest.json', 'background.js', 'popup.html', 'popup.js'] as const
+const EXTENSION_FILES = [
+  'manifest.json',
+  'background.js',
+  'popup.html',
+  'popup.js',
+  'icons/icon16.png',
+  'icons/icon32.png',
+  'icons/icon48.png',
+  'icons/icon128.png',
+] as const
 
 export function resolveBundledExtensionSourceDir(opts?: {
   resourcesPath?: string
@@ -46,6 +55,7 @@ export function syncBundledExtensionDir(
     const src = path.join(sourceDir, filename)
     if (!fs.existsSync(src)) continue
     const dst = path.join(targetDir, filename)
+    fs.mkdirSync(path.dirname(dst), { recursive: true })
     fs.copyFileSync(src, dst)
   }
 

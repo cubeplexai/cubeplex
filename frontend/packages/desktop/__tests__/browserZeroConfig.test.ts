@@ -334,6 +334,8 @@ describe('relayDiscovery & zero-config BrowserAdapter', () => {
     fs.writeFileSync(path.join(sourceDir, 'background.js'), '// bg', 'utf-8')
     fs.writeFileSync(path.join(sourceDir, 'popup.html'), '<html></html>', 'utf-8')
     fs.writeFileSync(path.join(sourceDir, 'popup.js'), '// popup', 'utf-8')
+    fs.mkdirSync(path.join(sourceDir, 'icons'), { recursive: true })
+    fs.writeFileSync(path.join(sourceDir, 'icons', 'icon128.png'), 'png', 'utf-8')
 
     const dest = syncBundledExtensionDir(dataDir, { sourceDir })
     expect(dest).toBe(path.join(dataDir, 'browser-extension'))
@@ -341,5 +343,6 @@ describe('relayDiscovery & zero-config BrowserAdapter', () => {
     expect(fs.existsSync(path.join(dest!, 'background.js'))).toBe(true)
     expect(fs.existsSync(path.join(dest!, 'popup.html'))).toBe(true)
     expect(fs.existsSync(path.join(dest!, 'popup.js'))).toBe(true)
+    expect(fs.existsSync(path.join(dest!, 'icons', 'icon128.png'))).toBe(true)
   })
 })

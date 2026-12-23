@@ -18,6 +18,17 @@
         justify-content: space-between;
         margin-bottom: 12px;
       }
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+      }
+      .brand img {
+        width: 18px;
+        height: 18px;
+        border-radius: 4px;
+        flex-shrink: 0;
+      }
       h1 {
         font-size: 14px;
         margin: 0;
@@ -221,7 +232,10 @@
   </head>
   <body>
     <div class="header">
-      <h1>CubePlex Relay</h1>
+      <div class="brand">
+        <img src="icons/icon32.png" alt="CubePlex" />
+        <h1>CubePlex Relay</h1>
+      </div>
       <span class="conn-badge">
         <span id="conn-dot" class="dot disconnected"></span>
         <span id="conn-label">Disconnected</span>
