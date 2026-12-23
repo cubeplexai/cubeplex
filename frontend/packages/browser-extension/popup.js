@@ -7,6 +7,7 @@ const connDotEl = document.getElementById('conn-dot')
 const connLabelEl = document.getElementById('conn-label')
 const toggleTabBtn = document.getElementById('toggle-tab')
 const authorizeGroupBtn = document.getElementById('authorize-group')
+const autoAuthorizeCheckbox = document.getElementById('auto-authorize-opened')
 const detachBtn = document.getElementById('detach')
 const tabListEl = document.getElementById('tab-list')
 const emptyTabsEl = document.getElementById('empty-tabs')
@@ -113,6 +114,10 @@ function renderState(state) {
     authorizeGroupBtn.title = 'Add the current tab to a Chrome tab group first'
   } else {
     authorizeGroupBtn.title = 'Authorize all tabs in the current Chrome tab group'
+  }
+
+  if (autoAuthorizeCheckbox && typeof state.autoAuthorizeOpenedTabs === 'boolean') {
+    autoAuthorizeCheckbox.checked = state.autoAuthorizeOpenedTabs
   }
 
   const tabs = Array.isArray(state.authorizedTabs) ? state.authorizedTabs : []
@@ -293,6 +298,23 @@ authorizeGroupBtn.addEventListener('click', () => {
     statusEl.textContent = `Authorized ${res.added ?? 0} tab(s) in group (${res.count ?? 0} total).`
   })
 })
+
+if (autoAuthorizeCheckbox) {
+  autoAuthorizeCheckbox.addEventListener('change', () => {
+    const enabled = autoAuthorizeCheckbox.checked
+    chrome.runtime.sendMessage({ type: 'set_auto_authorize_opened_tabs', enabled }, (res) => {
+      if (chrome.runtime.lastError || !res?.ok) {
+        statusEl.textContent = `Update failed: ${chrome.runtime.lastError?.message || res?.error || 'unknown error'}`
+        refreshState()
+        return
+      }
+      renderState(res)
+      statusEl.textContent = enabled
+        ? 'Agent-opened tabs will auto-group under "CubePlex" and auto-authorize.'
+        : 'Agent-opened tabs now require manual authorization.'
+    })
+  })
+}
 
 detachBtn.addEventListener('click', () => {
   chrome.runtime.sendMessage({ type: 'detach_all' }, (res) => {

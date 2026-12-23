@@ -20,6 +20,6 @@ CubePlex Desktop bundles the **CubePlex Browser Relay** extension inside the app
 
 ## Tab Authorization & Safety
 
-- **Explicit Tab & Tab Group Approval**: Agents can only inspect or interact with tabs you approve via **Authorize Current Tab** or **Authorize Tab Group** in the extension popup. Tabs opened via `open_tab` still require explicit approval before interaction, and any call targeting an unapproved tab is rejected locally with `TAB_NOT_AUTHORIZED`.
+- **Explicit Tab & Tab Group Approval**: Agents can only inspect or interact with authorized tabs. Existing tabs require explicit approval via **Authorize Current Tab** or **Authorize Tab Group** in the extension popup; any call targeting an unapproved tab is rejected locally with `TAB_NOT_AUTHORIZED`. By default, tabs opened by the agent via `open_tab` are automatically grouped under a **"CubePlex"** Chrome tab group and authorized so multi-step browsing works smoothly — you can revoke any tab at any time or disable **Auto-authorize agent-opened tabs** in the extension popup.
 - **Per-Tab & Full Disconnect**: Detach any single tab from the Desktop **Browser** tab, or detach all tabs at once from either the Desktop **Browser** tab or the extension popup (**Disconnect All Tabs**).
 - **Instant Kill Switch**: Pressing `Cmd+Shift+.` (macOS) or `Ctrl+Shift+.` (Windows) immediately detaches `chrome.debugger` from all authorized tabs and aborts in-flight browser actions.

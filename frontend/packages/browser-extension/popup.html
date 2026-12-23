@@ -228,6 +228,40 @@
       details.manual-pair .manual-body {
         margin-top: 6px;
       }
+      .setting-toggle {
+        display: flex;
+        align-items: flex-start;
+        gap: 8px;
+        margin: 8px 0 6px;
+        padding: 7px 8px;
+        border-radius: 6px;
+        background: #fafafa;
+        border: 1px solid #efefef;
+        cursor: pointer;
+        user-select: none;
+      }
+      .setting-toggle input[type='checkbox'] {
+        width: auto;
+        margin: 2px 0 0;
+        flex-shrink: 0;
+        accent-color: #0070f3;
+        cursor: pointer;
+      }
+      .setting-toggle-text {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+      .setting-toggle-title {
+        font-size: 11px;
+        font-weight: 500;
+        color: #171717;
+      }
+      .setting-toggle-desc {
+        font-size: 10px;
+        color: #737373;
+        line-height: 1.35;
+      }
     </style>
   </head>
   <body>
@@ -272,6 +306,16 @@
       <div class="section-title">Tab Access</div>
       <button id="toggle-tab" disabled>Authorize Current Tab</button>
       <button id="authorize-group" disabled>Authorize Tab Group</button>
+      <label class="setting-toggle" for="auto-authorize-opened">
+        <input id="auto-authorize-opened" type="checkbox" checked />
+        <span class="setting-toggle-text">
+          <span class="setting-toggle-title">Auto-authorize agent-opened tabs</span>
+          <span class="setting-toggle-desc">
+            Groups new agent tabs under "CubePlex" and authorizes them automatically (revoke
+            anytime).
+          </span>
+        </span>
+      </label>
       <ul id="tab-list" class="tab-list"></ul>
       <div id="empty-tabs" class="empty-tabs">No tabs authorized yet.</div>
       <button id="detach" class="danger" disabled>Disconnect All Tabs</button>
