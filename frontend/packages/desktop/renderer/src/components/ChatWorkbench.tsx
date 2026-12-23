@@ -970,7 +970,11 @@ export function ChatWorkbench({
           {loadingMessages ? (
             <ConversationSkeleton locale={locale} />
           ) : (
-            <div className={`${CHAT_COLUMN_CLASS} space-y-6`}>
+            <div
+              className={`${CHAT_COLUMN_CLASS} ${
+                displayRows.length === 0 ? 'flex min-h-full flex-col justify-center' : 'space-y-6'
+              }`}
+            >
               {/* Earlier messages indicator / button */}
               {(hasOlderMessages || loadingOlderMessages) && (
                 <div className="flex justify-center pb-1">
@@ -993,7 +997,7 @@ export function ChatWorkbench({
               )}
 
               {displayRows.length === 0 ? (
-                <div className="flex flex-col items-center py-16 text-center">
+                <div className="flex flex-col items-center py-8 text-center">
                   <p className="text-xl font-medium tracking-tight text-foreground">
                     {t(locale, 'readyPrompt')}
                   </p>
