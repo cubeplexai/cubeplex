@@ -1316,13 +1316,14 @@ export function ChatWorkbench({
               />
 
               {/* Per-turn Execution Target Switcher (Desktop-specific) */}
-              <div className="inline-flex rounded-md border border-border bg-background/60 p-0.5 text-xs">
+              <div className="inline-flex h-7 items-center rounded-md border border-border bg-muted/80 p-0.5 text-xs">
                 <button
                   type="button"
+                  aria-pressed={executionTarget === 'cloud_sandbox'}
                   onClick={() => onChangeExecutionTarget('cloud_sandbox')}
-                  className={`inline-flex items-center gap-1 rounded px-2 py-0.5 transition-colors ${
+                  className={`inline-flex h-full items-center gap-1 rounded-[5px] px-2.5 transition-colors ${
                     executionTarget === 'cloud_sandbox'
-                      ? 'bg-card font-medium text-foreground shadow-xs'
+                      ? 'bg-foreground font-medium text-background shadow-xs'
                       : 'text-muted-foreground hover:text-foreground'
                   }`}
                 >
@@ -1331,6 +1332,7 @@ export function ChatWorkbench({
                 </button>
                 <button
                   type="button"
+                  aria-pressed={executionTarget === 'desktop_device'}
                   disabled={!hasLocalDevice}
                   onClick={() => onChangeExecutionTarget('desktop_device')}
                   title={
@@ -1338,9 +1340,9 @@ export function ChatWorkbench({
                       ? te(locale, 'localBridgeTooltipReady')
                       : te(locale, 'localBridgeTooltipUnpaired')
                   }
-                  className={`inline-flex items-center gap-1 rounded px-2 py-0.5 transition-colors disabled:opacity-40 ${
+                  className={`inline-flex h-full items-center gap-1 rounded-[5px] px-2.5 transition-colors disabled:opacity-40 ${
                     executionTarget === 'desktop_device'
-                      ? 'bg-card font-medium text-foreground shadow-xs'
+                      ? 'bg-foreground font-medium text-background shadow-xs'
                       : 'text-muted-foreground hover:text-foreground'
                   }`}
                 >
@@ -1352,13 +1354,13 @@ export function ChatWorkbench({
               </div>
 
               {executionTarget === 'desktop_device' && (
-                <div className="inline-flex items-center gap-1 rounded-md border border-border bg-background/60 px-2 py-0.5 text-xs text-muted-foreground">
-                  <Shield className="size-3" />
+                <div className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2 text-xs text-muted-foreground">
+                  <Shield className="size-3 shrink-0" />
                   <select
                     aria-label={te(locale, 'approvalModeLabel')}
                     value={approvalMode}
                     onChange={(e) => onChangeApprovalMode(e.target.value as ApprovalMode)}
-                    className="bg-transparent text-xs text-foreground outline-none"
+                    className="h-full cursor-pointer bg-transparent text-xs font-medium text-foreground outline-none"
                   >
                     <option value="ask">{te(locale, 'approvalModeAsk')}</option>
                     <option value="trust_session">{te(locale, 'approvalModeTrustSession')}</option>
