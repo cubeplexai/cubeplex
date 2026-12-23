@@ -33,7 +33,10 @@ export interface QuickEntryWindowLike {
   getBounds?(): Rectangle
   setBounds(bounds: Rectangle): void
   setAlwaysOnTop(flag: boolean, level?: 'floating' | 'screen-saver' | 'normal'): void
-  setVisibleOnAllWorkspaces?(visible: boolean, options?: { visibleOnFullScreen?: boolean }): void
+  setVisibleOnAllWorkspaces?(
+    visible: boolean,
+    options?: { visibleOnFullScreen?: boolean; skipTransformProcessType?: boolean },
+  ): void
   loadURL(url: string): Promise<void> | void
   loadFile?(filePath: string, options?: { query?: Record<string, string> }): Promise<void> | void
   show(): void
@@ -285,7 +288,10 @@ export class QuickEntryWindowController {
 
     try {
       win.setAlwaysOnTop(true, 'floating')
-      win.setVisibleOnAllWorkspaces?.(true, { visibleOnFullScreen: true })
+      win.setVisibleOnAllWorkspaces?.(true, {
+        visibleOnFullScreen: true,
+        skipTransformProcessType: true,
+      })
     } catch {
       // Non-fatal on platforms or mocks without workspace pinning support.
     }
