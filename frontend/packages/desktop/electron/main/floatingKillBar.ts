@@ -1,10 +1,11 @@
 import type { BrowserWindow, BrowserWindowConstructorOptions, Rectangle } from 'electron'
 
-export const FLOATING_KILL_BAR_WIDTH = 340
+export const FLOATING_KILL_BAR_WIDTH = 460
 export const FLOATING_KILL_BAR_HEIGHT = 48
 export const FLOATING_KILL_BAR_BOTTOM_MARGIN = 24
 export const FLOATING_KILL_BAR_STOP_URL = 'cubeplex-kill://stop'
 export const FLOATING_KILL_BAR_STOP_HASH_PREFIX = '#emergency-stop'
+export const FLOATING_KILL_BAR_DISMISS_HASH_PREFIX = '#dismiss-bar'
 
 export interface FloatingKillBarWindowLike {
   isDestroyed(): boolean
@@ -60,6 +61,8 @@ export function computeFloatingKillBarBounds(workArea: Rectangle): Rectangle {
 export function buildFloatingKillBarHtml(actionText: string, locale: 'en' | 'zh' = 'en'): string {
   const defaultLabel = locale === 'zh' ? '本地自动化运行中' : 'Local automation active'
   const stopLabel = locale === 'zh' ? '停止' : 'Stop'
+  const dismissTitle = locale === 'zh' ? '暂时隐藏（不中断任务）' : 'Hide bar (keeps running)'
+  const dragTitle = locale === 'zh' ? '拖动移动位置' : 'Drag to move'
   const safeText = escapeHtml(
     (typeof actionText === 'string' ? actionText : '').trim() || defaultLabel,
   )
@@ -83,15 +86,17 @@ export function buildFloatingKillBarHtml(actionText: string, locale: 'en' | 'zh'
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
+    gap: 8px;
     width: 100%;
     height: 100%;
-    padding: 0 10px 0 14px;
+    padding: 0 8px 0 12px;
     border-radius: 9999px;
     background: rgba(18, 20, 26, 0.94);
     border: 1px solid rgba(255, 255, 255, 0.14);
     color: #f4f4f5;
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+    -webkit-app-region: drag;
+    cursor: grab;
   }
   .left {
     display: flex;
@@ -99,6 +104,13 @@ export function buildFloatingKillBarHtml(actionText: string, locale: 'en' | 'zh'
     gap: 8px;
     min-width: 0;
     flex: 1;
+  }
+  .grip {
+    font-size: 13px;
+    line-height: 1;
+    color: rgba(244, 244, 245, 0.4);
+    flex-shrink: 0;
+    letter-spacing: -1px;
   }
   .dot {
     width: 8px;
@@ -113,12 +125,37 @@ export function buildFloatingKillBarHtml(actionText: string, locale: 'en' | 'zh'
     50% { opacity: 0.45; transform: scale(0.85); }
   }
   .label {
-    font-size: 12px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 11.5px;
     font-weight: 500;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
+  .actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+    -webkit-app-region: no-drag;
+  }
+  .dismiss-btn {
+    border: none;
+    border-radius: 9999px;
+    width: 24px;
+    height: 24px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(255, 255, 255, 0.08);
+    color: rgba(244, 244, 245, 0.72);
+    font-size: 14px;
+    line-height: 1;
+    cursor: pointer;
+    transition: background 120ms ease, color 120ms ease;
+    -webkit-app-region: no-drag;
+  }
+  .dismiss-btn:hover { background: rgba(255, 255, 255, 0.16); color: #ffffff; }
   .stop-btn {
     border: none;
     border-radius: 9999px;
@@ -130,22 +167,30 @@ export function buildFloatingKillBarHtml(actionText: string, locale: 'en' | 'zh'
     cursor: pointer;
     flex-shrink: 0;
     transition: background 120ms ease;
+    -webkit-app-region: no-drag;
   }
   .stop-btn:hover { background: #b91c1c; }
   .stop-btn:active { background: #991b1b; }
 </style>
 </head>
 <body>
-  <div class="pill" role="status" aria-live="polite">
+  <div class="pill" role="status" aria-live="polite" title="${dragTitle}">
     <div class="left">
+      <span class="grip" aria-hidden="true">&#8942;&#8942;</span>
       <span class="dot" aria-hidden="true"></span>
       <span class="label" title="${safeText}">${safeText}</span>
     </div>
-    <button id="stop-btn" class="stop-btn" type="button">${stopLabel}</button>
+    <div class="actions">
+      <button id="dismiss-btn" class="dismiss-btn" type="button" title="${dismissTitle}" aria-label="${dismissTitle}">&times;</button>
+      <button id="stop-btn" class="stop-btn" type="button">${stopLabel}</button>
+    </div>
   </div>
   <script>
     document.getElementById('stop-btn').addEventListener('click', function () {
       window.location.hash = '${FLOATING_KILL_BAR_STOP_HASH_PREFIX}-' + Date.now();
+    });
+    document.getElementById('dismiss-btn').addEventListener('click', function () {
+      window.location.hash = '${FLOATING_KILL_BAR_DISMISS_HASH_PREFIX}-' + Date.now();
     });
   </script>
 </body>
@@ -186,6 +231,7 @@ export class FloatingKillBarController {
   private readonly getPrimaryWorkAreaFn?: () => Rectangle | null
   private pillWindow: FloatingKillBarWindowLike | null = null
   private visible = false
+  private userDragged = false
   private currentActionText: string | null = null
 
   constructor(opts: FloatingKillBarOptions) {
@@ -233,7 +279,7 @@ export class FloatingKillBarController {
       frame: false,
       transparent: true,
       resizable: false,
-      movable: false,
+      movable: true,
       minimizable: false,
       maximizable: false,
       fullscreenable: false,
@@ -285,12 +331,22 @@ export class FloatingKillBarController {
     win.webContents.on('did-navigate-in-page', (_event: unknown, targetUrl: unknown) => {
       if (typeof targetUrl === 'string' && targetUrl.includes(FLOATING_KILL_BAR_STOP_HASH_PREFIX)) {
         this.triggerEmergencyStop()
+      } else if (
+        typeof targetUrl === 'string' &&
+        targetUrl.includes(FLOATING_KILL_BAR_DISMISS_HASH_PREFIX)
+      ) {
+        this.hide()
       }
+    })
+
+    win.on('moved', () => {
+      this.userDragged = true
     })
 
     win.on('closed', () => {
       this.pillWindow = null
       this.visible = false
+      this.userDragged = false
       this.currentActionText = null
     })
 
@@ -305,12 +361,14 @@ export class FloatingKillBarController {
     const win = this.ensureWindow()
     if (!win || win.isDestroyed()) return
 
-    const workArea = this.resolvePrimaryWorkArea()
-    if (workArea) {
-      try {
-        win.setBounds(computeFloatingKillBarBounds(workArea))
-      } catch {
-        // Ignore positioning errors if display changed mid-call.
+    if (!this.userDragged) {
+      const workArea = this.resolvePrimaryWorkArea()
+      if (workArea) {
+        try {
+          win.setBounds(computeFloatingKillBarBounds(workArea))
+        } catch {
+          // Ignore positioning errors if display changed mid-call.
+        }
       }
     }
 
