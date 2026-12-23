@@ -27,8 +27,17 @@ export interface BrowserAdapterSnapshot {
   authorizedTabs: AuthorizedBrowserTab[]
 }
 
+export interface BrowserPairingRequest {
+  requestId: string
+  code: string
+  origin: string
+  expiresAt: string
+}
+
 export interface BrowserAdapterOptions {
   onStateChanged?: () => void
+  onPairingRequest?: (req: BrowserPairingRequest) => void
+  onPairingResolved?: (requestId: string) => void
   dataDir?: string
   preferredPort?: number
   fallbackPorts?: readonly number[]
@@ -48,6 +57,18 @@ const DEFAULT_BROWSER_RPC_TIMEOUT_MS = 30_000
 const SCREENSHOT_BROWSER_RPC_TIMEOUT_MS = 45_000
 const MIN_BROWSER_RPC_TIMEOUT_MS = 1_000
 const MAX_BROWSER_RPC_TIMEOUT_MS = 120_000
+const PAIRING_REQUEST_TIMEOUT_MS = 60_000
+
+interface PendingPairingSocket {
+  request: BrowserPairingRequest
+  socket: WebSocket
+  timer: ReturnType<typeof setTimeout>
+}
+
+function generatePairingCode(): string {
+  const digits = String(crypto.randomInt(100_000, 1_000_000))
+  return `${digits.slice(0, 3)}-${digits.slice(3)}`
+}
 
 function timingSafeEqualToken(a: string, b: string): boolean {
   const ba = Buffer.from(a, 'utf-8')
@@ -98,6 +119,8 @@ function validateSafeBrowserUrl(raw: unknown, allowAboutBlank: boolean): string 
 export class BrowserAdapter {
   private readonly policy: PolicyEngine
   private readonly onStateChanged?: () => void
+  private readonly onPairingRequest?: (req: BrowserPairingRequest) => void
+  private readonly onPairingResolved?: (requestId: string) => void
   private readonly dataDir?: string
   private readonly preferredPort?: number
   private readonly fallbackPorts?: readonly number[]
@@ -107,10 +130,13 @@ export class BrowserAdapter {
   private extSocket: WebSocket | null = null
   private authorizedTabs = new Map<string, AuthorizedBrowserTab>()
   private pending = new Map<string, PendingBrowserRpc>()
+  private pendingPairings = new Map<string, PendingPairingSocket>()
 
   constructor(policy: PolicyEngine, opts?: BrowserAdapterOptions) {
     this.policy = policy
     this.onStateChanged = opts?.onStateChanged
+    this.onPairingRequest = opts?.onPairingRequest
+    this.onPairingResolved = opts?.onPairingResolved
     this.dataDir = opts?.dataDir
     this.fallbackPorts = opts?.fallbackPorts
 
@@ -149,6 +175,92 @@ export class BrowserAdapter {
     return Boolean(this.extSocket && this.extSocket.readyState === 1)
   }
 
+  listPendingPairings(): BrowserPairingRequest[] {
+    return Array.from(this.pendingPairings.values()).map((entry) => entry.request)
+  }
+
+  respondToPairing(requestId: string, approved: boolean): boolean {
+    const entry = this.pendingPairings.get(requestId)
+    if (!entry) return false
+    this.pendingPairings.delete(requestId)
+    clearTimeout(entry.timer)
+    try {
+      if (entry.socket.readyState === 1) {
+        if (approved && this.relayPort !== null) {
+          entry.socket.send(
+            JSON.stringify({
+              type: 'pair_approved',
+              requestId,
+              port: this.relayPort,
+              token: this.pairingToken,
+            }),
+          )
+        } else {
+          entry.socket.send(JSON.stringify({ type: 'pair_denied', requestId }))
+        }
+      }
+      entry.socket.close(1000, approved ? 'Pairing approved' : 'Pairing denied')
+    } catch {
+      // ignore close errors
+    }
+    this.onPairingResolved?.(requestId)
+    return true
+  }
+
+  private handlePairConnection(socket: WebSocket, req: IncomingMessage): void {
+    for (const [oldId, oldEntry] of this.pendingPairings.entries()) {
+      this.pendingPairings.delete(oldId)
+      clearTimeout(oldEntry.timer)
+      try {
+        if (oldEntry.socket.readyState === 1) {
+          oldEntry.socket.send(JSON.stringify({ type: 'pair_denied', requestId: oldId }))
+        }
+        oldEntry.socket.close(4002, 'Superseded by newer pairing request')
+      } catch {
+        // ignore
+      }
+      this.onPairingResolved?.(oldId)
+    }
+
+    const requestId = `bpair-${crypto.randomBytes(6).toString('hex')}`
+    const code = generatePairingCode()
+    const origin =
+      typeof req.headers.origin === 'string' && req.headers.origin.trim()
+        ? req.headers.origin.trim()
+        : 'browser-extension'
+    const expiresAt = new Date(Date.now() + PAIRING_REQUEST_TIMEOUT_MS).toISOString()
+    const request: BrowserPairingRequest = { requestId, code, origin, expiresAt }
+
+    const timer = setTimeout(() => {
+      const active = this.pendingPairings.get(requestId)
+      if (!active) return
+      this.pendingPairings.delete(requestId)
+      try {
+        if (active.socket.readyState === 1) {
+          active.socket.send(JSON.stringify({ type: 'pair_timeout', requestId }))
+        }
+        active.socket.close(4408, 'Pairing request timed out')
+      } catch {
+        // ignore
+      }
+      this.onPairingResolved?.(requestId)
+    }, PAIRING_REQUEST_TIMEOUT_MS)
+
+    this.pendingPairings.set(requestId, { request, socket, timer })
+    if (socket.readyState === 1) {
+      socket.send(JSON.stringify({ type: 'pair_pending', requestId, code, expiresAt }))
+    }
+    this.onPairingRequest?.(request)
+
+    socket.on('close', () => {
+      const active = this.pendingPairings.get(requestId)
+      if (!active) return
+      this.pendingPairings.delete(requestId)
+      clearTimeout(active.timer)
+      this.onPairingResolved?.(requestId)
+    })
+  }
+
   private attachSocketHandlers(wss: WebSocketServer): void {
     wss.on('connection', (socket: WebSocket, req: IncomingMessage) => {
       socket.on('error', () => {
@@ -160,6 +272,10 @@ export class BrowserAdapter {
         reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1')
       } catch {
         socket.close(1008, 'Invalid request URL')
+        return
+      }
+      if (reqUrl.pathname === '/pair') {
+        this.handlePairConnection(socket, req)
         return
       }
       const token = reqUrl.searchParams.get('token') ?? ''
@@ -262,7 +378,7 @@ export class BrowserAdapter {
           }
           try {
             const parsed = new URL(info.req.url ?? '/', 'http://127.0.0.1')
-            if (parsed.pathname !== '/relay') {
+            if (parsed.pathname !== '/relay' && parsed.pathname !== '/pair') {
               done(false, 404, 'Not found')
               return
             }
@@ -472,6 +588,15 @@ export class BrowserAdapter {
   }
 
   async close(): Promise<void> {
+    for (const [reqId, entry] of this.pendingPairings.entries()) {
+      this.pendingPairings.delete(reqId)
+      clearTimeout(entry.timer)
+      try {
+        entry.socket.close(1001, 'Desktop shutting down')
+      } catch {
+        // ignore
+      }
+    }
     await this.disconnectAll()
     if (this.extSocket) {
       try {

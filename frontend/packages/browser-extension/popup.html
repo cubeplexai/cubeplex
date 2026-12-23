@@ -181,6 +181,42 @@
         color: #525252;
         min-height: 14px;
       }
+      .pair-code-box {
+        display: none;
+        margin-top: 6px;
+        padding: 8px 10px;
+        border-radius: 6px;
+        border: 1px solid #bfdbfe;
+        background: #eff6ff;
+        text-align: center;
+      }
+      .pair-code-box.visible {
+        display: block;
+      }
+      .pair-code-hint {
+        font-size: 11px;
+        color: #1e40af;
+        margin-bottom: 4px;
+      }
+      .pair-code-value {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 18px;
+        font-weight: 700;
+        letter-spacing: 2px;
+        color: #1d4ed8;
+      }
+      details.manual-pair {
+        margin-top: 8px;
+      }
+      details.manual-pair summary {
+        cursor: pointer;
+        font-size: 11px;
+        color: #737373;
+        user-select: none;
+      }
+      details.manual-pair .manual-body {
+        margin-top: 6px;
+      }
     </style>
   </head>
   <body>
@@ -194,18 +230,28 @@
 
     <div class="section">
       <div class="section-title">Desktop Pairing</div>
-      <button id="auto-detect">Auto-Detect Desktop</button>
-      <input
-        id="pairing-uri"
-        type="text"
-        placeholder="Paste cubeplex-pair:// link or JSON"
-        autocomplete="off"
-      />
-      <div class="row">
-        <input id="port" type="number" placeholder="17832" value="17832" />
-        <input id="token" type="password" placeholder="Pairing token" />
+      <button id="quick-pair" class="primary">Connect to CubePlex Desktop</button>
+      <div id="pair-code-box" class="pair-code-box">
+        <div class="pair-code-hint">Approve in CubePlex Desktop · Code:</div>
+        <div id="pair-code-value" class="pair-code-value"></div>
       </div>
-      <button id="pair" class="primary">Connect to Desktop</button>
+      <details class="manual-pair">
+        <summary>Manual pairing (port &amp; token)</summary>
+        <div class="manual-body">
+          <button id="auto-detect">Auto-Detect Desktop</button>
+          <input
+            id="pairing-uri"
+            type="text"
+            placeholder="Paste cubeplex-pair:// link or JSON"
+            autocomplete="off"
+          />
+          <div class="row">
+            <input id="port" type="number" placeholder="17832" value="17832" />
+            <input id="token" type="password" placeholder="Pairing token" />
+          </div>
+          <button id="pair">Connect Manually</button>
+        </div>
+      </details>
     </div>
 
     <div class="section">

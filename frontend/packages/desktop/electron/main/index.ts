@@ -36,6 +36,7 @@ import { DesktopUpdateManager } from './updater'
 import { WindowStateStore } from './windowState'
 import { BrowserAdapter } from '../bridge/browserAdapter'
 import { CheckpointManager } from '../bridge/checkpointManager'
+import { openBrowserExtensionsPage, syncBundledExtensionDir } from '../bridge/extensionBundle'
 import { FsRunner } from '../bridge/fsRunner'
 import { GuiAutomationAdapter } from '../bridge/guiAdapter'
 import { LocalFileIndex } from '../bridge/localFileIndex'
@@ -432,12 +433,20 @@ async function bootstrap(): Promise<void> {
   let bridgeClient: BridgeWsClient | null = null
 
   const relayCipher = createSafeStorageCipher()
+  const bundledExtensionDir = syncBundledExtensionDir(dataDir)
   const browserAdapter = new BrowserAdapter(policy, {
     dataDir,
     cipher: relayCipher.isAvailable?.() ? relayCipher : undefined,
     onStateChanged: () => {
       bridgeClient?.sendCapabilitiesUpdate()
       emitBridgeState()
+    },
+    onPairingRequest: (req) => {
+      showOrCreateWindow()
+      sendOrQueueToWindow('cubeplex:bridge:browser-pair-request', req)
+    },
+    onPairingResolved: (requestId) => {
+      sendToWindow('cubeplex:bridge:browser-pair-resolved', requestId)
     },
   })
   void browserAdapter.startRelay().catch((err: unknown) => {
@@ -638,6 +647,26 @@ async function bootstrap(): Promise<void> {
   ipcMain.handle('cubeplex:bridge:browser-disconnect-all', async () => {
     await browserAdapter.disconnectAll()
   })
+  ipcMain.handle('cubeplex:bridge:browser-reveal-extension', () => {
+    const dir = bundledExtensionDir ?? syncBundledExtensionDir(dataDir)
+    if (!dir) return { ok: false, path: null }
+    shell.showItemInFolder(dir)
+    return { ok: true, path: dir }
+  })
+  ipcMain.handle(
+    'cubeplex:bridge:browser-open-extensions-page',
+    (_ev, browser?: 'chrome' | 'edge' | 'arc') => openBrowserExtensionsPage(browser),
+  )
+  ipcMain.handle('cubeplex:bridge:browser-get-pending-pairings', () =>
+    browserAdapter.listPendingPairings(),
+  )
+  ipcMain.handle(
+    'cubeplex:bridge:browser-respond-pairing',
+    (_ev, requestId: string, approved: boolean) => {
+      if (typeof requestId !== 'string' || !requestId) return false
+      return browserAdapter.respondToPairing(requestId, Boolean(approved))
+    },
+  )
   ipcMain.handle('cubeplex:bridge:set-gui-enabled', (_ev, enabled: boolean) => {
     guiAdapter.setEnabled(Boolean(enabled))
   })

@@ -5,7 +5,8 @@ import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import WebSocket from 'ws'
 import { afterEach, describe, expect, it } from 'vitest'
-import { BrowserAdapter } from '../electron/bridge/browserAdapter'
+import { BrowserAdapter, type BrowserPairingRequest } from '../electron/bridge/browserAdapter'
+import { syncBundledExtensionDir } from '../electron/bridge/extensionBundle'
 import { PolicyEngine } from '../electron/bridge/policyEngine'
 import {
   DEFAULT_RELAY_PORT,
@@ -251,5 +252,94 @@ describe('relayDiscovery & zero-config BrowserAdapter', () => {
     })
     expect(skipped.status).toBe('skipped')
     expect(fs.existsSync(skipOutDir)).toBe(true)
+  })
+
+  it('supports interactive /pair handshake for approve and deny flows', async () => {
+    const dataDir = makeTempDir()
+    const policy = new PolicyEngine()
+    const requests: BrowserPairingRequest[] = []
+    const resolved: string[] = []
+    const adapter = new BrowserAdapter(policy, {
+      dataDir,
+      preferredPort: 0,
+      onPairingRequest: (req) => requests.push(req),
+      onPairingResolved: (id) => resolved.push(id),
+    })
+    activeAdapters.push(adapter)
+    const port = await adapter.startRelay()
+    const snap = adapter.getSnapshot()
+
+    const openPairSocket = () =>
+      new WebSocket(`ws://127.0.0.1:${port}/pair`, {
+        headers: { Origin: 'chrome-extension://abcdefghijklmnop' },
+      })
+
+    // 1. Approve flow
+    const approveWs = openPairSocket()
+    const approveMessages: Array<Record<string, unknown>> = []
+    await new Promise<void>((resolve, reject) => {
+      approveWs.on('error', reject)
+      approveWs.on('message', (raw) => {
+        try {
+          const msg = JSON.parse(raw.toString('utf-8')) as Record<string, unknown>
+          approveMessages.push(msg)
+          if (msg.type === 'pair_pending') {
+            expect(String(msg.code)).toMatch(/^\d{3}-\d{3}$/)
+            expect(requests).toHaveLength(1)
+            expect(adapter.listPendingPairings()).toHaveLength(1)
+            expect(adapter.respondToPairing(String(msg.requestId), true)).toBe(true)
+          } else if (msg.type === 'pair_approved') {
+            resolve()
+          }
+        } catch (err) {
+          reject(err)
+        }
+      })
+    })
+    const approvedMsg = approveMessages.find((m) => m.type === 'pair_approved')
+    expect(approvedMsg?.port).toBe(port)
+    expect(approvedMsg?.token).toBe(snap.pairingToken)
+    expect(adapter.listPendingPairings()).toHaveLength(0)
+    expect(resolved).toHaveLength(1)
+    approveWs.close()
+
+    // 2. Deny flow
+    const denyWs = openPairSocket()
+    const denyMessages: Array<Record<string, unknown>> = []
+    await new Promise<void>((resolve, reject) => {
+      denyWs.on('error', reject)
+      denyWs.on('message', (raw) => {
+        try {
+          const msg = JSON.parse(raw.toString('utf-8')) as Record<string, unknown>
+          denyMessages.push(msg)
+          if (msg.type === 'pair_pending') {
+            expect(adapter.respondToPairing(String(msg.requestId), false)).toBe(true)
+          } else if (msg.type === 'pair_denied') {
+            resolve()
+          }
+        } catch (err) {
+          reject(err)
+        }
+      })
+    })
+    expect(denyMessages.some((m) => m.type === 'pair_denied')).toBe(true)
+    expect(resolved).toHaveLength(2)
+    denyWs.close()
+  })
+
+  it('syncs bundled browser extension files to stable userData directory', () => {
+    const sourceDir = makeTempDir()
+    const dataDir = makeTempDir()
+    fs.writeFileSync(path.join(sourceDir, 'manifest.json'), '{"manifest_version":3}', 'utf-8')
+    fs.writeFileSync(path.join(sourceDir, 'background.js'), '// bg', 'utf-8')
+    fs.writeFileSync(path.join(sourceDir, 'popup.html'), '<html></html>', 'utf-8')
+    fs.writeFileSync(path.join(sourceDir, 'popup.js'), '// popup', 'utf-8')
+
+    const dest = syncBundledExtensionDir(dataDir, { sourceDir })
+    expect(dest).toBe(path.join(dataDir, 'browser-extension'))
+    expect(fs.existsSync(path.join(dest!, 'manifest.json'))).toBe(true)
+    expect(fs.existsSync(path.join(dest!, 'background.js'))).toBe(true)
+    expect(fs.existsSync(path.join(dest!, 'popup.html'))).toBe(true)
+    expect(fs.existsSync(path.join(dest!, 'popup.js'))).toBe(true)
   })
 })

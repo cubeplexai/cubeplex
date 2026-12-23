@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Check,
   Copy,
+  ExternalLink,
   FolderOpen,
   FolderPlus,
   Globe,
@@ -511,53 +512,111 @@ export function RightPanel({
                         : te(locale, 'relayWaiting')}
                     </span>
                   </div>
-                  <div className="font-mono text-[11px] text-muted-foreground">
-                    {te(locale, 'relayPort')}:{' '}
-                    {bridgeState.browser.relayPort ?? te(locale, 'relayStarting')}
-                  </div>
-                  <div className="truncate font-mono text-[10px] text-muted-foreground">
-                    {te(locale, 'relayToken')}: {bridgeState.browser.pairingToken}
-                  </div>
-                  {bridgeState.browser.pairingUri && (
-                    <div className="flex items-center gap-1.5 pt-1">
-                      <div
-                        title={bridgeState.browser.pairingUri}
-                        className="min-w-0 flex-1 truncate rounded border border-border bg-muted/40 px-2 py-1 font-mono text-[10px] text-muted-foreground"
-                      >
-                        {bridgeState.browser.pairingUri}
+
+                  {!bridgeState.browser.connected && (
+                    <div className="space-y-2 rounded-md border border-border bg-muted/30 p-2.5">
+                      <div className="font-medium text-foreground">
+                        {locale === 'zh' ? '2 步快速连接浏览器' : '2-Step Quick Setup'}
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const uri = bridgeState.browser.pairingUri
-                          if (!uri || !navigator.clipboard) return
-                          void navigator.clipboard
-                            .writeText(uri)
-                            .then(() => {
-                              setCopiedPairingUri(true)
-                              setTimeout(() => setCopiedPairingUri(false), 1800)
-                            })
-                            .catch(() => {})
-                        }}
-                        className="inline-flex shrink-0 items-center gap-1 rounded border border-border px-2 py-1 text-[10px] font-medium text-foreground hover:bg-muted"
-                      >
-                        {copiedPairingUri ? (
-                          <Check className="size-3 text-emerald-500" />
-                        ) : (
-                          <Copy className="size-3" />
-                        )}
-                        <span>
-                          {copiedPairingUri
-                            ? locale === 'zh'
-                              ? '已复制'
-                              : 'Copied'
-                            : locale === 'zh'
-                              ? '复制配对链接'
-                              : 'Copy URI'}
-                        </span>
-                      </button>
+                      <ol className="list-decimal space-y-1.5 pl-4 text-[11px] leading-relaxed text-muted-foreground">
+                        <li>
+                          {locale === 'zh'
+                            ? '打开浏览器扩展页，开启「开发者模式」，将扩展文件夹拖入窗口即可安装：'
+                            : 'Open your browser extensions page, enable Developer mode, and drag the extension folder into it:'}
+                          <div className="mt-1.5 flex flex-wrap gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void window.cubeplexDesktop?.bridge
+                                  ?.openBrowserExtensionsPage?.()
+                                  .catch(() => {})
+                              }
+                              className="inline-flex items-center gap-1 rounded border border-border bg-background px-2 py-1 text-[11px] font-medium text-foreground hover:bg-muted"
+                            >
+                              <ExternalLink className="size-3" />
+                              <span>
+                                {locale === 'zh' ? '打开 Chrome 扩展页' : 'Open Extensions Page'}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void window.cubeplexDesktop?.bridge
+                                  ?.revealExtensionFolder?.()
+                                  .catch(() => {})
+                              }
+                              className="inline-flex items-center gap-1 rounded border border-border bg-background px-2 py-1 text-[11px] font-medium text-foreground hover:bg-muted"
+                            >
+                              <FolderOpen className="size-3" />
+                              <span>
+                                {locale === 'zh' ? '显示扩展文件夹' : 'Reveal Extension Folder'}
+                              </span>
+                            </button>
+                          </div>
+                        </li>
+                        <li>
+                          {locale === 'zh'
+                            ? '点击浏览器工具栏中的 CubePlex 扩展图标 → 点击「Connect to CubePlex Desktop」，在桌面端弹窗点「允许」即完成免密配对。'
+                            : 'Click the CubePlex extension icon → click "Connect to CubePlex Desktop", then click Allow in the popup here (no copy-paste needed).'}
+                        </li>
+                      </ol>
                     </div>
                   )}
+
+                  <details className="pt-0.5">
+                    <summary className="cursor-pointer select-none text-[11px] text-muted-foreground hover:text-foreground">
+                      {locale === 'zh' ? '手动配对信息（端口 / Token）' : 'Manual pairing details'}
+                    </summary>
+                    <div className="mt-1.5 space-y-1">
+                      <div className="font-mono text-[11px] text-muted-foreground">
+                        {te(locale, 'relayPort')}:{' '}
+                        {bridgeState.browser.relayPort ?? te(locale, 'relayStarting')}
+                      </div>
+                      <div className="truncate font-mono text-[10px] text-muted-foreground">
+                        {te(locale, 'relayToken')}: {bridgeState.browser.pairingToken}
+                      </div>
+                      {bridgeState.browser.pairingUri && (
+                        <div className="flex items-center gap-1.5 pt-1">
+                          <div
+                            title={bridgeState.browser.pairingUri}
+                            className="min-w-0 flex-1 truncate rounded border border-border bg-muted/40 px-2 py-1 font-mono text-[10px] text-muted-foreground"
+                          >
+                            {bridgeState.browser.pairingUri}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const uri = bridgeState.browser.pairingUri
+                              if (!uri || !navigator.clipboard) return
+                              void navigator.clipboard
+                                .writeText(uri)
+                                .then(() => {
+                                  setCopiedPairingUri(true)
+                                  setTimeout(() => setCopiedPairingUri(false), 1800)
+                                })
+                                .catch(() => {})
+                            }}
+                            className="inline-flex shrink-0 items-center gap-1 rounded border border-border px-2 py-1 text-[10px] font-medium text-foreground hover:bg-muted"
+                          >
+                            {copiedPairingUri ? (
+                              <Check className="size-3 text-emerald-500" />
+                            ) : (
+                              <Copy className="size-3" />
+                            )}
+                            <span>
+                              {copiedPairingUri
+                                ? locale === 'zh'
+                                  ? '已复制'
+                                  : 'Copied'
+                                : locale === 'zh'
+                                  ? '复制配对链接'
+                                  : 'Copy URI'}
+                            </span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </details>
                   {bridgeState.browser.authorizedTabs.length > 0 && (
                     <button
                       type="button"
