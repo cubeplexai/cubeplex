@@ -949,8 +949,11 @@ export function App() {
   }, [apiClient, auth?.authenticated, activeWorkspaceId, syncSidebarFromServer])
 
   // Desktop keyboard shortcuts: Cmd/Ctrl+N (new chat), Cmd/Ctrl+K (search), Cmd/Ctrl+, (settings), Cmd/Ctrl+B (sidebar).
-  const newChatRef = useRef<() => void>(() => {})
-  const quickEntrySendRef = useRef<(payload: QuickEntrySubmitEvent) => void>(() => {})
+  const newChatRef = useRef<() => Promise<void>>(async () => {})
+  const quickEntrySendRef = useRef<(payload: QuickEntrySubmitEvent) => Promise<void>>(
+    async () => {},
+  )
+  const quickEntryInFlightRef = useRef(false)
   const pendingQuickEntryRef = useRef<QuickEntrySubmitEvent[]>([])
   const pendingNewChatRef = useRef(false)
   const mentionSeqRef = useRef(0)
@@ -1048,20 +1051,25 @@ export function App() {
   }, [bridge.app])
 
   useEffect(() => {
-    const ready = Boolean(apiClient && activeWorkspaceId)
+    activeWorkspaceIdRef.current = activeWorkspaceId
+    const ready = Boolean(
+      apiClient && auth?.authenticated && auth.profileId === activeProfileKey && activeWorkspaceId,
+    )
     isWorkspaceReadyRef.current = ready
     if (!ready) return
-    if (pendingNewChatRef.current) {
-      pendingNewChatRef.current = false
-      newChatRef.current()
-    }
-    if (pendingQuickEntryRef.current.length > 0) {
-      const queued = pendingQuickEntryRef.current.splice(0)
-      for (const payload of queued) {
-        quickEntrySendRef.current(payload)
+    const runNewChat = pendingNewChatRef.current
+    const queued = pendingQuickEntryRef.current.splice(0)
+    pendingNewChatRef.current = false
+    if (!runNewChat && queued.length === 0) return
+    void (async () => {
+      if (runNewChat && (queued.length === 0 || activeConvIdRef.current !== null)) {
+        await newChatRef.current()
       }
-    }
-  }, [apiClient, activeWorkspaceId])
+      for (const payload of queued) {
+        await quickEntrySendRef.current(payload)
+      }
+    })()
+  }, [apiClient, auth?.authenticated, auth?.profileId, activeProfileKey, activeWorkspaceId])
 
   const handleNewChat = async () => {
     if (!apiClient || !activeWorkspaceId) return
@@ -1083,8 +1091,8 @@ export function App() {
       }
     }
   }
-  newChatRef.current = () => {
-    void handleNewChat()
+  newChatRef.current = async () => {
+    await handleNewChat()
   }
 
   const handleNewTopicChat = async (topicId: string) => {
@@ -1929,51 +1937,69 @@ export function App() {
     }
   }, [bridge.settings, settings.onboardingCompleted])
 
-  quickEntrySendRef.current = (payload: QuickEntrySubmitEvent) => {
+  quickEntrySendRef.current = async (payload: QuickEntrySubmitEvent) => {
     const text = payload.prompt.trim()
     if (!text) return
     if (!payload.screenThumbnailDataUrl || !apiClient || !activeWorkspaceId) {
-      void handleSend(text)
+      await handleSend(text)
       return
     }
-    if (sendingRef.current || pendingHitl) return
+    if (sendingRef.current || pendingHitl || quickEntryInFlightRef.current) return
+    quickEntryInFlightRef.current = true
+    const targetWsId = activeWorkspaceId
+    const initialConvId = activeConvIdRef.current ?? activeConversationId
     const dataUrl = payload.screenThumbnailDataUrl
-    void (async () => {
-      try {
-        const match = /^data:([^;,]+);base64,(.+)$/.exec(dataUrl)
-        if (!match) {
-          await handleSend(text)
+    try {
+      const match = /^data:([^;,]+);base64,(.+)$/.exec(dataUrl)
+      if (!match) {
+        await handleSend(text)
+        return
+      }
+      const mime = match[1] || 'image/png'
+      const binary = atob(match[2])
+      const bytes = new Uint8Array(binary.length)
+      for (let i = 0; i < binary.length; i += 1) {
+        bytes[i] = binary.charCodeAt(i)
+      }
+      const file = new File([bytes], 'quick-entry-screen.png', { type: mime })
+      let convId = initialConvId
+      if (!convId && draftCreatePromiseRef.current) {
+        convId = (await draftCreatePromiseRef.current) ?? activeConvIdRef.current
+      }
+      if (activeWorkspaceIdRef.current !== targetWsId) return
+      if (!convId) {
+        const created = await createConversation(apiClient, '')
+        if (
+          activeWorkspaceIdRef.current !== targetWsId ||
+          activeConvIdRef.current !== initialConvId
+        ) {
           return
         }
-        const mime = match[1] || 'image/png'
-        const binary = atob(match[2])
-        const bytes = new Uint8Array(binary.length)
-        for (let i = 0; i < binary.length; i += 1) {
-          bytes[i] = binary.charCodeAt(i)
-        }
-        const file = new File([bytes], 'quick-entry-screen.png', { type: mime })
-        let convId = activeConvIdRef.current ?? activeConversationId
-        if (!convId && draftCreatePromiseRef.current) {
-          convId = (await draftCreatePromiseRef.current) ?? activeConvIdRef.current
-        }
-        if (!convId) {
-          const created = await createConversation(apiClient, '')
-          skipBootstrapForConvRef.current = created.id
-          activeConvIdRef.current = created.id
-          setConversations((prev) => [created, ...prev])
-          setActiveConversationId(created.id)
-          convId = created.id
-        }
-        const dto = await uploadAttachment(apiClient, convId, file)
-        if (activeConvIdRef.current !== convId) {
-          void deleteAttachment(apiClient, convId, dto.id).catch(() => {})
-          return
-        }
-        await handleSend(text, [dto])
-      } catch {
+        skipBootstrapForConvRef.current = created.id
+        activeConvIdRef.current = created.id
+        setConversations((prev) => [created, ...prev])
+        setActiveConversationId(created.id)
+        convId = created.id
+      }
+      const dto = await uploadAttachment(apiClient, convId, file)
+      if (activeWorkspaceIdRef.current !== targetWsId || activeConvIdRef.current !== convId) {
+        void deleteAttachment(apiClient, convId, dto.id).catch(() => {})
+        return
+      }
+      const sent = await handleSend(text, [dto])
+      if (!sent) {
+        void deleteAttachment(apiClient, convId, dto.id).catch(() => {})
+      }
+    } catch {
+      if (
+        activeWorkspaceIdRef.current === targetWsId &&
+        (activeConvIdRef.current ?? activeConversationId) === initialConvId
+      ) {
         await handleSend(text)
       }
-    })()
+    } finally {
+      quickEntryInFlightRef.current = false
+    }
   }
 
   const activeConv = useMemo(() => {
