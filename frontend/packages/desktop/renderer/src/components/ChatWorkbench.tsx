@@ -1316,15 +1316,15 @@ export function ChatWorkbench({
               />
 
               {/* Per-turn Execution Target Switcher (Desktop-specific) */}
-              <div className="inline-flex h-7 items-center rounded-md border border-border bg-muted/80 p-0.5 text-xs">
+              <div className="inline-flex h-7 items-center overflow-hidden rounded-md border border-border bg-muted/60 text-xs">
                 <button
                   type="button"
                   aria-pressed={executionTarget === 'cloud_sandbox'}
                   onClick={() => onChangeExecutionTarget('cloud_sandbox')}
-                  className={`inline-flex h-full items-center gap-1 rounded-[5px] px-2.5 transition-colors ${
+                  className={`inline-flex h-full items-center gap-1 px-2.5 transition-colors ${
                     executionTarget === 'cloud_sandbox'
-                      ? 'bg-foreground font-medium text-background shadow-xs'
-                      : 'text-muted-foreground hover:text-foreground'
+                      ? 'bg-foreground font-medium text-background'
+                      : 'text-muted-foreground hover:bg-muted hover:text-foreground'
                   }`}
                 >
                   <Cloud className="size-3" />
@@ -1340,10 +1340,10 @@ export function ChatWorkbench({
                       ? te(locale, 'localBridgeTooltipReady')
                       : te(locale, 'localBridgeTooltipUnpaired')
                   }
-                  className={`inline-flex h-full items-center gap-1 rounded-[5px] px-2.5 transition-colors disabled:opacity-40 ${
+                  className={`inline-flex h-full items-center gap-1 px-2.5 transition-colors disabled:opacity-40 ${
                     executionTarget === 'desktop_device'
-                      ? 'bg-foreground font-medium text-background shadow-xs'
-                      : 'text-muted-foreground hover:text-foreground'
+                      ? 'bg-foreground font-medium text-background'
+                      : 'text-muted-foreground hover:bg-muted hover:text-foreground'
                   }`}
                 >
                   <Laptop className="size-3" />
