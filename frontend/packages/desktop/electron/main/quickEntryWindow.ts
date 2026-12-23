@@ -1,3 +1,4 @@
+import { pathToFileURL } from 'node:url'
 import type { BrowserWindow, BrowserWindowConstructorOptions, Rectangle } from 'electron'
 import type { LocalFileIndex } from '../bridge/localFileIndex'
 
@@ -309,8 +310,8 @@ export class QuickEntryWindowController {
         if (this.devServerUrl) {
           allowed = parsed.origin === new URL(this.devServerUrl).origin
         } else if (this.distIndexPath) {
-          const clean = targetUrl.split('#')[0].split('?')[0]
-          allowed = clean === `file://${this.distIndexPath}` || parsed.protocol === 'file:'
+          const clean = parsed.href.split('#')[0].split('?')[0]
+          allowed = clean === pathToFileURL(this.distIndexPath).href
         }
       } catch {
         allowed = false

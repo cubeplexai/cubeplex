@@ -81,8 +81,8 @@ const UNSAFE_DOUBLE_QUOTED_SHELL_CHARS = new Set([
   '(',
   ')',
 ])
-// PowerShell treats Unicode curly quotes and en/em dashes as syntax tokens.
-const UNSAFE_UNICODE_SHELL_CHARS_RE = /[\u2018-\u201f\u2013\u2014]/
+// PowerShell treats Unicode curly quotes and en/em/horizontal dashes as syntax tokens.
+const UNSAFE_UNICODE_SHELL_CHARS_RE = /[\u2018-\u201f\u2013-\u2015]/
 
 const BLOCKED_SHELL_SUGGESTION_BINARIES = new Set([
   'sh',

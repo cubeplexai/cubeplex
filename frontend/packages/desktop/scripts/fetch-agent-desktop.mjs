@@ -34,6 +34,7 @@ export function parseArgs(argv) {
     repo: process.env.AGENT_DESKTOP_REPO || DEFAULT_REPO,
     url: process.env.AGENT_DESKTOP_URL || '',
     source: process.env.AGENT_DESKTOP_BIN || '',
+    sha256: process.env.AGENT_DESKTOP_SHA256 || '',
     outDir: DEFAULT_OUT_DIR,
     skipIfMissing: false,
     force: false,
@@ -57,6 +58,8 @@ export function parseArgs(argv) {
       args.url = argv[++i]
     } else if (token === '--source' && argv[i + 1]) {
       args.source = argv[++i]
+    } else if (token === '--sha256' && argv[i + 1]) {
+      args.sha256 = argv[++i]
     } else if (token === '--out-dir' && argv[i + 1]) {
       args.outDir = path.resolve(argv[++i])
     }

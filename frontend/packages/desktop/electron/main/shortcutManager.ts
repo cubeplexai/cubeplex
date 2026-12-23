@@ -183,6 +183,7 @@ export class GlobalShortcutManager {
           }
         }
         // Roll back to previous working shortcut for this key if available and non-conflicting.
+        let rolledBack = false
         const fallback = previousRegistered[key]
         if (fallback) {
           const otherKey: keyof DesktopShortcuts =
@@ -193,11 +194,16 @@ export class GlobalShortcutManager {
               if (this.api.register(fallback, this.handlers[key])) {
                 this.registered[key] = fallback
                 this.current[key] = fallback
+                rolledBack = true
               }
             } catch {
               // Best-effort rollback.
             }
           }
+        }
+        if (!rolledBack) {
+          delete this.registered[key]
+          this.current[key] = ''
         }
       }
     } else {

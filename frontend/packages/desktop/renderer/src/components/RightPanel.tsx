@@ -116,15 +116,18 @@ export function RightPanel({
   useEffect(() => {
     if (executionTarget !== 'desktop_device' || !window.cubeplexDesktop?.checkpoints) return
     let active = true
+    const normalizePathKey = (raw: string): string => {
+      let s = raw.replace(/\\/g, '/')
+      if (platform === 'macos') {
+        s = s.replace(/^\/private\/(var|tmp|etc)\//i, '/$1/')
+      }
+      return platform === 'macos' || platform === 'windows' ? s.toLowerCase() : s
+    }
     void window.cubeplexDesktop.checkpoints
       .list()
       .then((list) => {
         if (!active) return
-        const caseInsensitive = platform === 'macos' || platform === 'windows'
-        const set = new Set<string>(
-          list.map((cp) => (caseInsensitive ? cp.path.toLowerCase() : cp.path)),
-        )
-        setCheckpointPaths(set)
+        setCheckpointPaths(new Set<string>(list.map((cp) => normalizePathKey(cp.path))))
       })
       .catch(() => {})
     return () => {
@@ -528,10 +531,13 @@ export function RightPanel({
                         onClick={() => {
                           const uri = bridgeState.browser.pairingUri
                           if (!uri || !navigator.clipboard) return
-                          void navigator.clipboard.writeText(uri).then(() => {
-                            setCopiedPairingUri(true)
-                            setTimeout(() => setCopiedPairingUri(false), 1800)
-                          })
+                          void navigator.clipboard
+                            .writeText(uri)
+                            .then(() => {
+                              setCopiedPairingUri(true)
+                              setTimeout(() => setCopiedPairingUri(false), 1800)
+                            })
+                            .catch(() => {})
                         }}
                         className="inline-flex shrink-0 items-center gap-1 rounded border border-border px-2 py-1 text-[10px] font-medium text-foreground hover:bg-muted"
                       >
@@ -605,6 +611,7 @@ export function RightPanel({
             ) : (
               <>
                 <LocalTaskChangesPanel
+                  key={conversationId ?? 'none'}
                   changes={taskFileChanges}
                   fallbackPaths={bridgeState.changedFiles.map((f) => f.path)}
                   availableCheckpointPaths={checkpointPaths}

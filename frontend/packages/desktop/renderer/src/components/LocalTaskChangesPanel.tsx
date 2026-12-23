@@ -316,11 +316,15 @@ export function LocalTaskChangesPanel({
                   {onRevertFile &&
                     !isReverted &&
                     (!availableCheckpointPaths ||
-                      availableCheckpointPaths.has(
-                        platform === 'macos' || platform === 'windows'
-                          ? item.path.toLowerCase()
-                          : item.path,
-                      )) && (
+                      (() => {
+                        let s = item.path.replace(/\\/g, '/')
+                        if (platform === 'macos') {
+                          s = s.replace(/^\/private\/(var|tmp|etc)\//i, '/$1/')
+                        }
+                        const key =
+                          platform === 'macos' || platform === 'windows' ? s.toLowerCase() : s
+                        return availableCheckpointPaths.has(key)
+                      })()) && (
                       <div className="ml-auto flex items-center gap-1">
                         {confirmingRevert ? (
                           <>
