@@ -265,10 +265,15 @@ export function Sidebar({
         <button
           type="button"
           onClick={onNewChat}
-          className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-muted"
+          className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-muted"
         >
-          <Plus className="size-3.5 text-muted-foreground" />
-          <span>{t(locale, 'newChat')}</span>
+          <span className="flex items-center gap-2">
+            <Plus className="size-3.5 text-muted-foreground" />
+            <span>{t(locale, 'newChat')}</span>
+          </span>
+          <span className="font-mono text-[10px] font-normal text-muted-foreground opacity-70">
+            {platform === 'windows' ? 'Ctrl+N' : '⌘N'}
+          </span>
         </button>
         {onOpenSearch && (
           <button
