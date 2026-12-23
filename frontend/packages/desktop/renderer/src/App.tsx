@@ -951,6 +951,10 @@ export function App() {
   // Desktop keyboard shortcuts: Cmd/Ctrl+N (new chat), Cmd/Ctrl+K (search), Cmd/Ctrl+, (settings), Cmd/Ctrl+B (sidebar).
   const newChatRef = useRef<() => void>(() => {})
   const quickEntrySendRef = useRef<(payload: QuickEntrySubmitEvent) => void>(() => {})
+  const pendingQuickEntryRef = useRef<QuickEntrySubmitEvent[]>([])
+  const pendingNewChatRef = useRef(false)
+  const mentionSeqRef = useRef(0)
+  const isWorkspaceReadyRef = useRef(false)
   const [externalMentionRef, setExternalMentionRef] = useState<{
     seq: number
     ref: { id: string; kind: 'file'; label: string; detail: string; value: string }
@@ -1018,14 +1022,21 @@ export function App() {
 
   useEffect(() => {
     const unsubNewChat = bridge.app?.onNewChat(() => {
-      newChatRef.current()
+      if (isWorkspaceReadyRef.current) {
+        newChatRef.current()
+      } else {
+        pendingNewChatRef.current = true
+      }
     })
     const unsubSettings = bridge.app?.onOpenSettings(() => {
       setSettingsOpen(true)
     })
     const unsubQuickEntry = bridge.app?.onQuickEntrySubmit?.((payload) => {
-      if (payload?.prompt?.trim()) {
+      if (!payload?.prompt?.trim()) return
+      if (isWorkspaceReadyRef.current) {
         quickEntrySendRef.current(payload)
+      } else {
+        pendingQuickEntryRef.current.push(payload)
       }
     })
     void bridge.app?.markRendererReady?.().catch(() => {})
@@ -1035,6 +1046,22 @@ export function App() {
       unsubQuickEntry?.()
     }
   }, [bridge.app])
+
+  useEffect(() => {
+    const ready = Boolean(apiClient && activeWorkspaceId)
+    isWorkspaceReadyRef.current = ready
+    if (!ready) return
+    if (pendingNewChatRef.current) {
+      pendingNewChatRef.current = false
+      newChatRef.current()
+    }
+    if (pendingQuickEntryRef.current.length > 0) {
+      const queued = pendingQuickEntryRef.current.splice(0)
+      for (const payload of queued) {
+        quickEntrySendRef.current(payload)
+      }
+    }
+  }, [apiClient, activeWorkspaceId])
 
   const handleNewChat = async () => {
     if (!apiClient || !activeWorkspaceId) return
@@ -1909,15 +1936,26 @@ export function App() {
       void handleSend(text)
       return
     }
+    if (sendingRef.current || pendingHitl) return
     const dataUrl = payload.screenThumbnailDataUrl
     void (async () => {
       try {
-        const res = await fetch(dataUrl)
-        const blob = await res.blob()
-        const file = new File([blob], 'quick-entry-screen.png', {
-          type: blob.type || 'image/png',
-        })
+        const match = /^data:([^;,]+);base64,(.+)$/.exec(dataUrl)
+        if (!match) {
+          await handleSend(text)
+          return
+        }
+        const mime = match[1] || 'image/png'
+        const binary = atob(match[2])
+        const bytes = new Uint8Array(binary.length)
+        for (let i = 0; i < binary.length; i += 1) {
+          bytes[i] = binary.charCodeAt(i)
+        }
+        const file = new File([bytes], 'quick-entry-screen.png', { type: mime })
         let convId = activeConvIdRef.current ?? activeConversationId
+        if (!convId && draftCreatePromiseRef.current) {
+          convId = (await draftCreatePromiseRef.current) ?? activeConvIdRef.current
+        }
         if (!convId) {
           const created = await createConversation(apiClient, '')
           skipBootstrapForConvRef.current = created.id
@@ -1927,6 +1965,10 @@ export function App() {
           convId = created.id
         }
         const dto = await uploadAttachment(apiClient, convId, file)
+        if (activeConvIdRef.current !== convId) {
+          void deleteAttachment(apiClient, convId, dto.id).catch(() => {})
+          return
+        }
         await handleSend(text, [dto])
       } catch {
         await handleSend(text)
@@ -2221,8 +2263,9 @@ export function App() {
             bridge.localFiles ? (filePath) => bridge.localFiles!.readPreview(filePath) : undefined
           }
           onMentionFile={(target) => {
+            mentionSeqRef.current += 1
             setExternalMentionRef({
-              seq: Date.now(),
+              seq: mentionSeqRef.current,
               ref: {
                 id: `file:${target.path}`,
                 kind: 'file',

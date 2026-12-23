@@ -110,8 +110,13 @@ export class CheckpointManager {
   private async saveIndex(): Promise<void> {
     await fs.mkdir(this.checkpointsDir, { recursive: true, mode: 0o700 })
     const tmpPath = `${this.indexPath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`
-    await fs.writeFile(tmpPath, JSON.stringify(this.checkpoints, null, 2), { mode: 0o600 })
-    await fs.rename(tmpPath, this.indexPath)
+    try {
+      await fs.writeFile(tmpPath, JSON.stringify(this.checkpoints, null, 2), { mode: 0o600 })
+      await fs.rename(tmpPath, this.indexPath)
+    } catch (err) {
+      await fs.rm(tmpPath, { force: true }).catch(() => {})
+      throw err
+    }
   }
 
   private async readBoundedRegularFile(filePath: string): Promise<Buffer | null> {

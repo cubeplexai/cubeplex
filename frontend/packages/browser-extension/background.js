@@ -529,23 +529,28 @@ function scheduleReconnect() {
 
 function connectRelay(port, token, opts = {}) {
   return new Promise((resolve) => {
+    const retryOnFailure = opts.retryOnFailure !== false
+    const prevPort = currentPort
+    const prevToken = currentToken
+    const prevSocket = socket
+
     clearReconnectTimer()
-    stopKeepalive()
-    manualDisconnect = false
-    currentPort = port
-    currentToken = token
-
-    if (socket) {
-      const prior = socket
-      socket = null
-      try {
-        prior.close()
-      } catch {
-        // ignore
+    if (retryOnFailure) {
+      stopKeepalive()
+      manualDisconnect = false
+      currentPort = port
+      currentToken = token
+      if (socket) {
+        const prior = socket
+        socket = null
+        try {
+          prior.close()
+        } catch {
+          // ignore
+        }
       }
+      setConnectionState(opts.isReconnect ? 'reconnecting' : 'connecting', '')
     }
-
-    setConnectionState(opts.isReconnect ? 'reconnecting' : 'connecting', '')
 
     let settled = false
     const finish = (ok, error) => {
@@ -555,22 +560,40 @@ function connectRelay(port, token, opts = {}) {
     }
 
     const ws = new WebSocket(`ws://127.0.0.1:${port}/relay?token=${encodeURIComponent(token)}`)
-    socket = ws
+    if (retryOnFailure) {
+      socket = ws
+    }
 
     ws.addEventListener('open', () => {
-      if (socket !== ws) return
-      reconnectAttempts = 0
-      setConnectionState('connected', '')
-      void broadcastTabs()
-      keepaliveTimer = setInterval(() => {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }))
-        }
-      }, 20_000)
+      if (retryOnFailure && socket !== ws) return
       setTimeout(() => {
-        if (socket === ws && ws.readyState === WebSocket.OPEN) {
-          finish(true)
+        if (ws.readyState !== WebSocket.OPEN) return
+        if (!retryOnFailure) {
+          // Promote verified manual pair socket and cleanly retire any previous socket.
+          stopKeepalive()
+          manualDisconnect = false
+          currentPort = port
+          currentToken = token
+          socket = ws
+          if (prevSocket && prevSocket !== ws) {
+            try {
+              prevSocket.close()
+            } catch {
+              // ignore
+            }
+          }
+        } else if (socket !== ws) {
+          return
         }
+        reconnectAttempts = 0
+        setConnectionState('connected', '')
+        void broadcastTabs()
+        keepaliveTimer = setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }))
+          }
+        }, 20_000)
+        finish(true)
       }, 150)
     })
 
@@ -584,6 +607,10 @@ function connectRelay(port, token, opts = {}) {
       const isAuthFailure = ev.code === 4401
       const reason = isAuthFailure ? 'Invalid pairing token' : `Relay closed (${ev.code})`
       if (!settled) {
+        if (!retryOnFailure) {
+          currentPort = prevPort
+          currentToken = prevToken
+        }
         finish(false, reason)
       }
       if (wasActive) {
@@ -597,6 +624,10 @@ function connectRelay(port, token, opts = {}) {
     })
 
     ws.addEventListener('error', () => {
+      if (!retryOnFailure && !settled) {
+        currentPort = prevPort
+        currentToken = prevToken
+      }
       finish(false, `Could not connect to 127.0.0.1:${port}`)
     })
 
@@ -810,7 +841,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       sendResponse({ ok: false, error: 'Invalid port or pairing token' })
       return false
     }
-    void connectRelay(port, token)
+    void connectRelay(port, token, { retryOnFailure: false })
       .then(async (res) => {
         if (res?.ok) {
           await chrome.storage.local.set({ port, token })
