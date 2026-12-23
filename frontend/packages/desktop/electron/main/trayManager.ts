@@ -138,6 +138,11 @@ export function buildTrayMenuTemplate(
 
   const items: MenuItemConstructorOptions[] = [
     {
+      id: 'app-header',
+      label: isZh ? 'CubePlex 桌面端' : 'CubePlex Desktop',
+      enabled: false,
+    },
+    {
       id: 'bridge-status',
       label: statusLabel,
       enabled: false,
@@ -194,13 +199,13 @@ export function buildTrayMenuTemplate(
     },
     {
       id: 'show-window',
-      label: isZh ? '显示窗口' : 'Show Window',
+      label: isZh ? '显示 CubePlex 窗口' : 'Show CubePlex',
       click: handlers.onShowWindow,
     },
     { type: 'separator' },
     {
       id: 'quit',
-      label: isZh ? '退出' : 'Quit',
+      label: isZh ? '退出 CubePlex' : 'Quit CubePlex',
       click: handlers.onQuit,
     },
   )
