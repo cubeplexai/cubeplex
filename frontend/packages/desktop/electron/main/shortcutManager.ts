@@ -296,6 +296,7 @@ export function buildApplicationMenuTemplate(opts: AppMenuOptions): MenuItemCons
           { type: 'separator' },
           {
             label: isZh ? '设置…' : 'Settings…',
+            accelerator: 'CommandOrControl+,',
             click: opts.onOpenSettings,
           },
           { type: 'separator' },
@@ -307,6 +308,7 @@ export function buildApplicationMenuTemplate(opts: AppMenuOptions): MenuItemCons
           { type: 'separator' },
           {
             label: isZh ? `退出 ${appName}` : `Quit ${appName}`,
+            accelerator: 'CommandOrControl+Q',
             click: opts.onQuit,
           },
         ],
@@ -316,6 +318,7 @@ export function buildApplicationMenuTemplate(opts: AppMenuOptions): MenuItemCons
         submenu: [
           {
             label: isZh ? '新对话' : 'New Chat',
+            accelerator: 'CommandOrControl+N',
             click: opts.onNewChat,
           },
           { type: 'separator' },
@@ -334,15 +337,18 @@ export function buildApplicationMenuTemplate(opts: AppMenuOptions): MenuItemCons
       submenu: [
         {
           label: isZh ? '新对话' : 'New Chat',
+          accelerator: 'CommandOrControl+N',
           click: opts.onNewChat,
         },
         {
           label: isZh ? '设置…' : 'Settings…',
+          accelerator: 'CommandOrControl+,',
           click: opts.onOpenSettings,
         },
         { type: 'separator' },
         {
           label: isZh ? '退出' : 'Quit',
+          accelerator: 'CommandOrControl+Q',
           click: opts.onQuit,
         },
       ],
