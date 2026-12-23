@@ -291,4 +291,21 @@ describe('PolicyEngine granular persistent allowlists', () => {
     expect(emitted).toBe(2)
     expect(listHandler(null)).toEqual([])
   })
+
+  it('rejects PowerShell Unicode smart-quote and double-quoted separator bypass payloads', () => {
+    const dataDir = makeTempDir('cubeplex-ps-bypass-')
+    const engine = new PolicyEngine({ dataDir, homeDir: makeTempDir('cubeplex-home-') })
+    engine.addAllowRule({ kind: 'shell_prefix', pattern: 'git status' })
+
+    // Unicode curly quotes (PowerShell treats them as string delimiters)
+    expect(engine.matchesShellAllowRule('git status \u2018"\u2019; calc; \u2018"\u2019')).toBe(
+      false,
+    )
+    expect(engine.matchesShellAllowRule('git status \u201chello\u201d')).toBe(false)
+    // Double-quoted separators/redirections
+    expect(engine.matchesShellAllowRule('git status "; calc; "')).toBe(false)
+    expect(engine.matchesShellAllowRule('git status "a | b"')).toBe(false)
+    // Normal safe args still match
+    expect(engine.matchesShellAllowRule('git status --short')).toBe(true)
+  })
 })

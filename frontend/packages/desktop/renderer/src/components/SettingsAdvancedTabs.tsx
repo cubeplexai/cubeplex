@@ -9,6 +9,7 @@ import {
   RotateCcw,
   Shield,
   SlidersHorizontal,
+  Trash2,
 } from 'lucide-react'
 import {
   DEFAULT_DESKTOP_SHORTCUTS,
@@ -18,6 +19,7 @@ import {
   type DesktopShortcuts,
   type DesktopUpdateState,
   type DesktopUpdateStatus,
+  type PolicyAllowRuleDto,
   type ShortcutRegistrationResult,
 } from '@shared/types'
 import { te } from '../lib/i18nExtended'
@@ -583,6 +585,29 @@ export function SettingsSecurityPane({
 }: SettingsSecurityPaneProps) {
   const isZh = locale === 'zh'
   const protectedPaths = getProtectedPaths(platform)
+  const [allowRules, setAllowRules] = useState<PolicyAllowRuleDto[]>([])
+
+  useEffect(() => {
+    let active = true
+    void window.cubeplexDesktop?.policy
+      ?.listAllowRules()
+      .then((rules) => {
+        if (active) setAllowRules(rules)
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [])
+
+  const handleRemoveRule = async (ruleId: string) => {
+    try {
+      await window.cubeplexDesktop?.policy?.removeAllowRule(ruleId)
+      setAllowRules((prev) => prev.filter((r) => r.id !== ruleId))
+    } catch {
+      // Ignore removal errors.
+    }
+  }
 
   const matrixRows = [
     {
@@ -720,6 +745,40 @@ export function SettingsSecurityPane({
             </div>
           ))}
         </div>
+      </div>
+
+      <div className="space-y-2">
+        <div className="font-medium text-foreground">
+          {isZh ? '已保存的白名单规则' : 'Saved Allowlist Rules'}
+        </div>
+        {allowRules.length === 0 ? (
+          <p className="rounded-md border border-dashed border-border px-3 py-2 text-[11px] text-muted-foreground">
+            {isZh
+              ? '暂无持久化白名单规则。在审批卡片点击「始终允许」后规则会显示在此处。'
+              : 'No persistent allowlist rules yet. Rules added via "Always allow" on approval cards appear here.'}
+          </p>
+        ) : (
+          <div className="divide-y divide-border rounded-md border border-border bg-card">
+            {allowRules.map((rule) => (
+              <div key={rule.id} className="flex items-center justify-between gap-2 px-3 py-2">
+                <div className="min-w-0">
+                  <div className="truncate font-mono text-[11px] text-foreground">
+                    {rule.pattern}
+                  </div>
+                  <div className="text-[10px] text-muted-foreground">{rule.kind}</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleRemoveRule(rule.id)}
+                  aria-label={isZh ? `移除规则 ${rule.pattern}` : `Remove rule ${rule.pattern}`}
+                  className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-destructive"
+                >
+                  <Trash2 className="size-3.5" />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   )

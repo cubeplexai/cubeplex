@@ -298,6 +298,28 @@ export class QuickEntryWindowController {
 
     win.webContents.setWindowOpenHandler?.(() => ({ action: 'deny' }))
 
+    win.webContents.on('will-navigate', (event: unknown, targetUrl: unknown) => {
+      if (typeof targetUrl !== 'string') {
+        ;(event as { preventDefault?: () => void } | null)?.preventDefault?.()
+        return
+      }
+      let allowed = false
+      try {
+        const parsed = new URL(targetUrl)
+        if (this.devServerUrl) {
+          allowed = parsed.origin === new URL(this.devServerUrl).origin
+        } else if (this.distIndexPath) {
+          const clean = targetUrl.split('#')[0].split('?')[0]
+          allowed = clean === `file://${this.distIndexPath}` || parsed.protocol === 'file:'
+        }
+      } catch {
+        allowed = false
+      }
+      if (!allowed) {
+        ;(event as { preventDefault?: () => void } | null)?.preventDefault?.()
+      }
+    })
+
     win.webContents.on('before-input-event', (event: unknown, input: unknown) => {
       const key = (input as { key?: string; type?: string } | null)?.key
       const type = (input as { type?: string } | null)?.type

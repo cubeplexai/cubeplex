@@ -25,6 +25,7 @@ interface SettingsModalProps {
   onClose: () => void
   settings: DesktopSettings
   onUpdateSettings: (patch: Partial<DesktopSettings>) => Promise<void>
+  onShortcutsSynced?: (shortcuts: DesktopShortcuts) => void
   profiles: ServerProfile[]
   activeProfileId: string
   onSwitchProfile: (profileId: string) => Promise<void>
@@ -47,6 +48,7 @@ export function SettingsModal({
   onClose,
   settings,
   onUpdateSettings,
+  onShortcutsSynced,
   profiles,
   activeProfileId,
   onSwitchProfile,
@@ -233,7 +235,11 @@ export function SettingsModal({
                   const desktopShortcutsApi = window.cubeplexDesktop?.shortcuts
                   if (desktopShortcutsApi) {
                     const result = await desktopShortcutsApi.update(patch)
-                    await onUpdateSettings({ shortcuts: result.shortcuts })
+                    if (onShortcutsSynced) {
+                      onShortcutsSynced(result.shortcuts)
+                    } else {
+                      await onUpdateSettings({ shortcuts: result.shortcuts })
+                    }
                     return result
                   }
                   const next: DesktopShortcuts = {
@@ -247,7 +253,11 @@ export function SettingsModal({
                   const desktopShortcutsApi = window.cubeplexDesktop?.shortcuts
                   if (desktopShortcutsApi) {
                     const result = await desktopShortcutsApi.reset()
-                    await onUpdateSettings({ shortcuts: result.shortcuts })
+                    if (onShortcutsSynced) {
+                      onShortcutsSynced(result.shortcuts)
+                    } else {
+                      await onUpdateSettings({ shortcuts: result.shortcuts })
+                    }
                     return result
                   }
                   const next = { ...DEFAULT_DESKTOP_SHORTCUTS }

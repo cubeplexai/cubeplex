@@ -34,6 +34,7 @@ import {
   updateTopic,
   uploadAttachment,
   type AgentEvent,
+  type AttachmentDto,
   type BackgroundTask,
   type Conversation,
   type ExecutionTargetType,
@@ -55,6 +56,7 @@ import type {
   DesktopUpdateState,
   LocalApprovalDecision,
   LocalApprovalRequest,
+  QuickEntrySubmitEvent,
   ServerProfile,
 } from '@shared/types'
 import { createDesktopApiClient, getDesktopBridge } from './lib/desktopBridge'
@@ -948,7 +950,11 @@ export function App() {
 
   // Desktop keyboard shortcuts: Cmd/Ctrl+N (new chat), Cmd/Ctrl+K (search), Cmd/Ctrl+, (settings), Cmd/Ctrl+B (sidebar).
   const newChatRef = useRef<() => void>(() => {})
-  const quickEntrySendRef = useRef<(content: string) => void>(() => {})
+  const quickEntrySendRef = useRef<(payload: QuickEntrySubmitEvent) => void>(() => {})
+  const [externalMentionRef, setExternalMentionRef] = useState<{
+    seq: number
+    ref: { id: string; kind: 'file'; label: string; detail: string; value: string }
+  } | null>(null)
   const isAuthedRef = useRef(false)
   useEffect(() => {
     isAuthedRef.current = Boolean(auth?.authenticated)
@@ -1019,9 +1025,10 @@ export function App() {
     })
     const unsubQuickEntry = bridge.app?.onQuickEntrySubmit?.((payload) => {
       if (payload?.prompt?.trim()) {
-        quickEntrySendRef.current(payload.prompt.trim())
+        quickEntrySendRef.current(payload)
       }
     })
+    void bridge.app?.markRendererReady?.().catch(() => {})
     return () => {
       unsubNewChat?.()
       unsubSettings?.()
@@ -1222,26 +1229,29 @@ export function App() {
     }
   }, [apiClient, activeConversationId, isStreaming])
 
-  const handleSend = async (content: string): Promise<boolean> => {
+  const handleSend = async (
+    content: string,
+    extraAttachmentDtos: AttachmentDto[] = [],
+  ): Promise<boolean> => {
     if (!apiClient || !activeWorkspaceId || sendingRef.current || pendingHitl) return false
     if (content.trim() === '/compact') {
       return handleCompactConversation()
     }
-    const readyAttachmentIds = pendingAttachments
-      .filter((a) => a.status === 'ready' && a.dto?.id)
-      .map((a) => a.dto!.id)
-    const sentAttachmentMeta = pendingAttachments
-      .filter((a) => a.status === 'ready' && a.dto)
-      .map((a) => ({
-        file_id: a.dto!.id,
-        filename: a.dto!.filename,
-        kind: a.dto!.kind,
-        size_bytes: a.dto!.size_bytes,
-        width: a.dto!.width,
-        height: a.dto!.height,
-        thumbnail_url: a.dto!.thumbnail_url,
-        download_url: a.dto!.download_url,
-      }))
+    const allReadyDtos = [
+      ...pendingAttachments.filter((a) => a.status === 'ready' && a.dto?.id).map((a) => a.dto!),
+      ...extraAttachmentDtos,
+    ]
+    const readyAttachmentIds = allReadyDtos.map((d) => d.id)
+    const sentAttachmentMeta = allReadyDtos.map((d) => ({
+      file_id: d.id,
+      filename: d.filename,
+      kind: d.kind,
+      size_bytes: d.size_bytes,
+      width: d.width,
+      height: d.height,
+      thumbnail_url: d.thumbnail_url,
+      download_url: d.download_url,
+    }))
     sendingRef.current = true
     const myStreamToken = ++streamTokenRef.current
     setStreamError(null)
@@ -1892,8 +1902,36 @@ export function App() {
     }
   }, [bridge.settings, settings.onboardingCompleted])
 
-  quickEntrySendRef.current = (content: string) => {
-    void handleSend(content)
+  quickEntrySendRef.current = (payload: QuickEntrySubmitEvent) => {
+    const text = payload.prompt.trim()
+    if (!text) return
+    if (!payload.screenThumbnailDataUrl || !apiClient || !activeWorkspaceId) {
+      void handleSend(text)
+      return
+    }
+    const dataUrl = payload.screenThumbnailDataUrl
+    void (async () => {
+      try {
+        const res = await fetch(dataUrl)
+        const blob = await res.blob()
+        const file = new File([blob], 'quick-entry-screen.png', {
+          type: blob.type || 'image/png',
+        })
+        let convId = activeConvIdRef.current ?? activeConversationId
+        if (!convId) {
+          const created = await createConversation(apiClient, '')
+          skipBootstrapForConvRef.current = created.id
+          activeConvIdRef.current = created.id
+          setConversations((prev) => [created, ...prev])
+          setActiveConversationId(created.id)
+          convId = created.id
+        }
+        const dto = await uploadAttachment(apiClient, convId, file)
+        await handleSend(text, [dto])
+      } catch {
+        await handleSend(text)
+      }
+    })()
   }
 
   const activeConv = useMemo(() => {
@@ -2113,6 +2151,7 @@ export function App() {
         isGroupChat={Boolean(activeConv?.is_group_chat)}
         authorizedRoots={bridgeState.roots}
         authorizedTabs={bridgeState.browser.authorizedTabs}
+        externalMentionRef={externalMentionRef}
         onOpenExternalUrl={(url) => {
           void bridge.shell.openExternal(url).catch(() => {})
         }}
@@ -2181,6 +2220,18 @@ export function App() {
           onReadFilePreview={
             bridge.localFiles ? (filePath) => bridge.localFiles!.readPreview(filePath) : undefined
           }
+          onMentionFile={(target) => {
+            setExternalMentionRef({
+              seq: Date.now(),
+              ref: {
+                id: `file:${target.path}`,
+                kind: 'file',
+                label: target.name,
+                detail: target.relativePath || target.path,
+                value: target.path,
+              },
+            })
+          }}
           onRevertFile={
             bridge.checkpoints
               ? async (filePath) => {
@@ -2212,6 +2263,9 @@ export function App() {
           } catch {
             // Keep existing settings on write failure.
           }
+        }}
+        onShortcutsSynced={(shortcuts) => {
+          setSettings((prev) => ({ ...prev, shortcuts }))
         }}
         profiles={profiles}
         activeProfileId={activeProfile.id}

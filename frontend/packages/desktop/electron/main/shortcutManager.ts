@@ -135,8 +135,13 @@ export class GlobalShortcutManager {
   }
 
   apply(next: DesktopShortcuts): ShortcutRegistrationResult {
+    const previousRegistered: Partial<Record<keyof DesktopShortcuts, string>> = {
+      ...this.registered,
+    }
+    const previousCurrent: DesktopShortcuts = { ...this.current }
+
     this.unregisterManaged()
-    this.current = { ...next }
+    this.current = { ...previousCurrent }
     this.errors = {}
 
     const normalized: Partial<Record<keyof DesktopShortcuts, string>> = {}
@@ -148,7 +153,6 @@ export class GlobalShortcutManager {
         this.errors[key] = `Invalid shortcut "${next[key]}". Include at least one modifier key.`
       } else {
         normalized[key] = accel
-        this.current[key] = accel
       }
     }
 
@@ -164,17 +168,42 @@ export class GlobalShortcutManager {
     if (this.api) {
       for (const key of keys) {
         const accel = normalized[key]
-        if (!accel) continue
-        try {
-          const ok = this.api.register(accel, this.handlers[key])
-          if (ok) {
-            this.registered[key] = accel
-          } else {
+        if (accel) {
+          try {
+            const ok = this.api.register(accel, this.handlers[key])
+            if (ok) {
+              this.registered[key] = accel
+              this.current[key] = accel
+              continue
+            }
             this.errors[key] =
               `Could not register "${accel}". It may already be in use by another app.`
+          } catch (err) {
+            this.errors[key] = err instanceof Error ? err.message : `Could not register "${accel}".`
           }
-        } catch (err) {
-          this.errors[key] = err instanceof Error ? err.message : `Could not register "${accel}".`
+        }
+        // Roll back to previous working shortcut for this key if available and non-conflicting.
+        const fallback = previousRegistered[key]
+        if (fallback) {
+          const otherKey: keyof DesktopShortcuts =
+            key === 'killSwitch' ? 'quickEntry' : 'killSwitch'
+          const otherAccel = this.registered[otherKey]
+          if (!otherAccel || otherAccel.toLowerCase() !== fallback.toLowerCase()) {
+            try {
+              if (this.api.register(fallback, this.handlers[key])) {
+                this.registered[key] = fallback
+                this.current[key] = fallback
+              }
+            } catch {
+              // Best-effort rollback.
+            }
+          }
+        }
+      }
+    } else {
+      for (const key of keys) {
+        if (normalized[key]) {
+          this.current[key] = normalized[key]!
         }
       }
     }

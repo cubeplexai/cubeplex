@@ -263,6 +263,7 @@ export interface CubeplexDesktopBridge {
     onNewChat(cb: () => void): () => void
     onOpenSettings(cb: () => void): () => void
     onQuickEntrySubmit?(cb: (payload: QuickEntrySubmitEvent) => void): () => void
+    markRendererReady?(): Promise<void>
   }
   quickEntry?: {
     submit(payload: {
@@ -273,6 +274,7 @@ export interface CubeplexDesktopBridge {
     resize(height: number): Promise<number>
     openMainWindow(): Promise<void>
     captureScreen(): Promise<string | null>
+    onShown?(cb: () => void): () => void
   }
   localFiles?: {
     listDir(dirPath: string): Promise<LocalFileEntryDto[]>

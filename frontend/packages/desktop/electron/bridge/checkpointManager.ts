@@ -18,6 +18,7 @@ export interface FileCheckpoint {
   operation: CheckpointOperation
   conversationId?: string
   sizeBytes?: number
+  mode?: number
 }
 
 export interface CheckpointFilter {
@@ -58,6 +59,21 @@ export class CheckpointManager {
   private readonly maxCheckpoints: number
   private readonly platform: NodeJS.Platform
   private checkpoints: FileCheckpoint[] = []
+  private mutexTail: Promise<void> = Promise.resolve()
+
+  private async withLock<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.mutexTail
+    let release!: () => void
+    this.mutexTail = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    await prev
+    try {
+      return await fn()
+    } finally {
+      release()
+    }
+  }
 
   constructor(policy: PolicyEngine, opts: CheckpointManagerOptions) {
     this.policy = policy
@@ -93,7 +109,9 @@ export class CheckpointManager {
 
   private async saveIndex(): Promise<void> {
     await fs.mkdir(this.checkpointsDir, { recursive: true, mode: 0o700 })
-    await fs.writeFile(this.indexPath, JSON.stringify(this.checkpoints, null, 2), { mode: 0o600 })
+    const tmpPath = `${this.indexPath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`
+    await fs.writeFile(tmpPath, JSON.stringify(this.checkpoints, null, 2), { mode: 0o600 })
+    await fs.rename(tmpPath, this.indexPath)
   }
 
   private async readBoundedRegularFile(filePath: string): Promise<Buffer | null> {
@@ -142,59 +160,64 @@ export class CheckpointManager {
     operation: CheckpointOperation
     conversationId?: string
   }): Promise<FileCheckpoint | null> {
-    const decision = this.policy.evaluatePath(opts.path, 'L1')
-    if (!decision.allowed || !decision.canonicalPath) {
-      return null
-    }
-    const canonical = decision.canonicalPath
-
-    let existedBefore = false
-    let backupPath: string | null = null
-    let sizeBytes = 0
-    const id = `cp-${crypto.randomBytes(8).toString('hex')}`
-
-    try {
-      const lst = await fs.lstat(canonical)
-      if (lst.isSymbolicLink() || !lst.isFile()) {
+    return this.withLock(async () => {
+      const decision = this.policy.evaluatePath(opts.path, 'L1')
+      if (!decision.allowed || !decision.canonicalPath) {
         return null
       }
-      existedBefore = true
-      if (lst.size > this.maxSnapshotBytes) {
-        return null
-      }
-      const data = await this.readBoundedRegularFile(canonical)
-      if (data === null) {
-        return null
-      }
-      await fs.mkdir(this.blobsDir, { recursive: true, mode: 0o700 })
-      backupPath = path.join(this.blobsDir, `${id}.bak`)
-      await fs.writeFile(backupPath, data, { mode: 0o600 })
-      sizeBytes = data.length
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-        throw err
-      }
-      if (opts.operation === 'delete') {
-        return null
-      }
-      existedBefore = false
-    }
+      const canonical = decision.canonicalPath
 
-    const record: FileCheckpoint = {
-      id,
-      path: canonical,
-      existedBefore,
-      backupPath,
-      createdAt: new Date().toISOString(),
-      operation: opts.operation,
-      ...(opts.conversationId ? { conversationId: opts.conversationId } : {}),
-      sizeBytes,
-    }
+      let existedBefore = false
+      let backupPath: string | null = null
+      let sizeBytes = 0
+      let mode: number | undefined
+      const id = `cp-${crypto.randomBytes(8).toString('hex')}`
 
-    this.checkpoints.unshift(record)
-    await this.pruneOverflow()
-    await this.saveIndex()
-    return { ...record }
+      try {
+        const lst = await fs.lstat(canonical)
+        if (lst.isSymbolicLink() || !lst.isFile()) {
+          return null
+        }
+        existedBefore = true
+        mode = lst.mode & 0o777
+        if (lst.size > this.maxSnapshotBytes) {
+          return null
+        }
+        const data = await this.readBoundedRegularFile(canonical)
+        if (data === null) {
+          return null
+        }
+        await fs.mkdir(this.blobsDir, { recursive: true, mode: 0o700 })
+        backupPath = path.join(this.blobsDir, `${id}.bak`)
+        await fs.writeFile(backupPath, data, { mode: 0o600 })
+        sizeBytes = data.length
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+          throw err
+        }
+        if (opts.operation === 'delete') {
+          return null
+        }
+        existedBefore = false
+      }
+
+      const record: FileCheckpoint = {
+        id,
+        path: canonical,
+        existedBefore,
+        backupPath,
+        createdAt: new Date().toISOString(),
+        operation: opts.operation,
+        ...(opts.conversationId ? { conversationId: opts.conversationId } : {}),
+        sizeBytes,
+        ...(mode !== undefined ? { mode } : {}),
+      }
+
+      this.checkpoints.unshift(record)
+      await this.pruneOverflow()
+      await this.saveIndex()
+      return { ...record }
+    })
   }
 
   listCheckpoints(filter?: CheckpointFilter): FileCheckpoint[] {
@@ -216,76 +239,82 @@ export class CheckpointManager {
   }
 
   async restoreCheckpoint(checkpointId: string): Promise<CheckpointRestoreResult> {
-    const cp = this.checkpoints.find((entry) => entry.id === checkpointId)
-    if (!cp) {
-      throw new Error(`Checkpoint not found: ${checkpointId}`)
-    }
+    return this.withLock(async () => {
+      const cp = this.checkpoints.find((entry) => entry.id === checkpointId)
+      if (!cp) {
+        throw new Error(`Checkpoint not found: ${checkpointId}`)
+      }
 
-    const decision = this.policy.evaluatePath(cp.path, 'L1')
-    if (!decision.allowed || !decision.canonicalPath) {
-      throw new Error(decision.reason ?? 'Checkpoint target path is not allowed by local policy')
-    }
-    const canonical = decision.canonicalPath
+      const decision = this.policy.evaluatePath(cp.path, 'L1')
+      if (!decision.allowed || !decision.canonicalPath) {
+        throw new Error(decision.reason ?? 'Checkpoint target path is not allowed by local policy')
+      }
+      const canonical = decision.canonicalPath
 
-    try {
-      const lst = await fs.lstat(canonical)
-      if (lst.isSymbolicLink()) {
-        throw new Error('Cannot restore checkpoint onto a symbolic link')
-      }
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-        throw err
-      }
-    }
-
-    if (cp.existedBefore) {
-      if (!cp.backupPath) {
-        throw new Error(`Checkpoint backup path is missing for ${checkpointId}`)
-      }
-      const canonicalBlobsDir = resolveCanonicalPath(this.blobsDir)
-      const canonicalBackup = resolveCanonicalPath(cp.backupPath)
-      if (!isContainedIn(canonicalBackup, canonicalBlobsDir, this.platform)) {
-        throw new Error('Checkpoint backup path is outside managed checkpoint storage')
-      }
-      const data = await fs.readFile(canonicalBackup)
-      await fs.mkdir(path.dirname(canonical), { recursive: true })
-      const flags =
-        fsConstants.O_WRONLY |
-        fsConstants.O_CREAT |
-        fsConstants.O_TRUNC |
-        (fsConstants.O_NOFOLLOW ?? 0)
-      const fh = await fs.open(canonical, flags, 0o644)
       try {
-        await fh.writeFile(data)
-      } finally {
-        await fh.close()
+        const lst = await fs.lstat(canonical)
+        if (lst.isSymbolicLink()) {
+          throw new Error('Cannot restore checkpoint onto a symbolic link')
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+          throw err
+        }
+      }
+
+      if (cp.existedBefore) {
+        if (!cp.backupPath) {
+          throw new Error(`Checkpoint backup path is missing for ${checkpointId}`)
+        }
+        const canonicalBlobsDir = resolveCanonicalPath(this.blobsDir)
+        const canonicalBackup = resolveCanonicalPath(cp.backupPath)
+        if (!isContainedIn(canonicalBackup, canonicalBlobsDir, this.platform)) {
+          throw new Error('Checkpoint backup path is outside managed checkpoint storage')
+        }
+        const data = await fs.readFile(canonicalBackup)
+        await fs.mkdir(path.dirname(canonical), { recursive: true })
+        const flags =
+          fsConstants.O_WRONLY |
+          fsConstants.O_CREAT |
+          fsConstants.O_TRUNC |
+          (fsConstants.O_NOFOLLOW ?? 0)
+        const restoreMode = cp.mode ?? 0o644
+        const fh = await fs.open(canonical, flags, restoreMode)
+        try {
+          await fh.writeFile(data)
+          if (this.platform !== 'win32' && cp.mode !== undefined) {
+            await fh.chmod(cp.mode)
+          }
+        } finally {
+          await fh.close()
+        }
+        return {
+          restored: true,
+          checkpointId: cp.id,
+          path: canonical,
+          action: 'restored',
+        }
+      }
+
+      try {
+        const lst = await fs.lstat(canonical)
+        if (lst.isSymbolicLink()) {
+          throw new Error('Cannot delete symbolic link during checkpoint restore')
+        }
+        if (lst.isFile()) {
+          await fs.unlink(canonical)
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+          throw err
+        }
       }
       return {
         restored: true,
         checkpointId: cp.id,
         path: canonical,
-        action: 'restored',
+        action: 'deleted',
       }
-    }
-
-    try {
-      const lst = await fs.lstat(canonical)
-      if (lst.isSymbolicLink()) {
-        throw new Error('Cannot delete symbolic link during checkpoint restore')
-      }
-      if (lst.isFile()) {
-        await fs.unlink(canonical)
-      }
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-        throw err
-      }
-    }
-    return {
-      restored: true,
-      checkpointId: cp.id,
-      path: canonical,
-      action: 'deleted',
-    }
+    })
   }
 }

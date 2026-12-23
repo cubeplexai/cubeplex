@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Check,
   ChevronDown,
@@ -15,6 +15,7 @@ import type { TaskFileChange, TaskFileOperation } from '../lib/taskFileChanges'
 export interface LocalTaskChangesPanelProps {
   changes: TaskFileChange[]
   fallbackPaths?: string[]
+  availableCheckpointPaths?: Set<string>
   platform?: DesktopPlatform
   locale?: DesktopLocale
   onRevealPath: (targetPath: string) => void
@@ -87,6 +88,7 @@ function diffLineClass(line: string): string {
 export function LocalTaskChangesPanel({
   changes,
   fallbackPaths = [],
+  availableCheckpointPaths,
   platform = 'macos',
   locale = 'en',
   onRevealPath,
@@ -101,6 +103,32 @@ export function LocalTaskChangesPanel({
   const [revertingPaths, setRevertingPaths] = useState<Record<string, boolean>>({})
   const [revertedPaths, setRevertedPaths] = useState<Record<string, boolean>>({})
   const [revertErrors, setRevertErrors] = useState<Record<string, string>>({})
+  const prevToolCountsRef = useRef<Map<string, number>>(new Map())
+
+  useEffect(() => {
+    const prevCounts = prevToolCountsRef.current
+    const changedAgain: string[] = []
+    for (const item of changes) {
+      const prev = prevCounts.get(item.path)
+      if (prev !== undefined && item.toolCallCount > prev) {
+        changedAgain.push(item.path)
+      }
+      prevCounts.set(item.path, item.toolCallCount)
+    }
+    if (changedAgain.length > 0) {
+      setRevertedPaths((prev) => {
+        let mutated = false
+        const next = { ...prev }
+        for (const p of changedAgain) {
+          if (next[p]) {
+            delete next[p]
+            mutated = true
+          }
+        }
+        return mutated ? next : prev
+      })
+    }
+  }, [changes])
 
   const handleConfirmRevert = async (filePath: string) => {
     if (!onRevertFile) return
@@ -285,46 +313,53 @@ export function LocalTaskChangesPanel({
                       <span>{isFullDiff ? copy.compactDiff : copy.fullDiff}</span>
                     </button>
                   )}
-                  {onRevertFile && !isReverted && (
-                    <div className="ml-auto flex items-center gap-1">
-                      {confirmingRevert ? (
-                        <>
+                  {onRevertFile &&
+                    !isReverted &&
+                    (!availableCheckpointPaths ||
+                      availableCheckpointPaths.has(
+                        platform === 'macos' || platform === 'windows'
+                          ? item.path.toLowerCase()
+                          : item.path,
+                      )) && (
+                      <div className="ml-auto flex items-center gap-1">
+                        {confirmingRevert ? (
+                          <>
+                            <button
+                              type="button"
+                              disabled={isReverting}
+                              data-testid="confirm-revert-file"
+                              onClick={() => void handleConfirmRevert(item.path)}
+                              className="inline-flex items-center gap-1 rounded bg-destructive/15 px-1.5 py-0.5 text-[10px] font-medium text-destructive hover:bg-destructive/25 disabled:opacity-50"
+                            >
+                              <RotateCcw className="size-3" />
+                              <span>{isReverting ? copy.reverting : copy.confirmRevert}</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isReverting}
+                              onClick={() =>
+                                setConfirmRevertPaths((prev) => ({ ...prev, [item.path]: false }))
+                              }
+                              className="rounded px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50"
+                            >
+                              {copy.cancel}
+                            </button>
+                          </>
+                        ) : (
                           <button
                             type="button"
-                            disabled={isReverting}
-                            data-testid="confirm-revert-file"
-                            onClick={() => void handleConfirmRevert(item.path)}
-                            className="inline-flex items-center gap-1 rounded bg-destructive/15 px-1.5 py-0.5 text-[10px] font-medium text-destructive hover:bg-destructive/25 disabled:opacity-50"
+                            data-testid="revert-file-button"
+                            onClick={() =>
+                              setConfirmRevertPaths((prev) => ({ ...prev, [item.path]: true }))
+                            }
+                            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
                           >
                             <RotateCcw className="size-3" />
-                            <span>{isReverting ? copy.reverting : copy.confirmRevert}</span>
+                            <span>{copy.revert}</span>
                           </button>
-                          <button
-                            type="button"
-                            disabled={isReverting}
-                            onClick={() =>
-                              setConfirmRevertPaths((prev) => ({ ...prev, [item.path]: false }))
-                            }
-                            className="rounded px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50"
-                          >
-                            {copy.cancel}
-                          </button>
-                        </>
-                      ) : (
-                        <button
-                          type="button"
-                          data-testid="revert-file-button"
-                          onClick={() =>
-                            setConfirmRevertPaths((prev) => ({ ...prev, [item.path]: true }))
-                          }
-                          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
-                        >
-                          <RotateCcw className="size-3" />
-                          <span>{copy.revert}</span>
-                        </button>
-                      )}
-                    </div>
-                  )}
+                        )}
+                      </div>
+                    )}
                 </div>
 
                 {revertError && (

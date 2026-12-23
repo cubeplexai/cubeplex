@@ -96,14 +96,12 @@ export function QuickEntryApp({
     applyThemeClass(theme)
   }, [theme])
 
-  useEffect(() => {
+  const syncDesktopSettings = useCallback(() => {
     const desktopSettings = typeof window !== 'undefined' ? window.cubeplexDesktop?.settings : null
     if (!desktopSettings) return
-    let active = true
     void desktopSettings
       .get()
       .then((settings) => {
-        if (!active) return
         if (settings.locale === 'en' || settings.locale === 'zh') {
           setLocale(settings.locale)
         }
@@ -118,10 +116,19 @@ export function QuickEntryApp({
       .catch(() => {
         // Keep defaults if settings IPC is unavailable.
       })
-    return () => {
-      active = false
-    }
   }, [])
+
+  useEffect(() => {
+    syncDesktopSettings()
+    const unsubShown = window.cubeplexDesktop?.quickEntry?.onShown?.(() => {
+      syncDesktopSettings()
+      setErrorText(null)
+      textareaRef.current?.focus()
+    })
+    return () => {
+      unsubShown?.()
+    }
+  }, [syncDesktopSettings])
 
   useEffect(() => {
     if (typeof document === 'undefined') return
