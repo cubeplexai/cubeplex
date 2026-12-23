@@ -8,11 +8,15 @@ description: Authorize specific tabs in your logged-in Chrome or Edge browser fo
 
 CubePlex Desktop lets agents inspect and interact with **explicitly authorized tabs** in your local Chrome or Edge browser without exporting cookies or credentials to the cloud.
 
-## Pairing the CubePlex Browser Relay Extension
+## Installing & Pairing the CubePlex Browser Relay Extension
 
-1. Load the unpacked extension from `frontend/packages/browser-extension/` in `chrome://extensions` (or `edge://extensions`) with **Developer mode** enabled.
-2. CubePlex Desktop listens on a deterministic local loopback port (`17832`, falling back to `17833..17842` if busy) and persists its encrypted pairing token across restarts.
-3. Click the **CubePlex Browser Relay** extension icon, use **Auto-Detect** or paste the pairing URI / token from **This Mac / This PC -> Browser**, and click **Connect to Desktop**. Once paired, the extension persists credentials and reconnects automatically after browser or app restarts.
+CubePlex Desktop bundles the **CubePlex Browser Relay** extension inside the app and keeps a stable copy in your local app data directory so it survives auto-updates.
+
+1. Open **This Mac / This PC -> Browser** in CubePlex Desktop and follow the 2-step quick setup:
+   - Click **Open Extensions Page** to open `chrome://extensions` (or `edge://extensions`) and enable **Developer mode**.
+   - Click **Reveal Extension Folder** and drag the `browser-extension` folder onto the extensions page (or click **Load unpacked**).
+2. Click the **CubePlex Browser Relay** icon in your browser toolbar and click **Connect to CubePlex Desktop**.
+3. Verify the 6-digit pairing code shown in both the extension popup and CubePlex Desktop, then click **Allow** in CubePlex Desktop. Credentials are exchanged over local loopback (`127.0.0.1:17832`, falling back to `17833..17842`) with no copy-paste required and reconnect automatically after browser or app restarts. Manual pairing URI/token fallback remains available under **Manual pairing**.
 
 ## Tab Authorization & Safety
 

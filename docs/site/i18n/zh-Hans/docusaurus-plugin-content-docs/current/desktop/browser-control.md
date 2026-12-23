@@ -8,11 +8,15 @@ description: 在已登录的本地 Chrome 或 Edge 中显式授权单个标签�
 
 CubePlex 桌面端允许 Agent 在你**显式授权的标签页**内读取页面结构并执行交互，全程无需将本地 Cookie 或登录态导出到云端。
 
-## 配对 CubePlex Browser Relay 扩展
+## 安装并配对 CubePlex Browser Relay 扩展
 
-1. 在 `chrome://extensions`（或 `edge://extensions`）开启**开发者模式**，加载 `frontend/packages/browser-extension/` 目录下的未打包扩展。
-2. CubePlex 桌面端默认监听固定本地回环端口（`17832`，被占用时自动回退至 `17833..17842`）并持久化加密保存配对令牌，重启后无需重新生成。
-3. 点击浏览器工具栏的 **CubePlex Browser Relay** 图标，使用自动探测或粘贴桌面端 **This Mac / This PC -> Browser** 中的配对信息后点击 **Connect to Desktop**。首次配对后扩展会保存凭证，并在浏览器或桌面端重启后自动重连。
+CubePlex 桌面端已内置 **CubePlex Browser Relay** 扩展，并在本地数据目录维护稳定副本，桌面端自动更新后也无需重新加载扩展。
+
+1. 在 CubePlex 桌面端打开 **This Mac / This PC -> Browser**，按 2 步快速向导安装：
+   - 点击 **打开扩展页面** 进入 `chrome://extensions`（或 `edge://extensions`）并开启右上角**开发者模式**。
+   - 点击 **打开扩展目录**，将 `browser-extension` 文件夹直接拖入浏览器扩展页面（或点击**加载已解压的扩展程序**）。
+2. 点击浏览器工具栏的 **CubePlex Browser Relay** 图标，点击 **Connect to CubePlex Desktop**。
+3. 核对扩展弹窗与 CubePlex 桌面端弹窗中显示的 6 位配对码，在桌面端点击 **允许连接** 即可完成零拷贝配对。扩展会通过本地回环端口（`127.0.0.1:17832`，被占用时自动回退至 `17833..17842`）保存凭证，重启浏览器或桌面端后自动重连。如需手动配对，仍可在 **手动配对** 折叠区复制端口和令牌。
 
 ## 标签页授权与安全边界
 

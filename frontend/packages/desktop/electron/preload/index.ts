@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer } from 'electron'
 import type {
   AuthState,
   BridgeStateSnapshot,
+  BrowserPairingRequestDto,
   CubeplexDesktopBridge,
   DesktopApprovalMode,
   DesktopNotificationRequest,
@@ -47,6 +48,27 @@ const bridge: CubeplexDesktopBridge = {
     disconnectBrowserTab: (tabId: string) =>
       ipcRenderer.invoke('cubeplex:bridge:browser-disconnect-tab', tabId),
     disconnectAllBrowserTabs: () => ipcRenderer.invoke('cubeplex:bridge:browser-disconnect-all'),
+    revealExtensionFolder: () => ipcRenderer.invoke('cubeplex:bridge:browser-reveal-extension'),
+    openBrowserExtensionsPage: (browser?: 'chrome' | 'edge' | 'arc') =>
+      ipcRenderer.invoke('cubeplex:bridge:browser-open-extensions-page', browser),
+    getPendingBrowserPairings: () =>
+      ipcRenderer.invoke('cubeplex:bridge:browser-get-pending-pairings'),
+    respondBrowserPairing: (requestId: string, approved: boolean) =>
+      ipcRenderer.invoke('cubeplex:bridge:browser-respond-pairing', requestId, approved),
+    onBrowserPairingRequest: (cb: (req: BrowserPairingRequestDto) => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, req: BrowserPairingRequestDto) => cb(req)
+      ipcRenderer.on('cubeplex:bridge:browser-pair-request', listener)
+      return () => {
+        ipcRenderer.removeListener('cubeplex:bridge:browser-pair-request', listener)
+      }
+    },
+    onBrowserPairingResolved: (cb: (requestId: string) => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, requestId: string) => cb(requestId)
+      ipcRenderer.on('cubeplex:bridge:browser-pair-resolved', listener)
+      return () => {
+        ipcRenderer.removeListener('cubeplex:bridge:browser-pair-resolved', listener)
+      }
+    },
     setGuiEnabled: (enabled: boolean) =>
       ipcRenderer.invoke('cubeplex:bridge:set-gui-enabled', enabled),
     refreshGuiStatus: () => ipcRenderer.invoke('cubeplex:bridge:refresh-gui-status'),

@@ -13,6 +13,8 @@ let connectAttemptId = 0
 let pairAttemptId = 0
 let lastError = ''
 let manualDisconnect = false
+let pendingPairCode = null
+let activePairSocket = null
 
 const DEFAULT_RELAY_PORT = 17832
 const FALLBACK_RELAY_PORTS = Array.from({ length: 11 }, (_, idx) => DEFAULT_RELAY_PORT + idx)
@@ -787,6 +789,136 @@ async function initAutoConnect() {
   }
 }
 
+function openInteractivePairOnPort(port) {
+  return new Promise((resolve) => {
+    let settled = false
+    let opened = false
+    const finish = (result) => {
+      if (settled) return
+      settled = true
+      clearTimeout(connectTimer)
+      if (activePairSocket === ws) {
+        activePairSocket = null
+        pendingPairCode = null
+      }
+      resolve(result)
+    }
+
+    let ws
+    try {
+      ws = new WebSocket(`ws://127.0.0.1:${port}/pair`)
+    } catch {
+      finish({ ok: false, unreachable: true })
+      return
+    }
+
+    if (activePairSocket) {
+      try {
+        activePairSocket.close()
+      } catch {
+        // ignore
+      }
+    }
+    activePairSocket = ws
+
+    const connectTimer = setTimeout(() => {
+      if (!opened) {
+        try {
+          ws.close()
+        } catch {
+          // ignore
+        }
+        finish({ ok: false, unreachable: true })
+      }
+    }, PROBE_TIMEOUT_MS)
+
+    ws.addEventListener('open', () => {
+      opened = true
+      clearTimeout(connectTimer)
+    })
+
+    ws.addEventListener('message', (event) => {
+      let msg
+      try {
+        msg = JSON.parse(String(event.data || '{}'))
+      } catch {
+        return
+      }
+      if (msg.type === 'pair_pending' && typeof msg.code === 'string') {
+        pendingPairCode = msg.code
+        return
+      }
+      if (msg.type === 'pair_approved' && msg.port && msg.token) {
+        const approvedPort = Number(msg.port)
+        const approvedToken = String(msg.token)
+        void connectRelay(approvedPort, approvedToken, { retryOnFailure: false }).then(
+          async (conn) => {
+            if (conn?.ok) {
+              await chrome.storage.local.set({ port: approvedPort, token: approvedToken })
+              finish({ ok: true, port: approvedPort, connected: true })
+            } else {
+              finish({ ok: false, error: conn?.error || 'Relay connect failed after approval' })
+            }
+          },
+        )
+        return
+      }
+      if (msg.type === 'pair_denied') {
+        finish({ ok: false, error: 'Pairing denied in CubePlex Desktop.' })
+        return
+      }
+      if (msg.type === 'pair_timeout') {
+        finish({ ok: false, error: 'Pairing request timed out. Please try again.' })
+      }
+    })
+
+    ws.addEventListener('close', () => {
+      finish(opened ? { ok: false, error: 'Pairing cancelled.' } : { ok: false, unreachable: true })
+    })
+
+    ws.addEventListener('error', () => {
+      finish({ ok: false, unreachable: true })
+    })
+  })
+}
+
+async function requestInteractivePairing() {
+  if (socket && socket.readyState === WebSocket.OPEN && currentPort) {
+    return { ok: true, port: currentPort, connected: true }
+  }
+
+  // First try reconnecting with any already-saved credentials.
+  const stored = await chrome.storage.local.get(['port', 'token'])
+  const savedPort = Number(stored?.port)
+  const savedToken = typeof stored?.token === 'string' ? stored.token.trim() : ''
+  if (Number.isInteger(savedPort) && savedPort >= 1 && savedPort <= 65535 && savedToken) {
+    const conn = await connectRelay(savedPort, savedToken, { retryOnFailure: false })
+    if (conn?.ok) {
+      return { ok: true, port: savedPort, connected: true }
+    }
+  }
+
+  const candidates = []
+  if (Number.isInteger(savedPort) && savedPort >= 1 && savedPort <= 65535) {
+    candidates.push(savedPort)
+  }
+  for (const p of FALLBACK_RELAY_PORTS) {
+    if (!candidates.includes(p)) candidates.push(p)
+  }
+
+  for (const port of candidates) {
+    const res = await openInteractivePairOnPort(port)
+    if (!res.unreachable) {
+      return res
+    }
+  }
+
+  return {
+    ok: false,
+    error: 'CubePlex Desktop is not running. Open CubePlex Desktop first and try again.',
+  }
+}
+
 async function buildPopupState() {
   const authorizedTabs = await getAuthorizedTabsSnapshot()
   let activeTab = null
@@ -812,6 +944,7 @@ async function buildPopupState() {
     connected: Boolean(socket && socket.readyState === WebSocket.OPEN),
     port: currentPort,
     lastError,
+    pendingPairCode,
     authorizedTabs,
     activeTab,
   }
@@ -833,6 +966,13 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message.type === 'get_state') {
     void buildPopupState()
       .then((state) => sendResponse(state))
+      .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }))
+    return true
+  }
+
+  if (message.type === 'request_pair') {
+    void requestInteractivePairing()
+      .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }))
     return true
   }

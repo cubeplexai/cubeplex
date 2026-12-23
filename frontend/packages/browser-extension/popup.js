@@ -11,6 +11,10 @@ const detachBtn = document.getElementById('detach')
 const tabListEl = document.getElementById('tab-list')
 const emptyTabsEl = document.getElementById('empty-tabs')
 const statusEl = document.getElementById('status')
+const quickPairBtn = document.getElementById('quick-pair')
+const pairCodeBoxEl = document.getElementById('pair-code-box')
+const pairCodeValueEl = document.getElementById('pair-code-value')
+let pairPollTimer = null
 
 function parsePairingInput(raw) {
   if (typeof raw !== 'string') return null
@@ -83,6 +87,17 @@ function renderState(state) {
   }
 
   const connected = Boolean(state.connected)
+  if (quickPairBtn) {
+    quickPairBtn.style.display = connected ? 'none' : 'block'
+  }
+  if (pairCodeBoxEl && pairCodeValueEl) {
+    if (state.pendingPairCode && !connected) {
+      pairCodeValueEl.textContent = state.pendingPairCode
+      pairCodeBoxEl.classList.add('visible')
+    } else {
+      pairCodeBoxEl.classList.remove('visible')
+    }
+  }
   const activeTab = state.activeTab
   toggleTabBtn.disabled = !connected || !activeTab
   if (activeTab?.authorized) {
@@ -196,6 +211,29 @@ pairingUriInput.addEventListener('input', () => {
   pairingUriInput.value = ''
   connectWithCredentials(parsed.port, parsed.token)
 })
+
+if (quickPairBtn) {
+  quickPairBtn.addEventListener('click', () => {
+    quickPairBtn.disabled = true
+    statusEl.textContent = 'Requesting approval in CubePlex Desktop…'
+    if (pairPollTimer) clearInterval(pairPollTimer)
+    pairPollTimer = setInterval(refreshState, 400)
+    chrome.runtime.sendMessage({ type: 'request_pair' }, (res) => {
+      if (pairPollTimer) {
+        clearInterval(pairPollTimer)
+        pairPollTimer = null
+      }
+      quickPairBtn.disabled = false
+      if (chrome.runtime.lastError || !res?.ok) {
+        statusEl.textContent = chrome.runtime.lastError?.message || res?.error || 'Pairing failed.'
+        refreshState()
+        return
+      }
+      statusEl.textContent = `Connected to CubePlex Desktop on :${res.port}`
+      refreshState()
+    })
+  })
+}
 
 document.getElementById('auto-detect').addEventListener('click', () => {
   statusEl.textContent = 'Scanning for CubePlex Desktop…'

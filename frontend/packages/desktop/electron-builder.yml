@@ -16,6 +16,13 @@ extraResources:
     filter:
       - '**/*'
       - '!.gitkeep'
+  - from: ../browser-extension
+    to: browser-extension
+    filter:
+      - 'manifest.json'
+      - 'background.js'
+      - 'popup.html'
+      - 'popup.js'
 publish:
   - provider: github
     owner: cubeplex-ai

@@ -65,6 +65,13 @@ export interface BrowserTabItem {
   active: boolean
 }
 
+export interface BrowserPairingRequestDto {
+  requestId: string
+  code: string
+  origin: string
+  expiresAt: string
+}
+
 export interface BrowserBridgeState {
   connected: boolean
   relayPort: number | null
@@ -212,6 +219,14 @@ export interface CubeplexDesktopBridge {
     resumeKillSwitch(): Promise<void>
     disconnectBrowserTab(tabId: string): Promise<void>
     disconnectAllBrowserTabs(): Promise<void>
+    revealExtensionFolder?(): Promise<{ ok: boolean; path: string | null }>
+    openBrowserExtensionsPage?(
+      browser?: 'chrome' | 'edge' | 'arc',
+    ): Promise<{ ok: boolean; browser: string; url: string }>
+    getPendingBrowserPairings?(): Promise<BrowserPairingRequestDto[]>
+    respondBrowserPairing?(requestId: string, approved: boolean): Promise<boolean>
+    onBrowserPairingRequest?(cb: (req: BrowserPairingRequestDto) => void): () => void
+    onBrowserPairingResolved?(cb: (requestId: string) => void): () => void
     setGuiEnabled(enabled: boolean): Promise<void>
     refreshGuiStatus(): Promise<GuiBridgeState>
     openPrivacySettings(pane: 'accessibility' | 'screen'): Promise<void>
