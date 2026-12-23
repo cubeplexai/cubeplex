@@ -199,11 +199,14 @@ export class QuickEntryWindowController {
   ) => QuickEntryWindowLike
   private readonly getCursorDisplayWorkAreaFn?: () => Rectangle | null
   private readonly captureScreenFn: () => Promise<string | null>
+  private readonly hasCustomCaptureFn: boolean
 
   private overlayWindow: QuickEntryWindowLike | null = null
   private visible = false
   private currentHeight = QUICK_ENTRY_MIN_HEIGHT
   private loaded = false
+  private preCapturedScreenPromise: Promise<string | null> | null = null
+  private showSeq = 0
 
   constructor(opts: QuickEntryWindowOptions) {
     this.preloadPath = opts.preloadPath
@@ -213,6 +216,7 @@ export class QuickEntryWindowController {
     this.onOpenMainWindow = opts.onOpenMainWindow
     this.createWindowFn = opts.createWindow
     this.getCursorDisplayWorkAreaFn = opts.getCursorDisplayWorkArea
+    this.hasCustomCaptureFn = Boolean(opts.captureScreen)
     this.captureScreenFn = opts.captureScreen ?? (() => captureActiveScreenThumbnail())
   }
 
@@ -257,6 +261,7 @@ export class QuickEntryWindowController {
       y: bounds.y,
       frame: false,
       transparent: true,
+      ...(process.platform === 'darwin' ? { type: 'panel' as const } : {}),
       resizable: false,
       movable: true,
       minimizable: false,
@@ -357,6 +362,20 @@ export class QuickEntryWindowController {
     }
   }
 
+  private canPreCaptureScreen(): boolean {
+    if (this.hasCustomCaptureFn) return false
+    const electron = loadElectronSafely()
+    if (!electron?.desktopCapturer) return false
+    if (process.platform === 'darwin') {
+      try {
+        return electron.systemPreferences?.getMediaAccessStatus?.('screen') === 'granted'
+      } catch {
+        return false
+      }
+    }
+    return true
+  }
+
   show(): void {
     const win = this.ensureWindow()
     if (!win || win.isDestroyed()) return
@@ -371,18 +390,38 @@ export class QuickEntryWindowController {
     }
 
     this.loadContentIfNeeded(win)
-    try {
-      win.show()
-      win.focus()
-      this.visible = true
-      win.webContents.send?.('cubeplex:quick-entry:shown')
-    } catch {
-      this.visible = false
+    const seq = ++this.showSeq
+    const reveal = () => {
+      if (seq !== this.showSeq || win.isDestroyed()) return
+      try {
+        win.show()
+        win.focus()
+        this.visible = true
+        win.webContents.send?.('cubeplex:quick-entry:shown')
+      } catch {
+        this.visible = false
+      }
     }
+
+    if (this.canPreCaptureScreen()) {
+      const capturePromise = this.captureScreenFn().catch(() => null)
+      this.preCapturedScreenPromise = capturePromise
+      // Wait briefly so the screen snapshot completes before Quick Entry draws on top.
+      void Promise.race([
+        capturePromise,
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 150)),
+      ]).then(reveal)
+      return
+    }
+
+    this.preCapturedScreenPromise = null
+    reveal()
   }
 
   hide(): void {
+    this.showSeq += 1
     this.visible = false
+    this.preCapturedScreenPromise = null
     if (this.overlayWindow && !this.overlayWindow.isDestroyed()) {
       try {
         this.overlayWindow.hide()
@@ -439,11 +478,21 @@ export class QuickEntryWindowController {
       return { ok: false, attachedScreen: false }
     }
     const attachScreenContext = Boolean(input?.attachScreenContext)
+    const preCaptured = this.preCapturedScreenPromise
     this.hide()
 
     let screenThumbnailDataUrl: string | null = null
     if (attachScreenContext) {
-      screenThumbnailDataUrl = await this.captureScreenFn()
+      if (preCaptured) {
+        screenThumbnailDataUrl = await preCaptured
+      }
+      if (!screenThumbnailDataUrl) {
+        if (!this.hasCustomCaptureFn) {
+          // Give the OS compositor a brief beat to finish hiding the Quick Entry window.
+          await new Promise<void>((resolve) => setTimeout(resolve, 120))
+        }
+        screenThumbnailDataUrl = await this.captureScreenFn()
+      }
     }
 
     await this.onSubmit({
