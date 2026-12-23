@@ -9,6 +9,7 @@ let broadcastSeq = 0
 let connectionState = 'disconnected' // 'disconnected' | 'connecting' | 'connected' | 'reconnecting'
 let currentPort = null
 let currentToken = ''
+let connectAttemptId = 0
 let lastError = ''
 let manualDisconnect = false
 
@@ -530,12 +531,10 @@ function scheduleReconnect() {
 function connectRelay(port, token, opts = {}) {
   return new Promise((resolve) => {
     const retryOnFailure = opts.retryOnFailure !== false
-    const prevPort = currentPort
-    const prevToken = currentToken
-    const prevSocket = socket
+    const attemptId = ++connectAttemptId
 
-    clearReconnectTimer()
     if (retryOnFailure) {
+      clearReconnectTimer()
       stopKeepalive()
       manualDisconnect = false
       currentPort = port
@@ -565,19 +564,38 @@ function connectRelay(port, token, opts = {}) {
     }
 
     ws.addEventListener('open', () => {
-      if (retryOnFailure && socket !== ws) return
+      if (attemptId !== connectAttemptId || (retryOnFailure && socket !== ws)) {
+        try {
+          ws.close()
+        } catch {
+          // ignore
+        }
+        finish(false, 'Superseded by newer connection attempt')
+        return
+      }
       setTimeout(() => {
         if (ws.readyState !== WebSocket.OPEN) return
+        if (attemptId !== connectAttemptId) {
+          try {
+            ws.close()
+          } catch {
+            // ignore
+          }
+          finish(false, 'Superseded by newer connection attempt')
+          return
+        }
         if (!retryOnFailure) {
-          // Promote verified manual pair socket and cleanly retire any previous socket.
+          // Promote verified manual pair socket and cleanly retire any live socket.
+          clearReconnectTimer()
           stopKeepalive()
           manualDisconnect = false
+          const livePrior = socket
           currentPort = port
           currentToken = token
           socket = ws
-          if (prevSocket && prevSocket !== ws) {
+          if (livePrior && livePrior !== ws) {
             try {
-              prevSocket.close()
+              livePrior.close()
             } catch {
               // ignore
             }
@@ -607,10 +625,6 @@ function connectRelay(port, token, opts = {}) {
       const isAuthFailure = ev.code === 4401
       const reason = isAuthFailure ? 'Invalid pairing token' : `Relay closed (${ev.code})`
       if (!settled) {
-        if (!retryOnFailure) {
-          currentPort = prevPort
-          currentToken = prevToken
-        }
         finish(false, reason)
       }
       if (wasActive) {
@@ -624,10 +638,6 @@ function connectRelay(port, token, opts = {}) {
     })
 
     ws.addEventListener('error', () => {
-      if (!retryOnFailure && !settled) {
-        currentPort = prevPort
-        currentToken = prevToken
-      }
       finish(false, `Could not connect to 127.0.0.1:${port}`)
     })
 
