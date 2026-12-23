@@ -166,6 +166,7 @@ interface ChatWorkbenchProps {
   isGroupChat?: boolean
   authorizedRoots?: AuthorizedRoot[]
   authorizedTabs?: BrowserTabItem[]
+  externalMentionRef?: { seq: number; ref: ContextReference } | null
   onOpenExternalUrl: (url: string) => void
 }
 
@@ -591,6 +592,7 @@ export function ChatWorkbench({
   isGroupChat = false,
   authorizedRoots = [],
   authorizedTabs = [],
+  externalMentionRef = null,
   onOpenExternalUrl,
 }: ChatWorkbenchProps) {
   const [draft, setDraft] = useState('')
@@ -798,10 +800,55 @@ export function ChatWorkbench({
     return filterSlashCommands(slashCommands, query)
   }, [slashMenuOpen, draft, slashCommands])
 
+  const [localFileCandidates, setLocalFileCandidates] = useState<
+    Array<{ path: string; relativePath: string; rootLabel: string; name: string }>
+  >([])
+
+  useEffect(() => {
+    if (!externalMentionRef) return
+    setContextRefs((prev) =>
+      prev.some((r) => r.id === externalMentionRef.ref.id)
+        ? prev
+        : [...prev, externalMentionRef.ref],
+    )
+    textareaRef.current?.focus()
+  }, [externalMentionRef])
+
+  useEffect(() => {
+    if (!atMentionMatch || executionTarget !== 'desktop_device') {
+      setLocalFileCandidates([])
+      return
+    }
+    const searchFn = window.cubeplexDesktop?.localFiles?.search
+    if (!searchFn) {
+      setLocalFileCandidates([])
+      return
+    }
+    let active = true
+    const timer = setTimeout(() => {
+      void searchFn(atMentionMatch.query, 15)
+        .then((results) => {
+          if (active) setLocalFileCandidates(results)
+        })
+        .catch(() => {
+          if (active) setLocalFileCandidates([])
+        })
+    }, 120)
+    return () => {
+      active = false
+      clearTimeout(timer)
+    }
+  }, [atMentionMatch, executionTarget])
+
   const filteredContextItems = useMemo(() => {
     if (!atMentionMatch) return []
-    return filterContextCandidates(authorizedRoots, authorizedTabs, atMentionMatch.query)
-  }, [atMentionMatch, authorizedRoots, authorizedTabs])
+    return filterContextCandidates(
+      authorizedRoots,
+      authorizedTabs,
+      atMentionMatch.query,
+      localFileCandidates,
+    )
+  }, [atMentionMatch, authorizedRoots, authorizedTabs, localFileCandidates])
 
   const handleSelectContextRef = useCallback(
     (item: ContextReference) => {

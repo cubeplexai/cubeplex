@@ -65,7 +65,7 @@ export function formatRpcActionLabel(
       }
     }
   } else if (namespace === 'gui') {
-    const detail = compactPreview(params.app ?? params.target ?? params.text, 64)
+    const detail = compactPreview(params.app ?? params.target, 64)
     if (detail) return `gui.${method}: ${detail}`
   }
   return `${namespace}.${method}`

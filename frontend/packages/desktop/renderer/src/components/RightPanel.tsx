@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
+  Check,
+  Copy,
   FolderOpen,
   FolderPlus,
   Globe,
@@ -107,7 +109,28 @@ export function RightPanel({
 }: RightPanelProps) {
   const [envSubTab, setEnvSubTab] = useState<'files' | 'browser' | 'computer'>('files')
   const [panelWidth, setPanelWidth] = useState<number>(360)
+  const [copiedPairingUri, setCopiedPairingUri] = useState(false)
+  const [checkpointPaths, setCheckpointPaths] = useState<Set<string> | undefined>(undefined)
   const draggingRef = useRef(false)
+
+  useEffect(() => {
+    if (executionTarget !== 'desktop_device' || !window.cubeplexDesktop?.checkpoints) return
+    let active = true
+    void window.cubeplexDesktop.checkpoints
+      .list()
+      .then((list) => {
+        if (!active) return
+        const caseInsensitive = platform === 'macos' || platform === 'windows'
+        const set = new Set<string>(
+          list.map((cp) => (caseInsensitive ? cp.path.toLowerCase() : cp.path)),
+        )
+        setCheckpointPaths(set)
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [executionTarget, platform, bridgeState.changedFiles, messages.length])
 
   useEffect(() => {
     const onMouseMove = (e: MouseEvent) => {
@@ -492,6 +515,43 @@ export function RightPanel({
                   <div className="truncate font-mono text-[10px] text-muted-foreground">
                     {te(locale, 'relayToken')}: {bridgeState.browser.pairingToken}
                   </div>
+                  {bridgeState.browser.pairingUri && (
+                    <div className="flex items-center gap-1.5 pt-1">
+                      <div
+                        title={bridgeState.browser.pairingUri}
+                        className="min-w-0 flex-1 truncate rounded border border-border bg-muted/40 px-2 py-1 font-mono text-[10px] text-muted-foreground"
+                      >
+                        {bridgeState.browser.pairingUri}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const uri = bridgeState.browser.pairingUri
+                          if (!uri || !navigator.clipboard) return
+                          void navigator.clipboard.writeText(uri).then(() => {
+                            setCopiedPairingUri(true)
+                            setTimeout(() => setCopiedPairingUri(false), 1800)
+                          })
+                        }}
+                        className="inline-flex shrink-0 items-center gap-1 rounded border border-border px-2 py-1 text-[10px] font-medium text-foreground hover:bg-muted"
+                      >
+                        {copiedPairingUri ? (
+                          <Check className="size-3 text-emerald-500" />
+                        ) : (
+                          <Copy className="size-3" />
+                        )}
+                        <span>
+                          {copiedPairingUri
+                            ? locale === 'zh'
+                              ? '已复制'
+                              : 'Copied'
+                            : locale === 'zh'
+                              ? '复制配对链接'
+                              : 'Copy URI'}
+                        </span>
+                      </button>
+                    </div>
+                  )}
                   {bridgeState.browser.authorizedTabs.length > 0 && (
                     <button
                       type="button"
@@ -547,6 +607,7 @@ export function RightPanel({
                 <LocalTaskChangesPanel
                   changes={taskFileChanges}
                   fallbackPaths={bridgeState.changedFiles.map((f) => f.path)}
+                  availableCheckpointPaths={checkpointPaths}
                   platform={platform}
                   locale={locale}
                   onRevealPath={onRevealPath}

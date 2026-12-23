@@ -232,6 +232,7 @@ export class FloatingKillBarController {
   private pillWindow: FloatingKillBarWindowLike | null = null
   private visible = false
   private userDragged = false
+  private isProgrammaticMove = false
   private currentActionText: string | null = null
 
   constructor(opts: FloatingKillBarOptions) {
@@ -340,7 +341,9 @@ export class FloatingKillBarController {
     })
 
     win.on('moved', () => {
-      this.userDragged = true
+      if (!this.isProgrammaticMove) {
+        this.userDragged = true
+      }
     })
 
     win.on('closed', () => {
@@ -365,9 +368,12 @@ export class FloatingKillBarController {
       const workArea = this.resolvePrimaryWorkArea()
       if (workArea) {
         try {
+          this.isProgrammaticMove = true
           win.setBounds(computeFloatingKillBarBounds(workArea))
         } catch {
           // Ignore positioning errors if display changed mid-call.
+        } finally {
+          this.isProgrammaticMove = false
         }
       }
     }

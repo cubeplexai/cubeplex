@@ -683,6 +683,10 @@ function probePort(port, token) {
 }
 
 async function autoDetectDesktop() {
+  if (socket && socket.readyState === WebSocket.OPEN && currentPort) {
+    return { ok: true, port: currentPort, connected: true }
+  }
+
   const stored = await chrome.storage.local.get(['port', 'token'])
   const savedPort = Number(stored?.port)
   const savedToken = typeof stored?.token === 'string' ? stored.token.trim() : ''
@@ -806,10 +810,13 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       sendResponse({ ok: false, error: 'Invalid port or pairing token' })
       return false
     }
-    void chrome.storage.local
-      .set({ port, token })
-      .then(() => connectRelay(port, token))
-      .then((res) => sendResponse(res))
+    void connectRelay(port, token)
+      .then(async (res) => {
+        if (res?.ok) {
+          await chrome.storage.local.set({ port, token })
+        }
+        sendResponse(res)
+      })
       .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }))
     return true
   }

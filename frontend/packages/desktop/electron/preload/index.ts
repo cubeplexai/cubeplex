@@ -148,6 +148,7 @@ const bridge: CubeplexDesktopBridge = {
         ipcRenderer.removeListener('cubeplex:app:quick-entry-submit', listener)
       }
     },
+    markRendererReady: () => ipcRenderer.invoke('cubeplex:app:renderer-ready'),
   },
   quickEntry: {
     submit: (payload) => ipcRenderer.invoke('cubeplex:quick-entry:submit', payload),
@@ -155,6 +156,13 @@ const bridge: CubeplexDesktopBridge = {
     resize: (height: number) => ipcRenderer.invoke('cubeplex:quick-entry:resize', height),
     openMainWindow: () => ipcRenderer.invoke('cubeplex:quick-entry:open-main'),
     captureScreen: () => ipcRenderer.invoke('cubeplex:quick-entry:capture-screen'),
+    onShown: (cb: () => void) => {
+      const listener = () => cb()
+      ipcRenderer.on('cubeplex:quick-entry:shown', listener)
+      return () => {
+        ipcRenderer.removeListener('cubeplex:quick-entry:shown', listener)
+      }
+    },
   },
   localFiles: {
     listDir: (dirPath: string) => ipcRenderer.invoke('cubeplex:files:list-dir', dirPath),

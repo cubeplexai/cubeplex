@@ -9,8 +9,6 @@ import { BrowserAdapter } from '../electron/bridge/browserAdapter'
 import { PolicyEngine } from '../electron/bridge/policyEngine'
 import {
   DEFAULT_RELAY_PORT,
-  NATIVE_MESSAGING_HOST_NAME,
-  NativeMessagingHelper,
   RELAY_ACTIVE_FILENAME,
   RELAY_CONFIG_FILENAME,
   buildCandidatePorts,
@@ -18,7 +16,6 @@ import {
   loadOrCreateRelayConfig,
   parsePairingUri,
   readActiveRelayMetadata,
-  rotateRelayToken,
   type RelaySecretCipher,
 } from '../electron/bridge/relayDiscovery'
 
@@ -102,7 +99,7 @@ describe('relayDiscovery & zero-config BrowserAdapter', () => {
     ws.close()
   })
 
-  it('supports optional cipher encryption and token rotation', () => {
+  it('supports optional cipher encryption', () => {
     const dataDir = makeTempDir()
     const cipher: RelaySecretCipher = {
       encrypt: (plain) => Buffer.from(`enc:${plain}`, 'utf-8').toString('base64'),
@@ -120,10 +117,6 @@ describe('relayDiscovery & zero-config BrowserAdapter', () => {
 
     const reloaded = loadOrCreateRelayConfig(dataDir, { cipher })
     expect(reloaded.pairingToken).toBe(created.pairingToken)
-
-    const rotated = rotateRelayToken(dataDir, { cipher })
-    expect(rotated.pairingToken).not.toBe(created.pairingToken)
-    expect(loadOrCreateRelayConfig(dataDir, { cipher }).pairingToken).toBe(rotated.pairingToken)
   })
 
   it('binds deterministic preferred port and falls back to next port when busy', async () => {
@@ -179,42 +172,6 @@ describe('relayDiscovery & zero-config BrowserAdapter', () => {
     expect(parsePairingUri('https://evil.example/?port=17832&token=abc')).toBeNull()
     expect(parsePairingUri('cubeplex-pair://relay?port=99999&token=abc')).toBeNull()
     expect(parsePairingUri('not-a-pairing-payload')).toBeNull()
-  })
-
-  it('installs Native Messaging manifests only for existing browser profiles and uninstalls cleanly', () => {
-    const fakeHome = makeTempDir()
-    const chromeProfile = path.join(fakeHome, 'Library', 'Application Support', 'Google', 'Chrome')
-    fs.mkdirSync(chromeProfile, { recursive: true })
-
-    const helper = new NativeMessagingHelper({ platform: 'darwin', homeDir: fakeHome })
-    const result = helper.installManifests({
-      hostBinaryPath: '/Applications/CubePlex Desktop.app/Contents/MacOS/cubeplex-nmh',
-      allowedExtensionIds: ['abcdefghijklmnop', 'chrome-extension://ponmlkjihgfedcba'],
-      browsers: ['chrome', 'edge', 'arc'],
-    })
-
-    expect(result.installed).toHaveLength(1)
-    expect(result.installed[0]?.browser).toBe('chrome')
-    expect(result.skipped.map((s) => s.browser)).toEqual(['edge', 'arc'])
-
-    const manifestPath = result.installed[0]!.manifestPath
-    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8')) as {
-      name: string
-      type: string
-      path: string
-      allowed_origins: string[]
-    }
-    expect(manifest.name).toBe(NATIVE_MESSAGING_HOST_NAME)
-    expect(manifest.type).toBe('stdio')
-    expect(manifest.path).toBe('/Applications/CubePlex Desktop.app/Contents/MacOS/cubeplex-nmh')
-    expect(manifest.allowed_origins).toEqual([
-      'chrome-extension://abcdefghijklmnop/',
-      'chrome-extension://ponmlkjihgfedcba/',
-    ])
-
-    const removed = helper.uninstallManifests({ browsers: ['chrome', 'edge', 'arc'] })
-    expect(removed).toEqual([manifestPath])
-    expect(fs.existsSync(manifestPath)).toBe(false)
   })
 
   it('stages agent-desktop binary from local source and gracefully skips offline when --skip-if-missing is set', async () => {

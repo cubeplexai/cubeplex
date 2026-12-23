@@ -16,6 +16,7 @@
  *   GITHUB_TOKEN           Optional token for GitHub API / release downloads
  */
 
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -68,8 +69,7 @@ export function getExecutableName(platform) {
 }
 
 export function getAssetName(platform, arch) {
-  const platformTag =
-    platform === 'darwin' ? 'darwin' : platform === 'win32' ? 'windows' : 'linux'
+  const platformTag = platform === 'darwin' ? 'darwin' : platform === 'win32' ? 'windows' : 'linux'
   const archTag = arch === 'arm64' ? 'arm64' : 'x64'
   const ext = platform === 'win32' ? '.exe' : ''
   return `agent-desktop-${platformTag}-${archTag}${ext}`
@@ -95,12 +95,21 @@ function ensureOutDir(outDir) {
   fs.mkdirSync(outDir, { recursive: true })
 }
 
-async function downloadFile(downloadUrl, destPath) {
+function isGitHubApiOrWebOrigin(rawUrl) {
+  try {
+    const { origin } = new URL(rawUrl)
+    return origin === 'https://github.com' || origin === 'https://api.github.com'
+  } catch {
+    return false
+  }
+}
+
+async function downloadFile(downloadUrl, destPath, expectedSha256 = '') {
   const headers = {
     'User-Agent': 'cubeplex-desktop-packager',
     Accept: 'application/octet-stream',
   }
-  if (process.env.GITHUB_TOKEN) {
+  if (process.env.GITHUB_TOKEN && isGitHubApiOrWebOrigin(downloadUrl)) {
     headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`
   }
 
@@ -113,6 +122,15 @@ async function downloadFile(downloadUrl, destPath) {
   const bytes = Buffer.from(arrayBuffer)
   if (bytes.length === 0) {
     throw new Error(`Downloaded empty file from ${downloadUrl}`)
+  }
+
+  if (expectedSha256) {
+    const actual = crypto.createHash('sha256').update(bytes).digest('hex')
+    if (actual.toLowerCase() !== expectedSha256.trim().toLowerCase()) {
+      throw new Error(
+        `SHA-256 mismatch for ${downloadUrl}: expected ${expectedSha256}, got ${actual}`,
+      )
+    }
   }
 
   const tmpPath = `${destPath}.tmp`
@@ -148,8 +166,9 @@ export async function stageAgentDesktop(rawArgs = parseArgs(process.argv.slice(2
   }
 
   const downloadUrl = buildDownloadUrl(rawArgs)
+  const expectedSha256 = rawArgs.sha256 || process.env.AGENT_DESKTOP_SHA256 || ''
   try {
-    const bytes = await downloadFile(downloadUrl, destPath)
+    const bytes = await downloadFile(downloadUrl, destPath, expectedSha256)
     makeExecutable(destPath, rawArgs.platform)
     console.log(
       `[fetch-agent-desktop] Downloaded ${bytes} bytes (${rawArgs.platform}/${rawArgs.arch}) -> ${destPath}`,

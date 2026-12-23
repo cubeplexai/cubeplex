@@ -69,7 +69,20 @@ const UNSAFE_UNQUOTED_SHELL_CHARS = new Set([
   '#',
 ])
 
-const UNSAFE_DOUBLE_QUOTED_SHELL_CHARS = new Set(['`', '$', '\\'])
+const UNSAFE_DOUBLE_QUOTED_SHELL_CHARS = new Set([
+  '`',
+  '$',
+  '\\',
+  ';',
+  '&',
+  '|',
+  '<',
+  '>',
+  '(',
+  ')',
+])
+// PowerShell treats Unicode curly quotes and en/em dashes as syntax tokens.
+const UNSAFE_UNICODE_SHELL_CHARS_RE = /[\u2018-\u201f\u2013\u2014]/
 
 const BLOCKED_SHELL_SUGGESTION_BINARIES = new Set([
   'sh',
@@ -157,7 +170,12 @@ const BROWSER_DOMAIN_RE = /^(\*\.)?(localhost|[a-z0-9-]+(\.[a-z0-9-]+)+)$/
  */
 export function tokenizeSafeShellCommand(command: string): string[] | null {
   if (typeof command !== 'string') return null
-  if (command.includes('\0') || command.includes('\n') || command.includes('\r')) {
+  if (
+    command.includes('\0') ||
+    command.includes('\n') ||
+    command.includes('\r') ||
+    UNSAFE_UNICODE_SHELL_CHARS_RE.test(command)
+  ) {
     return null
   }
   const trimmed = command.trim()

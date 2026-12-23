@@ -173,6 +173,8 @@ function validateSafeLocalPath(targetPath: string, allowedDirs: string[]): strin
 }
 
 let mainWindow: BrowserWindow | null = null
+let rendererReady = false
+const pendingWindowEvents: Array<{ channel: string; payload: unknown }> = []
 let isQuitting = false
 let pendingDeepLinkUrl: string | null = null
 let deepLinkHandler: ((url: string) => void) | null = null
@@ -180,6 +182,27 @@ let deepLinkHandler: ((url: string) => void) | null = null
 function sendToWindow(channel: string, payload: unknown): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send(channel, payload)
+  }
+}
+
+function sendOrQueueToWindow(channel: string, payload: unknown): void {
+  if (mainWindow && !mainWindow.isDestroyed() && rendererReady) {
+    mainWindow.webContents.send(channel, payload)
+    return
+  }
+  pendingWindowEvents.push({ channel, payload })
+  if (pendingWindowEvents.length > 20) {
+    pendingWindowEvents.shift()
+  }
+}
+
+function flushPendingWindowEvents(): void {
+  if (!mainWindow || mainWindow.isDestroyed() || !rendererReady) return
+  while (pendingWindowEvents.length > 0) {
+    const next = pendingWindowEvents.shift()
+    if (next) {
+      mainWindow.webContents.send(next.channel, next.payload)
+    }
   }
 }
 
@@ -689,11 +712,11 @@ async function bootstrap(): Promise<void> {
       locale: settings.locale,
       onNewChat: () => {
         showOrCreateWindow()
-        sendToWindow('cubeplex:app:new-chat', null)
+        sendOrQueueToWindow('cubeplex:app:new-chat', null)
       },
       onOpenSettings: () => {
         showOrCreateWindow()
-        sendToWindow('cubeplex:app:open-settings', null)
+        sendOrQueueToWindow('cubeplex:app:open-settings', null)
       },
       onQuit: () => {
         isQuitting = true
@@ -701,6 +724,11 @@ async function bootstrap(): Promise<void> {
       },
     })
   }
+
+  ipcMain.handle('cubeplex:app:renderer-ready', () => {
+    rendererReady = true
+    flushPendingWindowEvents()
+  })
 
   ipcMain.handle('cubeplex:settings:get', () => settings)
   ipcMain.handle('cubeplex:settings:update', (_ev, patch: Partial<DesktopSettings>) => {
@@ -854,7 +882,7 @@ async function bootstrap(): Promise<void> {
     distIndexPath,
     onSubmit: (payload) => {
       showOrCreateWindow()
-      sendToWindow('cubeplex:app:quick-entry-submit', payload)
+      sendOrQueueToWindow('cubeplex:app:quick-entry-submit', payload)
     },
     onOpenMainWindow: showOrCreateWindow,
   })
@@ -976,11 +1004,13 @@ async function bootstrap(): Promise<void> {
 
     mainWindow.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
       if (isMainFrame && !isInPlace) {
+        rendererReady = false
         resolveAllPendingApprovalsAsDeny()
       }
     })
 
     mainWindow.webContents.on('render-process-gone', () => {
+      rendererReady = false
       resolveAllPendingApprovalsAsDeny()
     })
 
@@ -994,6 +1024,7 @@ async function bootstrap(): Promise<void> {
     })
 
     mainWindow.on('closed', () => {
+      rendererReady = false
       stopTrackingWindowState?.()
       stopTrackingWindowState = null
       resolveAllPendingApprovalsAsDeny()
@@ -1034,7 +1065,7 @@ async function bootstrap(): Promise<void> {
       onShowWindow: showOrCreateWindow,
       onNewChat: () => {
         showOrCreateWindow()
-        sendToWindow('cubeplex:app:new-chat', null)
+        sendOrQueueToWindow('cubeplex:app:new-chat', null)
       },
       onTriggerKillSwitch: triggerEmergencyStop,
       onResumeKillSwitch: resumeFromKillSwitch,
