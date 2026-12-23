@@ -1017,7 +1017,11 @@ async function bootstrap(): Promise<void> {
     mainWindow.focus()
   }
 
-  const trayIconPath = path.resolve(__dirname, '../../assets/icon.png')
+  const trayTemplatePath = path.resolve(__dirname, '../../assets/trayTemplate.png')
+  const trayIconPath =
+    process.platform === 'darwin' && fs.existsSync(trayTemplatePath)
+      ? trayTemplatePath
+      : path.resolve(__dirname, '../../assets/icon.png')
   trayManager = new TrayManager({
     iconPath: trayIconPath,
     initialState: {
