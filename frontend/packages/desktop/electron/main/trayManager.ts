@@ -74,6 +74,10 @@ export function createTrayIcon(
   if (image.isEmpty()) {
     return image
   }
+  if (platform === 'darwin' && iconPath.endsWith('Template.png')) {
+    image.setTemplateImage(true)
+    return image
+  }
   const size = platform === 'darwin' ? 18 : 16
   const resized = image.resize({ width: size, height: size })
   if (platform === 'darwin') {
