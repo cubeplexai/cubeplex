@@ -92,6 +92,7 @@ import { ServerLoginScreen } from './components/ServerLoginScreen'
 import { Sidebar } from './components/Sidebar'
 import { ChatWorkbench, type ApprovalMode } from './components/ChatWorkbench'
 import { RightPanel, type RightPanelTab } from './components/RightPanel'
+import type { CloudSandboxTab } from './components/CloudSandboxPanel'
 import { SettingsModal } from './components/SettingsModal'
 import { OnboardingModal } from './components/OnboardingModal'
 import { ConversationSearchModal } from './components/ConversationSearchModal'
@@ -154,6 +155,7 @@ export function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
   const [rightPanelOpen, setRightPanelOpen] = useState(false)
   const [rightPanelTab, setRightPanelTab] = useState<RightPanelTab>('environment')
+  const [cloudSandboxTab, setCloudSandboxTab] = useState<CloudSandboxTab>('files')
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [searchOpen, setSearchOpen] = useState(false)
   const [unreadConversationIds, setUnreadConversationIds] = useState<Record<string, true>>({})
@@ -2286,6 +2288,18 @@ export function App() {
         platform={bridge.platform}
         rightPanelOpen={rightPanelOpen}
         onToggleRightPanel={() => setRightPanelOpen((v) => !v)}
+        activeCloudSandboxTab={
+          rightPanelOpen && rightPanelTab === 'environment' ? cloudSandboxTab : null
+        }
+        onOpenCloudSandboxTab={(nextTab) => {
+          if (rightPanelOpen && rightPanelTab === 'environment' && cloudSandboxTab === nextTab) {
+            setRightPanelOpen(false)
+            return
+          }
+          setCloudSandboxTab(nextTab)
+          setRightPanelTab('environment')
+          setRightPanelOpen(true)
+        }}
         onSend={handleSend}
         onSteer={handleSteer}
         onCancelSteer={handleCancelSteer}
@@ -2407,6 +2421,8 @@ export function App() {
                 }
               : undefined
           }
+          cloudSandboxTab={cloudSandboxTab}
+          onChangeCloudSandboxTab={setCloudSandboxTab}
         />
       )}
 
