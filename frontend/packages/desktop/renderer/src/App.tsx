@@ -61,6 +61,7 @@ import type {
   ServerProfile,
 } from '@shared/types'
 import { createDesktopApiClient, getDesktopBridge } from './lib/desktopBridge'
+import { resolveSystemLocale } from '@shared/locale'
 import { t } from './lib/i18n'
 import { te } from './lib/i18nExtended'
 import {
@@ -110,12 +111,15 @@ export function App() {
   const [auth, setAuth] = useState<AuthState | null>(null)
   const [bootstrapError, setBootstrapError] = useState<string | null>(null)
   const [settingsLoaded, setSettingsLoaded] = useState(false)
-  const [settings, setSettings] = useState<DesktopSettings>({
+  const [settings, setSettings] = useState<DesktopSettings>(() => ({
     hideToTrayOnClose: false,
     theme: 'system',
-    locale: 'en',
+    locale: resolveSystemLocale(
+      typeof navigator !== 'undefined' ? (navigator.languages ?? [navigator.language]) : [],
+    ),
+    localePreference: 'system',
     onboardingCompleted: true,
-  })
+  }))
   const [onboardingOpen, setOnboardingOpen] = useState(false)
 
   const [user, setUser] = useState<MeResult | null>(null)

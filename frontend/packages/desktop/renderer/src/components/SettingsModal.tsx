@@ -156,14 +156,15 @@ export function SettingsModal({
                     </label>
                     <select
                       id="desktop-locale-select"
-                      value={settings.locale}
+                      value={settings.localePreference ?? 'system'}
                       onChange={(e) =>
                         void onUpdateSettings({
-                          locale: e.target.value as DesktopSettings['locale'],
+                          localePreference: e.target.value as DesktopSettings['localePreference'],
                         })
                       }
                       className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs text-foreground outline-none focus:border-primary"
                     >
+                      <option value="system">{t(locale, 'system')}</option>
                       <option value="en">English</option>
                       <option value="zh">简体中文</option>
                     </select>

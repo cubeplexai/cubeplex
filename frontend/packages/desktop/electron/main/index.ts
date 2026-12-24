@@ -44,11 +44,14 @@ import { PolicyEngine, resolveCanonicalPath } from '../bridge/policyEngine'
 import { ShellRunner } from '../bridge/shellRunner'
 import { SkillCacheManager } from '../bridge/skillCacheManager'
 import { BridgeWsClient } from '../bridge/wsClient'
+import { resolveSystemLocale } from '../shared/locale'
 import {
   DEFAULT_DESKTOP_SHORTCUTS,
   type AuthState,
   type BridgeStateSnapshot,
   type DesktopApprovalMode,
+  type DesktopLocale,
+  type DesktopLocalePreference,
   type DesktopPlatform,
   type DesktopSettings,
   type DesktopShortcuts,
@@ -71,9 +74,24 @@ const DEFAULT_SETTINGS: DesktopSettings = {
   hideToTrayOnClose: false,
   theme: 'system',
   locale: 'en',
+  localePreference: 'system',
   onboardingCompleted: false,
   openAtLogin: false,
   shortcuts: { ...DEFAULT_DESKTOP_SHORTCUTS },
+}
+
+function detectSystemLocale(): DesktopLocale {
+  try {
+    const preferred =
+      typeof app.getPreferredSystemLanguages === 'function' ? app.getPreferredSystemLanguages() : []
+    if (preferred.length > 0) {
+      return resolveSystemLocale(preferred)
+    }
+    const single = typeof app.getLocale === 'function' ? app.getLocale() : ''
+    return resolveSystemLocale(single ? [single] : [])
+  } catch {
+    return 'en'
+  }
 }
 
 function createSafeStorageCipher(): TokenCipher {
@@ -105,11 +123,31 @@ function isAllowedExternalUrl(raw: string): boolean {
 
 const VALID_THEMES = new Set<DesktopSettings['theme']>(['light', 'dark', 'system'])
 const VALID_LOCALES = new Set<DesktopSettings['locale']>(['en', 'zh'])
+const VALID_LOCALE_PREFS = new Set<DesktopLocalePreference>(['system', 'en', 'zh'])
 
 function sanitizeSettingsPatch(current: DesktopSettings, patch: unknown): DesktopSettings {
   if (!patch || typeof patch !== 'object') return current
   const raw = patch as Record<string, unknown>
   const currentShortcuts = current.shortcuts ?? DEFAULT_DESKTOP_SHORTCUTS
+  let nextPreference: DesktopLocalePreference = current.localePreference ?? 'system'
+  let nextLocale: DesktopLocale = current.locale
+
+  if (
+    typeof raw.localePreference === 'string' &&
+    VALID_LOCALE_PREFS.has(raw.localePreference as DesktopLocalePreference)
+  ) {
+    nextPreference = raw.localePreference as DesktopLocalePreference
+    nextLocale = nextPreference === 'system' ? detectSystemLocale() : nextPreference
+  } else if (
+    typeof raw.locale === 'string' &&
+    VALID_LOCALES.has(raw.locale as DesktopSettings['locale'])
+  ) {
+    nextPreference = raw.locale as DesktopLocale
+    nextLocale = raw.locale as DesktopLocale
+  } else if (nextPreference === 'system') {
+    nextLocale = detectSystemLocale()
+  }
+
   return {
     hideToTrayOnClose:
       typeof raw.hideToTrayOnClose === 'boolean'
@@ -119,10 +157,8 @@ function sanitizeSettingsPatch(current: DesktopSettings, patch: unknown): Deskto
       typeof raw.theme === 'string' && VALID_THEMES.has(raw.theme as DesktopSettings['theme'])
         ? (raw.theme as DesktopSettings['theme'])
         : current.theme,
-    locale:
-      typeof raw.locale === 'string' && VALID_LOCALES.has(raw.locale as DesktopSettings['locale'])
-        ? (raw.locale as DesktopSettings['locale'])
-        : current.locale,
+    locale: nextLocale,
+    localePreference: nextPreference,
     onboardingCompleted:
       typeof raw.onboardingCompleted === 'boolean'
         ? raw.onboardingCompleted
@@ -212,13 +248,26 @@ function resolvePlatform(): DesktopPlatform {
 }
 
 function loadSettings(dataDir: string): DesktopSettings {
+  const systemLocale = detectSystemLocale()
   try {
     const raw = fs.readFileSync(path.join(dataDir, 'settings.json'), 'utf-8')
     const parsed = JSON.parse(raw) as Partial<DesktopSettings>
+    const pref: DesktopLocalePreference =
+      typeof parsed.localePreference === 'string' &&
+      VALID_LOCALE_PREFS.has(parsed.localePreference as DesktopLocalePreference)
+        ? (parsed.localePreference as DesktopLocalePreference)
+        : 'system'
+    const resolvedLocale: DesktopLocale =
+      pref === 'system'
+        ? systemLocale
+        : VALID_LOCALES.has(pref)
+          ? pref
+          : (parsed.locale ?? systemLocale)
     return {
       hideToTrayOnClose: parsed.hideToTrayOnClose ?? DEFAULT_SETTINGS.hideToTrayOnClose,
       theme: parsed.theme ?? DEFAULT_SETTINGS.theme,
-      locale: parsed.locale ?? DEFAULT_SETTINGS.locale,
+      locale: resolvedLocale,
+      localePreference: pref,
       onboardingCompleted: parsed.onboardingCompleted ?? DEFAULT_SETTINGS.onboardingCompleted,
       openAtLogin: parsed.openAtLogin ?? DEFAULT_SETTINGS.openAtLogin,
       shortcuts: sanitizeShortcutsPatch(DEFAULT_DESKTOP_SHORTCUTS, parsed.shortcuts),
@@ -226,6 +275,8 @@ function loadSettings(dataDir: string): DesktopSettings {
   } catch {
     return {
       ...DEFAULT_SETTINGS,
+      locale: systemLocale,
+      localePreference: 'system',
       shortcuts: { ...DEFAULT_DESKTOP_SHORTCUTS },
     }
   }
