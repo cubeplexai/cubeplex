@@ -3,6 +3,8 @@ import {
   ChevronUp,
   Cloud,
   FileText,
+  FolderOpen,
+  Globe,
   Laptop,
   ListChecks,
   Loader2,
@@ -10,6 +12,7 @@ import {
   Share2,
   Shield,
   Table2,
+  TerminalSquare,
   Workflow,
 } from 'lucide-react'
 import {
@@ -146,6 +149,8 @@ interface ChatWorkbenchProps {
   platform: DesktopPlatform
   rightPanelOpen: boolean
   onToggleRightPanel: () => void
+  activeCloudSandboxTab?: 'files' | 'browser' | 'terminal' | null
+  onOpenCloudSandboxTab?: (tab: 'files' | 'browser' | 'terminal') => void
   onSend: (content: string) => Promise<boolean>
   onSteer?: (content: string) => Promise<boolean>
   onCancelSteer?: (steerId: string) => void
@@ -572,6 +577,8 @@ export function ChatWorkbench({
   platform,
   rightPanelOpen,
   onToggleRightPanel,
+  activeCloudSandboxTab = null,
+  onOpenCloudSandboxTab,
   onSend,
   onSteer,
   onCancelSteer,
@@ -981,6 +988,50 @@ export function ChatWorkbench({
                 </span>
               )}
             </button>
+          )}
+          {onOpenCloudSandboxTab && workspaceId && executionTarget === 'cloud_sandbox' && (
+            <>
+              <div className="flex items-center gap-0.5">
+                {(
+                  [
+                    {
+                      tab: 'files',
+                      Icon: FolderOpen,
+                      label: locale === 'zh' ? '云端文件' : 'Cloud Files',
+                    },
+                    {
+                      tab: 'browser',
+                      Icon: Globe,
+                      label: locale === 'zh' ? '云端浏览器' : 'Cloud Browser',
+                    },
+                    {
+                      tab: 'terminal',
+                      Icon: TerminalSquare,
+                      label: locale === 'zh' ? '云端终端' : 'Cloud Terminal',
+                    },
+                  ] as const
+                ).map(({ tab, Icon, label }) => {
+                  const isActive = rightPanelOpen && activeCloudSandboxTab === tab
+                  return (
+                    <button
+                      key={tab}
+                      type="button"
+                      onClick={() => onOpenCloudSandboxTab(tab)}
+                      aria-label={label}
+                      title={label}
+                      className={`grid size-7 place-items-center rounded-md border transition-colors ${
+                        isActive
+                          ? 'border-border bg-muted text-foreground'
+                          : 'border-transparent text-muted-foreground hover:bg-muted hover:text-foreground'
+                      }`}
+                    >
+                      <Icon className="size-3.5" />
+                    </button>
+                  )
+                })}
+              </div>
+              <div className="mx-0.5 h-4 w-px bg-border/80" />
+            </>
           )}
           <button
             type="button"

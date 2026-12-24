@@ -23,7 +23,7 @@ import { te } from '../lib/i18nExtended'
 import { extractTaskFileChanges } from '../lib/taskFileChanges'
 import { ArtifactsPanel } from './ArtifactsPanel'
 import { BackgroundTasksPanel } from './BackgroundTasksPanel'
-import { CloudSandboxPanel } from './CloudSandboxPanel'
+import { CloudSandboxPanel, type CloudSandboxTab } from './CloudSandboxPanel'
 import {
   LocalFileTree,
   type LocalFileMentionTarget,
@@ -68,6 +68,8 @@ interface RightPanelProps {
   onReadFilePreview?: (filePath: string) => Promise<LocalFilePreviewResult>
   onMentionFile?: (target: LocalFileMentionTarget) => void
   onRevertFile?: (filePath: string) => void | Promise<void>
+  cloudSandboxTab?: CloudSandboxTab
+  onChangeCloudSandboxTab?: (tab: CloudSandboxTab) => void
 }
 
 const MIN_PANEL_WIDTH = 280
@@ -107,6 +109,8 @@ export function RightPanel({
   onReadFilePreview,
   onMentionFile,
   onRevertFile,
+  cloudSandboxTab = 'files',
+  onChangeCloudSandboxTab,
 }: RightPanelProps) {
   const [envSubTab, setEnvSubTab] = useState<'files' | 'browser' | 'computer'>('files')
   const [panelWidth, setPanelWidth] = useState<number>(360)
@@ -137,12 +141,23 @@ export function RightPanel({
   }, [executionTarget, platform, bridgeState.changedFiles, messages.length])
 
   useEffect(() => {
+    if (
+      tab === 'environment' &&
+      executionTarget === 'cloud_sandbox' &&
+      (cloudSandboxTab === 'browser' || cloudSandboxTab === 'terminal')
+    ) {
+      setPanelWidth((prev) => {
+        const comfortable = Math.min(680, Math.max(520, Math.round(window.innerWidth * 0.5)))
+        return prev < comfortable ? comfortable : prev
+      })
+    }
+  }, [tab, executionTarget, cloudSandboxTab])
+
+  useEffect(() => {
     const onMouseMove = (e: MouseEvent) => {
       if (!draggingRef.current) return
-      const next = Math.min(
-        MAX_PANEL_WIDTH,
-        Math.max(MIN_PANEL_WIDTH, window.innerWidth - e.clientX),
-      )
+      const dynamicMax = Math.max(MAX_PANEL_WIDTH, Math.round(window.innerWidth * 0.72))
+      const next = Math.min(dynamicMax, Math.max(MIN_PANEL_WIDTH, window.innerWidth - e.clientX))
       setPanelWidth(next)
     }
     const onMouseUp = () => {
@@ -308,7 +323,13 @@ export function RightPanel({
         </button>
       </div>
 
-      <div className="flex-1 overflow-y-auto p-4 text-xs">
+      <div
+        className={
+          tab === 'environment' && executionTarget === 'cloud_sandbox'
+            ? 'flex min-h-0 flex-1 flex-col overflow-hidden text-xs'
+            : 'flex-1 overflow-y-auto p-4 text-xs'
+        }
+      >
         {tab === 'tasks' ? (
           <BackgroundTasksPanel
             apiClient={apiClient}
@@ -334,6 +355,8 @@ export function RightPanel({
             baseUrl={baseUrl}
             workspaceId={workspaceId}
             conversationId={conversationId}
+            activeTab={cloudSandboxTab}
+            onChangeTab={onChangeCloudSandboxTab}
             refreshKey={artifactsRefreshKey}
             locale={locale}
             onOpenExternalUrl={onOpenExternalUrl}

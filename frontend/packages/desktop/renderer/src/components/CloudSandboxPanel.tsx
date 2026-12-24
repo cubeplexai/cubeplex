@@ -15,8 +15,11 @@ import {
   Globe,
   Hand,
   Loader2,
+  Maximize2,
+  Minimize2,
   RefreshCw,
   Terminal,
+  X,
 } from 'lucide-react'
 import type { ApiClient } from '@cubeplex/core'
 import type { DesktopLocale } from '@shared/types'
@@ -44,12 +47,54 @@ export interface CloudSandboxPanelProps {
   workspaceId: string | null
   conversationId: string | null
   initialTab?: CloudSandboxTab
+  activeTab?: CloudSandboxTab
+  onChangeTab?: (tab: CloudSandboxTab) => void
   refreshKey?: number
   locale?: DesktopLocale
   onOpenExternalUrl: (url: string) => void
 }
 
 const KEEPALIVE_MS = 30_000
+const DESKTOP_ASPECT = 1280 / 900
+
+function useContainedSize(aspect: number): {
+  ref: React.RefObject<HTMLDivElement | null>
+  width: number
+  height: number
+} {
+  const ref = useRef<HTMLDivElement | null>(null)
+  const [size, setSize] = useState({ width: 0, height: 0 })
+
+  useEffect(() => {
+    const el = ref.current
+    if (!el) return
+    const measure = (w: number, h: number) => {
+      if (w <= 0 || h <= 0) {
+        setSize({ width: 0, height: 0 })
+        return
+      }
+      let width = w
+      let height = width / aspect
+      if (height > h) {
+        height = h
+        width = height * aspect
+      }
+      setSize({ width: Math.round(width), height: Math.round(height) })
+    }
+    const ro = new ResizeObserver((entries) => {
+      const entry = entries[0]
+      if (!entry) return
+      measure(entry.contentRect.width, entry.contentRect.height)
+    })
+    ro.observe(el)
+    if (el.clientWidth > 0 && el.clientHeight > 0) {
+      measure(el.clientWidth, el.clientHeight)
+    }
+    return () => ro.disconnect()
+  }, [aspect])
+
+  return { ref, width: size.width, height: size.height }
+}
 
 const COPY = {
   en: {
@@ -81,6 +126,8 @@ const COPY = {
     terminalDisconnected: 'Terminal session disconnected.',
     reconnect: 'Reconnect',
     retry: 'Retry',
+    expand: 'Expand',
+    collapse: 'Exit fullscreen',
   },
   zh: {
     filesTab: '文件',
@@ -110,6 +157,8 @@ const COPY = {
     terminalDisconnected: '终端会话已断开。',
     reconnect: '重新连接',
     retry: '重试',
+    expand: '放大查看',
+    collapse: '退出放大',
   },
 } as const
 
@@ -191,12 +240,25 @@ export function CloudSandboxPanel({
   workspaceId,
   conversationId,
   initialTab = 'files',
+  activeTab,
+  onChangeTab,
   refreshKey = 0,
   locale = 'en',
   onOpenExternalUrl,
 }: CloudSandboxPanelProps) {
   const copy = COPY[locale] ?? COPY.en
-  const [subTab, setSubTab] = useState<CloudSandboxTab>(initialTab)
+  const [internalTab, setInternalTab] = useState<CloudSandboxTab>(initialTab)
+  const subTab = activeTab ?? internalTab
+  const setSubTab = useCallback(
+    (next: CloudSandboxTab) => {
+      setInternalTab(next)
+      onChangeTab?.(next)
+    },
+    [onChangeTab],
+  )
+  const [expanded, setExpanded] = useState(false)
+  const browserBox = useContainedSize(DESKTOP_ASPECT)
+  const expandedBrowserBox = useContainedSize(DESKTOP_ASPECT)
   const [currentPath, setCurrentPath] = useState<string | null>(null)
   const [entries, setEntries] = useState<SandboxFileEntry[]>([])
   const [filesLoading, setFilesLoading] = useState(false)
@@ -524,141 +586,397 @@ export function CloudSandboxPanel({
     }
   }, [subTab, browserUrl, terminalUrl, apiClient, workspaceId, conversationId])
 
+  useEffect(() => {
+    if (!expanded) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setExpanded(false)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [expanded])
+
   const hasSourceToggle =
     (previewKind === 'html' || previewKind === 'markdown' || previewKind === 'csv') &&
     previewText !== null
 
+  const refreshActiveTab = () => {
+    if (subTab === 'files') {
+      void loadFiles(currentPath)
+    } else if (subTab === 'browser') {
+      setBrowserTakeover(false)
+      setBrowserFrameKey((k) => k + 1)
+      void fetchBrowserUrl()
+    } else {
+      setTerminalDisconnected(false)
+      setTerminalFrameKey((k) => k + 1)
+      void fetchTerminalUrl()
+    }
+  }
+
+  const isActiveLoading =
+    subTab === 'files' ? filesLoading : subTab === 'browser' ? browserLoading : terminalLoading
+
   return (
-    <div className="flex h-full min-h-0 flex-col space-y-3 text-xs">
-      {/* Symmetrical 3-tab selector: Files | Browser | Terminal */}
-      <div className="flex shrink-0 items-center gap-1 rounded-md border border-border bg-muted/40 p-0.5">
-        <button
-          type="button"
-          onClick={() => setSubTab('files')}
-          className={`flex-1 rounded px-2 py-1 text-xs font-medium transition-colors ${
-            subTab === 'files'
-              ? 'bg-background text-foreground shadow-xs'
-              : 'text-muted-foreground hover:text-foreground'
-          }`}
-        >
-          {copy.filesTab}
-        </button>
-        <button
-          type="button"
-          onClick={() => setSubTab('browser')}
-          className={`flex-1 rounded px-2 py-1 text-xs font-medium transition-colors ${
-            subTab === 'browser'
-              ? 'bg-background text-foreground shadow-xs'
-              : 'text-muted-foreground hover:text-foreground'
-          }`}
-        >
-          {copy.browserTab}
-        </button>
-        <button
-          type="button"
-          onClick={() => setSubTab('terminal')}
-          className={`flex-1 rounded px-2 py-1 text-xs font-medium transition-colors ${
-            subTab === 'terminal'
-              ? 'bg-background text-foreground shadow-xs'
-              : 'text-muted-foreground hover:text-foreground'
-          }`}
-        >
-          {copy.terminalTab}
-        </button>
+    <div className="flex h-full min-h-0 flex-col text-xs">
+      {/* Compact unified sub-header: Files | Browser | Terminal + contextual actions */}
+      <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border/80 bg-card/50 px-3">
+        <div className="flex items-center gap-0.5 rounded-md bg-muted/60 p-0.5">
+          {(
+            [
+              { id: 'files', label: copy.filesTab, Icon: Folder },
+              { id: 'browser', label: copy.browserTab, Icon: Globe },
+              { id: 'terminal', label: copy.terminalTab, Icon: Terminal },
+            ] as const
+          ).map(({ id, label, Icon }) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setSubTab(id)}
+              className={`inline-flex items-center gap-1.5 rounded px-2 py-1 text-[11px] font-medium transition-colors ${
+                subTab === id
+                  ? 'bg-background text-foreground shadow-2xs'
+                  : 'text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              <Icon className="size-3 shrink-0" />
+              <span>{label}</span>
+            </button>
+          ))}
+        </div>
+        <div className="flex shrink-0 items-center gap-1">
+          {subTab === 'browser' && browserUrl && (
+            <button
+              type="button"
+              onClick={() => setBrowserTakeover((v) => !v)}
+              className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors ${
+                browserTakeover
+                  ? 'border-primary/40 bg-primary/10 text-primary'
+                  : 'border-border bg-background text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              {browserTakeover ? <Hand className="size-3" /> : <Eye className="size-3" />}
+              <span>{browserTakeover ? copy.browserTakeover : copy.browserWatchOnly}</span>
+            </button>
+          )}
+          {((subTab === 'browser' && browserUrl) || (subTab === 'terminal' && terminalUrl)) && (
+            <button
+              type="button"
+              onClick={() => setExpanded(true)}
+              title={copy.expand}
+              aria-label={copy.expand}
+              className="grid size-6 place-items-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            >
+              <Maximize2 className="size-3.5" />
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={isActiveLoading}
+            onClick={refreshActiveTab}
+            title={copy.refresh}
+            aria-label={copy.refresh}
+            className="grid size-6 place-items-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-50"
+          >
+            <RefreshCw className={`size-3.5 ${isActiveLoading ? 'animate-spin' : ''}`} />
+          </button>
+        </div>
       </div>
 
       {subTab === 'files' ? (
-        selectedFile ? (
-          <div className="flex min-h-0 flex-1 flex-col space-y-2">
-            <div className="flex shrink-0 items-center justify-between gap-1.5 border-b border-border pb-1.5">
-              <button
-                type="button"
-                onClick={() => {
-                  revokePreviewBlob()
-                  setSelectedFile(null)
-                  setPreviewText(null)
-                  setPreviewBlobUrl(null)
-                  setPreviewPdfBytes(null)
-                  setPreviewFrameUrl(null)
-                  setPreviewError(null)
-                }}
-                className="inline-flex min-w-0 items-center gap-1 text-xs font-medium text-muted-foreground hover:text-foreground"
-              >
-                <ArrowLeft className="size-3.5 shrink-0" />
-                <span className="truncate">{selectedFile.name}</span>
-              </button>
-              <div className="flex shrink-0 items-center gap-1">
-                {hasSourceToggle && (
-                  <button
-                    type="button"
-                    onClick={() => setViewMode((m) => (m === 'preview' ? 'source' : 'preview'))}
-                    className="inline-flex items-center gap-1 rounded border border-border px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground"
-                  >
-                    {viewMode === 'preview' ? (
-                      <>
-                        <Code2 className="size-3" />
-                        <span>{copy.source}</span>
-                      </>
-                    ) : (
-                      <>
-                        <Eye className="size-3" />
-                        <span>{copy.preview}</span>
-                      </>
-                    )}
-                  </button>
-                )}
-                {previewText !== null && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      void navigator.clipboard.writeText(previewText)
-                      setCopied(true)
-                      setTimeout(() => setCopied(false), 1500)
-                    }}
-                    aria-label="Copy"
-                    className="grid size-6 place-items-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
-                  >
-                    {copied ? (
-                      <Check className="size-3 text-emerald-500" />
-                    ) : (
-                      <Copy className="size-3" />
-                    )}
-                  </button>
-                )}
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto p-3.5">
+          {selectedFile ? (
+            <div className="flex min-h-0 flex-1 flex-col space-y-2">
+              <div className="flex shrink-0 items-center justify-between gap-1.5 border-b border-border pb-1.5">
                 <button
                   type="button"
-                  onClick={() => void handleDownloadFile(selectedFile)}
-                  title={copy.download}
-                  aria-label={copy.download}
-                  className="grid size-6 place-items-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+                  onClick={() => {
+                    revokePreviewBlob()
+                    setSelectedFile(null)
+                    setPreviewText(null)
+                    setPreviewBlobUrl(null)
+                    setPreviewPdfBytes(null)
+                    setPreviewFrameUrl(null)
+                    setPreviewError(null)
+                  }}
+                  className="inline-flex min-w-0 items-center gap-1 text-xs font-medium text-muted-foreground hover:text-foreground"
                 >
-                  <Download className="size-3.5" />
+                  <ArrowLeft className="size-3.5 shrink-0" />
+                  <span className="truncate">{selectedFile.name}</span>
                 </button>
-              </div>
-            </div>
-
-            {previewLoading ? (
-              <div className="flex items-center justify-center gap-2 py-8 text-muted-foreground">
-                <Loader2 className="size-3.5 animate-spin" />
-                <span>{copy.loadingPreview}</span>
-              </div>
-            ) : previewError ? (
-              <div className="space-y-2 rounded-md border border-border bg-card p-3 text-muted-foreground">
-                <p>{previewError}</p>
-                <div className="flex flex-wrap gap-1.5">
+                <div className="flex shrink-0 items-center gap-1">
+                  {hasSourceToggle && (
+                    <button
+                      type="button"
+                      onClick={() => setViewMode((m) => (m === 'preview' ? 'source' : 'preview'))}
+                      className="inline-flex items-center gap-1 rounded border border-border px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground"
+                    >
+                      {viewMode === 'preview' ? (
+                        <>
+                          <Code2 className="size-3" />
+                          <span>{copy.source}</span>
+                        </>
+                      ) : (
+                        <>
+                          <Eye className="size-3" />
+                          <span>{copy.preview}</span>
+                        </>
+                      )}
+                    </button>
+                  )}
+                  {previewText !== null && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard.writeText(previewText)
+                        setCopied(true)
+                        setTimeout(() => setCopied(false), 1500)
+                      }}
+                      aria-label="Copy"
+                      className="grid size-6 place-items-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+                    >
+                      {copied ? (
+                        <Check className="size-3 text-emerald-500" />
+                      ) : (
+                        <Copy className="size-3" />
+                      )}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => void handleDownloadFile(selectedFile)}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-2.5 py-1 text-[11px] font-medium text-foreground hover:bg-muted"
+                    title={copy.download}
+                    aria-label={copy.download}
+                    className="grid size-6 place-items-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
                   >
-                    <Download className="size-3" />
-                    <span>{copy.download}</span>
+                    <Download className="size-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              {previewLoading ? (
+                <div className="flex items-center justify-center gap-2 py-8 text-muted-foreground">
+                  <Loader2 className="size-3.5 animate-spin" />
+                  <span>{copy.loadingPreview}</span>
+                </div>
+              ) : previewError ? (
+                <div className="space-y-2 rounded-md border border-border bg-card p-3 text-muted-foreground">
+                  <p>{previewError}</p>
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleDownloadFile(selectedFile)}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-2.5 py-1 text-[11px] font-medium text-foreground hover:bg-muted"
+                    >
+                      <Download className="size-3" />
+                      <span>{copy.download}</span>
+                    </button>
+                    {webUrl && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenExternalUrl(webUrl)}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-border px-2.5 py-1 text-[11px] font-medium text-foreground hover:bg-muted"
+                      >
+                        <ExternalLink className="size-3" />
+                        <span>{copy.openInWeb}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ) : previewKind === 'image' && previewBlobUrl ? (
+                <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto rounded-md border border-border bg-sunken p-2">
+                  <img
+                    src={previewBlobUrl}
+                    alt={selectedFile.name}
+                    className="max-h-96 max-w-full rounded object-contain"
+                  />
+                </div>
+              ) : previewKind === 'video' && previewBlobUrl ? (
+                <video
+                  controls
+                  src={previewBlobUrl}
+                  className="max-h-96 w-full rounded-md border border-border bg-black"
+                />
+              ) : previewKind === 'audio' && previewBlobUrl ? (
+                <div className="rounded-md border border-border bg-card p-4">
+                  <audio controls src={previewBlobUrl} className="w-full" />
+                </div>
+              ) : previewKind === 'pdf' && previewPdfBytes ? (
+                <DesktopPdfPreview data={previewPdfBytes} locale={locale} />
+              ) : previewKind === 'office' && previewFrameUrl ? (
+                <iframe
+                  title={selectedFile.name}
+                  src={previewFrameUrl}
+                  className="min-h-[420px] w-full flex-1 rounded-md border border-border bg-white"
+                />
+              ) : previewKind === 'html' && viewMode === 'preview' && previewFrameUrl ? (
+                <iframe
+                  title={selectedFile.name}
+                  sandbox="allow-scripts"
+                  src={previewFrameUrl}
+                  className="min-h-[360px] w-full flex-1 rounded-md border border-border bg-white"
+                />
+              ) : previewKind === 'markdown' && viewMode === 'preview' && previewText !== null ? (
+                <div className="min-h-0 flex-1 overflow-auto rounded-md border border-border bg-card p-3">
+                  <MarkdownContent content={previewText} />
+                </div>
+              ) : previewKind === 'csv' && viewMode === 'preview' && previewText !== null ? (
+                <CsvTablePreview text={previewText} />
+              ) : (
+                <pre className="min-h-0 flex-1 overflow-auto rounded-md border border-border bg-sunken p-2.5 font-mono text-[11px] leading-relaxed text-foreground">
+                  {previewText ?? ''}
+                </pre>
+              )}
+            </div>
+          ) : (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-1.5 rounded-md border border-border bg-card px-2 py-1.5">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  {currentPath !== null && (
+                    <button
+                      type="button"
+                      onClick={() => setCurrentPath(parentPathOf(currentPath))}
+                      aria-label={copy.upDir}
+                      className="grid size-5 shrink-0 place-items-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+                    >
+                      <ArrowUp className="size-3" />
+                    </button>
+                  )}
+                  <span className="truncate font-mono text-[11px] text-muted-foreground">
+                    {currentPath ?? '/workspace'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={filesLoading}
+                  onClick={() => void loadFiles(currentPath)}
+                  aria-label={copy.refresh}
+                  className="grid size-5 shrink-0 place-items-center rounded text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50"
+                >
+                  <RefreshCw className={`size-3 ${filesLoading ? 'animate-spin' : ''}`} />
+                </button>
+              </div>
+
+              {filesLoading && entries.length === 0 ? (
+                <div className="flex items-center justify-center gap-2 rounded-md border border-border bg-card px-3 py-6 text-muted-foreground">
+                  <Loader2 className="size-3.5 animate-spin" />
+                  <span>{copy.loadingFiles}</span>
+                </div>
+              ) : sandboxUnavailable ? (
+                <div className="space-y-2.5 rounded-md border border-dashed border-border bg-card p-3">
+                  <div className="font-medium text-foreground">{copy.noSandboxTitle}</div>
+                  <p className="text-[11px] leading-relaxed text-muted-foreground">
+                    {copy.noSandboxDesc}
+                  </p>
+                  {webUrl && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenExternalUrl(webUrl)}
+                      className="flex w-full items-center justify-center gap-1.5 rounded-md border border-border bg-background px-2.5 py-1.5 text-xs font-medium text-foreground hover:bg-muted"
+                    >
+                      <ExternalLink className="size-3.5" />
+                      <span>{copy.openInWeb}</span>
+                    </button>
+                  )}
+                </div>
+              ) : filesError ? (
+                <div className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2.5 text-destructive">
+                  {copy.previewFailed} ({filesError})
+                </div>
+              ) : entries.length === 0 ? (
+                <div className="rounded-md border border-dashed border-border px-3 py-4 text-center text-muted-foreground">
+                  {copy.emptyDir}
+                </div>
+              ) : (
+                <div className="space-y-1">
+                  {entries.map((entry) => (
+                    <button
+                      key={entry.path}
+                      type="button"
+                      onClick={() => {
+                        if (entry.is_dir) {
+                          setCurrentPath(entry.path)
+                        } else {
+                          void openFilePreview(entry)
+                        }
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded-md border border-border bg-card px-2.5 py-1.5 text-left transition-colors hover:bg-muted/60"
+                    >
+                      <div className="flex min-w-0 items-center gap-2">
+                        {entry.is_dir ? (
+                          <Folder className="size-3.5 shrink-0 text-primary" />
+                        ) : (
+                          fileEntryIcon(entry.name)
+                        )}
+                        <span className="truncate font-mono text-[11px] text-foreground">
+                          {entry.name}
+                        </span>
+                      </div>
+                      {!entry.is_dir && typeof entry.size === 'number' && (
+                        <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                          {formatFileSize(entry.size)}
+                        </span>
+                      )}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      ) : subTab === 'browser' ? (
+        <div className="relative flex min-h-0 flex-1 flex-col bg-[#0b0b0d]">
+          {browserLoading && !browserUrl ? (
+            <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-white/65">
+              <Loader2 className="size-4 animate-spin text-white/80" />
+              <span>{copy.browserConnecting}</span>
+            </div>
+          ) : browserUrl ? (
+            <div
+              ref={browserBox.ref}
+              className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-[#0b0b0d]"
+            >
+              {!expanded && browserBox.width > 0 && browserBox.height > 0 && (
+                <div
+                  className="relative shrink-0 overflow-hidden bg-black shadow-lg ring-1 ring-white/10"
+                  style={{ width: browserBox.width, height: browserBox.height }}
+                >
+                  <iframe
+                    key={`${browserUrl}-${browserFrameKey}`}
+                    title="Sandbox Browser Live View"
+                    src={browserUrl}
+                    allow="clipboard-read; clipboard-write; fullscreen"
+                    className="absolute inset-0 h-full w-full border-0"
+                    {...(!browserTakeover ? { tabIndex: -1 } : {})}
+                  />
+                  {!browserTakeover && (
+                    <div
+                      className="absolute inset-0 z-10 cursor-default bg-transparent"
+                      aria-hidden="true"
+                    />
+                  )}
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="flex flex-1 items-center justify-center bg-background p-4">
+              <div className="w-full max-w-xs space-y-3 rounded-lg border border-border bg-card p-4">
+                <p className="text-[11px] leading-relaxed text-muted-foreground">
+                  {browserError || copy.browserUnavailable}
+                </p>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void fetchBrowserUrl()}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-2.5 py-1.5 text-xs font-medium text-foreground hover:bg-muted"
+                  >
+                    <RefreshCw className="size-3" />
+                    <span>{copy.retry}</span>
                   </button>
                   {webUrl && (
                     <button
                       type="button"
                       onClick={() => onOpenExternalUrl(webUrl)}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-border px-2.5 py-1 text-[11px] font-medium text-foreground hover:bg-muted"
+                      className="inline-flex items-center gap-1.5 rounded-md border border-border px-2.5 py-1.5 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
                     >
                       <ExternalLink className="size-3" />
                       <span>{copy.openInWeb}</span>
@@ -666,263 +984,18 @@ export function CloudSandboxPanel({
                   )}
                 </div>
               </div>
-            ) : previewKind === 'image' && previewBlobUrl ? (
-              <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto rounded-md border border-border bg-sunken p-2">
-                <img
-                  src={previewBlobUrl}
-                  alt={selectedFile.name}
-                  className="max-h-96 max-w-full rounded object-contain"
-                />
-              </div>
-            ) : previewKind === 'video' && previewBlobUrl ? (
-              <video
-                controls
-                src={previewBlobUrl}
-                className="max-h-96 w-full rounded-md border border-border bg-black"
-              />
-            ) : previewKind === 'audio' && previewBlobUrl ? (
-              <div className="rounded-md border border-border bg-card p-4">
-                <audio controls src={previewBlobUrl} className="w-full" />
-              </div>
-            ) : previewKind === 'pdf' && previewPdfBytes ? (
-              <DesktopPdfPreview data={previewPdfBytes} locale={locale} />
-            ) : previewKind === 'office' && previewFrameUrl ? (
-              <iframe
-                title={selectedFile.name}
-                src={previewFrameUrl}
-                className="min-h-[420px] w-full flex-1 rounded-md border border-border bg-white"
-              />
-            ) : previewKind === 'html' && viewMode === 'preview' && previewFrameUrl ? (
-              <iframe
-                title={selectedFile.name}
-                sandbox="allow-scripts"
-                src={previewFrameUrl}
-                className="min-h-[360px] w-full flex-1 rounded-md border border-border bg-white"
-              />
-            ) : previewKind === 'markdown' && viewMode === 'preview' && previewText !== null ? (
-              <div className="min-h-0 flex-1 overflow-auto rounded-md border border-border bg-card p-3">
-                <MarkdownContent content={previewText} />
-              </div>
-            ) : previewKind === 'csv' && viewMode === 'preview' && previewText !== null ? (
-              <CsvTablePreview text={previewText} />
-            ) : (
-              <pre className="min-h-0 flex-1 overflow-auto rounded-md border border-border bg-sunken p-2.5 font-mono text-[11px] leading-relaxed text-foreground">
-                {previewText ?? ''}
-              </pre>
-            )}
-          </div>
-        ) : (
-          <div className="space-y-2">
-            <div className="flex items-center justify-between gap-1.5 rounded-md border border-border bg-card px-2 py-1.5">
-              <div className="flex min-w-0 items-center gap-1.5">
-                {currentPath !== null && (
-                  <button
-                    type="button"
-                    onClick={() => setCurrentPath(parentPathOf(currentPath))}
-                    aria-label={copy.upDir}
-                    className="grid size-5 shrink-0 place-items-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
-                  >
-                    <ArrowUp className="size-3" />
-                  </button>
-                )}
-                <span className="truncate font-mono text-[11px] text-muted-foreground">
-                  {currentPath ?? '/workspace'}
-                </span>
-              </div>
-              <button
-                type="button"
-                disabled={filesLoading}
-                onClick={() => void loadFiles(currentPath)}
-                aria-label={copy.refresh}
-                className="grid size-5 shrink-0 place-items-center rounded text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50"
-              >
-                <RefreshCw className={`size-3 ${filesLoading ? 'animate-spin' : ''}`} />
-              </button>
-            </div>
-
-            {filesLoading && entries.length === 0 ? (
-              <div className="flex items-center justify-center gap-2 rounded-md border border-border bg-card px-3 py-6 text-muted-foreground">
-                <Loader2 className="size-3.5 animate-spin" />
-                <span>{copy.loadingFiles}</span>
-              </div>
-            ) : sandboxUnavailable ? (
-              <div className="space-y-2.5 rounded-md border border-dashed border-border bg-card p-3">
-                <div className="font-medium text-foreground">{copy.noSandboxTitle}</div>
-                <p className="text-[11px] leading-relaxed text-muted-foreground">
-                  {copy.noSandboxDesc}
-                </p>
-                {webUrl && (
-                  <button
-                    type="button"
-                    onClick={() => onOpenExternalUrl(webUrl)}
-                    className="flex w-full items-center justify-center gap-1.5 rounded-md border border-border bg-background px-2.5 py-1.5 text-xs font-medium text-foreground hover:bg-muted"
-                  >
-                    <ExternalLink className="size-3.5" />
-                    <span>{copy.openInWeb}</span>
-                  </button>
-                )}
-              </div>
-            ) : filesError ? (
-              <div className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2.5 text-destructive">
-                {copy.previewFailed} ({filesError})
-              </div>
-            ) : entries.length === 0 ? (
-              <div className="rounded-md border border-dashed border-border px-3 py-4 text-center text-muted-foreground">
-                {copy.emptyDir}
-              </div>
-            ) : (
-              <div className="space-y-1">
-                {entries.map((entry) => (
-                  <button
-                    key={entry.path}
-                    type="button"
-                    onClick={() => {
-                      if (entry.is_dir) {
-                        setCurrentPath(entry.path)
-                      } else {
-                        void openFilePreview(entry)
-                      }
-                    }}
-                    className="flex w-full items-center justify-between gap-2 rounded-md border border-border bg-card px-2.5 py-1.5 text-left transition-colors hover:bg-muted/60"
-                  >
-                    <div className="flex min-w-0 items-center gap-2">
-                      {entry.is_dir ? (
-                        <Folder className="size-3.5 shrink-0 text-primary" />
-                      ) : (
-                        fileEntryIcon(entry.name)
-                      )}
-                      <span className="truncate font-mono text-[11px] text-foreground">
-                        {entry.name}
-                      </span>
-                    </div>
-                    {!entry.is_dir && typeof entry.size === 'number' && (
-                      <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
-                        {formatFileSize(entry.size)}
-                      </span>
-                    )}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-        )
-      ) : subTab === 'browser' ? (
-        <div className="flex min-h-0 flex-1 flex-col space-y-2">
-          <div className="flex shrink-0 items-center justify-between gap-1.5">
-            <div className="flex items-center gap-1.5">
-              <Globe className="size-3.5 text-primary" />
-              <span className="font-medium text-foreground">{copy.browserTab}</span>
-            </div>
-            <div className="flex items-center gap-1">
-              {browserUrl && (
-                <button
-                  type="button"
-                  onClick={() => setBrowserTakeover((v) => !v)}
-                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors ${
-                    browserTakeover
-                      ? 'border-primary bg-primary/10 text-primary'
-                      : 'border-border bg-background text-muted-foreground hover:text-foreground'
-                  }`}
-                >
-                  {browserTakeover ? <Hand className="size-3" /> : <Eye className="size-3" />}
-                  <span>{browserTakeover ? copy.browserTakeover : copy.browserWatchOnly}</span>
-                </button>
-              )}
-              <button
-                type="button"
-                disabled={browserLoading}
-                onClick={() => {
-                  setBrowserTakeover(false)
-                  setBrowserFrameKey((k) => k + 1)
-                  void fetchBrowserUrl()
-                }}
-                aria-label={copy.refresh}
-                className="grid size-6 place-items-center rounded border border-border text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50"
-              >
-                <RefreshCw className={`size-3 ${browserLoading ? 'animate-spin' : ''}`} />
-              </button>
-            </div>
-          </div>
-
-          {browserLoading && !browserUrl ? (
-            <div className="flex flex-1 flex-col items-center justify-center gap-2 rounded-lg border border-border bg-card p-6 text-muted-foreground">
-              <Loader2 className="size-4 animate-spin text-primary" />
-              <span>{copy.browserConnecting}</span>
-            </div>
-          ) : browserUrl ? (
-            <div className="relative min-h-[340px] flex-1 overflow-hidden rounded-lg border border-border bg-black">
-              <iframe
-                key={`${browserUrl}-${browserFrameKey}`}
-                title="Sandbox Browser Live View"
-                src={browserUrl}
-                allow="clipboard-read; clipboard-write; fullscreen"
-                className="h-full w-full border-0"
-                {...(!browserTakeover ? { tabIndex: -1 } : {})}
-              />
-              {!browserTakeover && (
-                <div
-                  className="absolute inset-0 z-10 cursor-default bg-transparent"
-                  aria-hidden="true"
-                />
-              )}
-            </div>
-          ) : (
-            <div className="space-y-3 rounded-lg border border-border bg-card p-4">
-              <p className="text-[11px] leading-relaxed text-muted-foreground">
-                {browserError || copy.browserUnavailable}
-              </p>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => void fetchBrowserUrl()}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-2.5 py-1.5 text-xs font-medium text-foreground hover:bg-muted"
-                >
-                  <RefreshCw className="size-3" />
-                  <span>{copy.retry}</span>
-                </button>
-                {webUrl && (
-                  <button
-                    type="button"
-                    onClick={() => onOpenExternalUrl(webUrl)}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-border px-2.5 py-1.5 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
-                  >
-                    <ExternalLink className="size-3" />
-                    <span>{copy.openInWeb}</span>
-                  </button>
-                )}
-              </div>
             </div>
           )}
         </div>
       ) : (
-        <div className="flex min-h-0 flex-1 flex-col space-y-2">
-          <div className="flex shrink-0 items-center justify-between gap-1.5">
-            <div className="flex items-center gap-1.5">
-              <Terminal className="size-3.5 text-primary" />
-              <span className="font-medium text-foreground">{copy.terminalTab}</span>
-            </div>
-            <button
-              type="button"
-              disabled={terminalLoading}
-              onClick={() => {
-                setTerminalDisconnected(false)
-                setTerminalFrameKey((k) => k + 1)
-                void fetchTerminalUrl()
-              }}
-              aria-label={copy.refresh}
-              className="grid size-6 place-items-center rounded border border-border text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50"
-            >
-              <RefreshCw className={`size-3 ${terminalLoading ? 'animate-spin' : ''}`} />
-            </button>
-          </div>
-
+        <div className="relative flex min-h-0 flex-1 flex-col bg-[#0b0b0d]">
           {terminalLoading && !terminalUrl ? (
-            <div className="flex flex-1 flex-col items-center justify-center gap-2 rounded-lg border border-border bg-black p-6 text-white/70">
-              <Loader2 className="size-4 animate-spin" />
+            <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-white/65">
+              <Loader2 className="size-4 animate-spin text-white/80" />
               <span>{copy.terminalConnecting}</span>
             </div>
           ) : terminalDisconnected ? (
-            <div className="flex flex-1 flex-col items-center justify-center gap-3 rounded-lg border border-border bg-black p-6 text-white/80">
+            <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-white/80">
               <p>{copy.terminalDisconnected}</p>
               <button
                 type="button"
@@ -938,44 +1011,153 @@ export function CloudSandboxPanel({
               </button>
             </div>
           ) : terminalUrl ? (
-            <div className="min-h-[380px] flex-1 overflow-hidden rounded-lg border border-border bg-black">
-              <iframe
-                key={`${terminalUrl}-${terminalFrameKey}`}
-                title="Sandbox Terminal"
-                src={terminalUrl}
-                allow="fullscreen; clipboard-read; clipboard-write"
-                className="h-full w-full border-0"
-              />
+            <div className="relative min-h-0 flex-1 overflow-hidden bg-[#0b0b0d]">
+              {!expanded && (
+                <iframe
+                  key={`${terminalUrl}-${terminalFrameKey}`}
+                  title="Sandbox Terminal"
+                  src={terminalUrl}
+                  allow="fullscreen; clipboard-read; clipboard-write"
+                  className="h-full w-full border-0"
+                />
+              )}
             </div>
           ) : (
-            <div className="space-y-3 rounded-lg border border-border bg-card p-4">
-              <p className="text-[11px] leading-relaxed text-muted-foreground">
-                {terminalError || copy.terminalUnavailable}
-              </p>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => void fetchTerminalUrl()}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-2.5 py-1.5 text-xs font-medium text-foreground hover:bg-muted"
-                >
-                  <RefreshCw className="size-3" />
-                  <span>{copy.retry}</span>
-                </button>
-                {webUrl && (
+            <div className="flex flex-1 items-center justify-center bg-background p-4">
+              <div className="w-full max-w-xs space-y-3 rounded-lg border border-border bg-card p-4">
+                <p className="text-[11px] leading-relaxed text-muted-foreground">
+                  {terminalError || copy.terminalUnavailable}
+                </p>
+                <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => onOpenExternalUrl(webUrl)}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-border px-2.5 py-1.5 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
+                    onClick={() => void fetchTerminalUrl()}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-2.5 py-1.5 text-xs font-medium text-foreground hover:bg-muted"
                   >
-                    <ExternalLink className="size-3" />
-                    <span>{copy.openInWeb}</span>
+                    <RefreshCw className="size-3" />
+                    <span>{copy.retry}</span>
                   </button>
-                )}
+                  {webUrl && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenExternalUrl(webUrl)}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-border px-2.5 py-1.5 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
+                    >
+                      <ExternalLink className="size-3" />
+                      <span>{copy.openInWeb}</span>
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
           )}
         </div>
       )}
+
+      {expanded &&
+        ((subTab === 'browser' && browserUrl) || (subTab === 'terminal' && terminalUrl)) && (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-5 backdrop-blur-xs"
+            role="dialog"
+            aria-modal="true"
+          >
+            <div className="flex h-[88vh] w-[92vw] max-w-[1440px] flex-col overflow-hidden rounded-xl border border-white/15 bg-[#0b0b0d] shadow-2xl">
+              <div className="flex h-10 shrink-0 items-center justify-between border-b border-white/10 bg-[#131316] px-3.5 text-white">
+                <div className="flex items-center gap-2 text-xs font-medium">
+                  {subTab === 'browser' ? (
+                    <Globe className="size-3.5 text-white/75" />
+                  ) : (
+                    <Terminal className="size-3.5 text-white/75" />
+                  )}
+                  <span>{subTab === 'browser' ? copy.browserTab : copy.terminalTab}</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {subTab === 'browser' && (
+                    <button
+                      type="button"
+                      onClick={() => setBrowserTakeover((v) => !v)}
+                      className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors ${
+                        browserTakeover
+                          ? 'border-blue-400/50 bg-blue-500/20 text-blue-200'
+                          : 'border-white/15 bg-white/5 text-white/75 hover:bg-white/10 hover:text-white'
+                      }`}
+                    >
+                      {browserTakeover ? <Hand className="size-3" /> : <Eye className="size-3" />}
+                      <span>{browserTakeover ? copy.browserTakeover : copy.browserWatchOnly}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={refreshActiveTab}
+                    title={copy.refresh}
+                    aria-label={copy.refresh}
+                    className="grid size-7 place-items-center rounded-md text-white/70 transition-colors hover:bg-white/10 hover:text-white"
+                  >
+                    <RefreshCw className={`size-3.5 ${isActiveLoading ? 'animate-spin' : ''}`} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setExpanded(false)}
+                    title={copy.collapse}
+                    aria-label={copy.collapse}
+                    className="grid size-7 place-items-center rounded-md text-white/70 transition-colors hover:bg-white/10 hover:text-white"
+                  >
+                    <Minimize2 className="size-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setExpanded(false)}
+                    aria-label={copy.collapse}
+                    className="grid size-7 place-items-center rounded-md text-white/70 transition-colors hover:bg-white/10 hover:text-white"
+                  >
+                    <X className="size-4" />
+                  </button>
+                </div>
+              </div>
+              <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-[#0b0b0d]">
+                {subTab === 'browser' && browserUrl ? (
+                  <div
+                    ref={expandedBrowserBox.ref}
+                    className="relative flex h-full w-full items-center justify-center overflow-hidden"
+                  >
+                    {expandedBrowserBox.width > 0 && expandedBrowserBox.height > 0 && (
+                      <div
+                        className="relative shrink-0 overflow-hidden bg-black ring-1 ring-white/10"
+                        style={{
+                          width: expandedBrowserBox.width,
+                          height: expandedBrowserBox.height,
+                        }}
+                      >
+                        <iframe
+                          key={`exp-${browserUrl}-${browserFrameKey}`}
+                          title="Sandbox Browser Live View (Expanded)"
+                          src={browserUrl}
+                          allow="clipboard-read; clipboard-write; fullscreen"
+                          className="absolute inset-0 h-full w-full border-0"
+                          {...(!browserTakeover ? { tabIndex: -1 } : {})}
+                        />
+                        {!browserTakeover && (
+                          <div
+                            className="absolute inset-0 z-10 cursor-default bg-transparent"
+                            aria-hidden="true"
+                          />
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ) : terminalUrl ? (
+                  <iframe
+                    key={`exp-${terminalUrl}-${terminalFrameKey}`}
+                    title="Sandbox Terminal (Expanded)"
+                    src={terminalUrl}
+                    allow="fullscreen; clipboard-read; clipboard-write"
+                    className="h-full w-full border-0"
+                  />
+                ) : null}
+              </div>
+            </div>
+          </div>
+        )}
     </div>
   )
 }
