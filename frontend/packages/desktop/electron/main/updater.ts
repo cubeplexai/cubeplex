@@ -1,3 +1,6 @@
+import fs from 'node:fs'
+import path from 'node:path'
+
 export type UpdateStatus =
   | 'idle'
   | 'checking'
@@ -32,11 +35,27 @@ export interface DesktopUpdateManagerOptions {
   currentVersion: string
   /** Defaults to false when Electron app.isPackaged is unavailable. */
   isPackaged?: boolean
+  /** Override detection of packaged app-update.yml (for testing). */
+  hasUpdateConfig?: boolean
   /** Explicit autoUpdater instance (primarily for testing). Pass null to force unsupported. */
   autoUpdater?: AutoUpdaterLike | null
   /** Custom loader for electron-updater (for testing). */
   loadAutoUpdater?: () => AutoUpdaterLike | null
   onStateChanged?: (state: UpdateStateSnapshot) => void
+}
+
+function detectUpdateConfigPresent(): boolean {
+  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath
+  if (!resourcesPath) return false
+  try {
+    return fs.existsSync(path.join(resourcesPath, 'app-update.yml'))
+  } catch {
+    return false
+  }
+}
+
+function isMissingUpdateConfigError(message: string): boolean {
+  return /ENOENT/i.test(message) && /app-update\.yml/i.test(message)
 }
 
 function detectElectronPackaged(): boolean {
@@ -79,7 +98,7 @@ export class DesktopUpdateManager {
 
     if (opts.autoUpdater !== undefined) {
       this.updater = opts.autoUpdater
-    } else if (this.isPackaged) {
+    } else if (this.isPackaged && (opts.hasUpdateConfig ?? detectUpdateConfigPresent())) {
       const loader = opts.loadAutoUpdater ?? defaultLoadAutoUpdater
       this.updater = loader()
     } else {
@@ -164,6 +183,13 @@ export class DesktopUpdateManager {
 
     bind('error', (err: unknown) => {
       const message = err instanceof Error ? err.message : String(err ?? 'Update error')
+      if (isMissingUpdateConfigError(message)) {
+        this.setState({
+          status: 'unsupported',
+          error: undefined,
+        })
+        return
+      }
       this.setState({
         status: 'error',
         error: message,
@@ -228,11 +254,19 @@ export class DesktopUpdateManager {
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
-      this.setState({
-        status: 'error',
-        error: message,
-        lastCheckedAt: new Date().toISOString(),
-      })
+      if (isMissingUpdateConfigError(message)) {
+        this.setState({
+          status: 'unsupported',
+          error: undefined,
+          lastCheckedAt: new Date().toISOString(),
+        })
+      } else {
+        this.setState({
+          status: 'error',
+          error: message,
+          lastCheckedAt: new Date().toISOString(),
+        })
+      }
     }
 
     return this.getState()

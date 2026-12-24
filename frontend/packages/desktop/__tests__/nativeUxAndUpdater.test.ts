@@ -272,6 +272,23 @@ describe('DesktopUpdateManager', () => {
     expect(state.error).toBe('Network offline')
     mgr.dispose()
   })
+
+  it('falls back to unsupported when packaged app-update.yml is absent', async () => {
+    const loadAutoUpdater = vi.fn(() => createFakeAutoUpdater().updater)
+    const mgr = new DesktopUpdateManager({
+      currentVersion: '0.11.0',
+      isPackaged: true,
+      hasUpdateConfig: false,
+      loadAutoUpdater,
+    })
+
+    expect(mgr.getState().status).toBe('unsupported')
+    expect(loadAutoUpdater).not.toHaveBeenCalled()
+    const state = await mgr.checkForUpdates()
+    expect(state.status).toBe('unsupported')
+    expect(state.error).toBeUndefined()
+    mgr.dispose()
+  })
 })
 
 describe('FloatingKillBarController', () => {
