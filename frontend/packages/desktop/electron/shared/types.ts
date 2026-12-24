@@ -1,6 +1,7 @@
 export type DesktopPlatform = 'macos' | 'windows'
 export type DesktopTheme = 'light' | 'dark' | 'system'
 export type DesktopLocale = 'en' | 'zh'
+export type DesktopLocalePreference = 'system' | DesktopLocale
 
 export interface ServerProfile {
   id: string
@@ -39,6 +40,7 @@ export interface DesktopSettings {
   hideToTrayOnClose: boolean
   theme: DesktopTheme
   locale: DesktopLocale
+  localePreference?: DesktopLocalePreference
   onboardingCompleted: boolean
   openAtLogin?: boolean
   shortcuts?: DesktopShortcuts
