@@ -30,14 +30,22 @@ _POSIX_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def get_browser_neko_env() -> dict[str, str]:
-    """Build Neko WebRTC ICE server env vars from ``sandbox.browser`` config.
+    """Build Neko WebRTC env vars from ``sandbox.browser`` config.
 
-    Returns an empty dict when ``sandbox.browser.turn_url`` is unset so the
-    sandbox uses whatever ICE configuration (if any) is already in its env.
+    Always disables Neko's startup ``checkip.amazonaws.com`` external-IP fetch
+    (``NEKO_WEBRTC_IP_RETRIEVAL_URL``): Neko does not validate the HTTP status
+    or body of that response, so a transient proxy 502/HTML error poisons
+    ``nat1to1`` and makes every WebRTC ``signal/request`` fail with
+    ``invalid 1:1 NAT IP mapping``. Viper ignores empty env vars (no
+    ``AllowEmptyEnv``), so we pass a schemeless value that fails immediately
+    without touching the network and leaves ``nat1to1`` empty.
     """
+    env: dict[str, str] = {
+        "NEKO_WEBRTC_IP_RETRIEVAL_URL": "disabled",
+    }
     turn_url = str(config.get("sandbox.browser.turn_url", "") or "").strip()
     if not turn_url:
-        return {}
+        return env
     entry: dict[str, Any] = {"urls": [turn_url]}
     username = str(config.get("sandbox.browser.turn_username", "") or "").strip()
     credential = str(config.get("sandbox.browser.turn_credential", "") or "").strip()
@@ -46,10 +54,9 @@ def get_browser_neko_env() -> dict[str, str]:
     if credential:
         entry["credential"] = credential
     ice_json = json.dumps([entry], separators=(",", ":"))
-    return {
-        "NEKO_WEBRTC_ICESERVERS_FRONTEND": ice_json,
-        "NEKO_WEBRTC_ICESERVERS_BACKEND": ice_json,
-    }
+    env["NEKO_WEBRTC_ICESERVERS_FRONTEND"] = ice_json
+    env["NEKO_WEBRTC_ICESERVERS_BACKEND"] = ice_json
+    return env
 
 
 class PosixSandboxMixin(Sandbox):

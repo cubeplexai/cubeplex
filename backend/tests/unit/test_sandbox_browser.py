@@ -44,6 +44,8 @@ def test_sandbox_image_enables_neko_implicit_hosting() -> None:
     assert "NEKO_TURN_URL" not in text
     assert "NEKO_WEBRTC_ICESERVERS_FRONTEND=" not in text
     assert "NEKO_WEBRTC_ICESERVERS_BACKEND=" not in text
+    # Disable external checkip lookup so transient proxy 502s cannot poison nat1to1.
+    assert 'ip_retrieval_url: ""' in text
 
 
 def test_neko_clipboard_close_snippet_stays_an_overlay() -> None:
@@ -576,6 +578,7 @@ async def test_start_browser_injects_runtime_turn_ice_env(
     )
     assert passed_env["NEKO_WEBRTC_ICESERVERS_FRONTEND"] == expected
     assert passed_env["NEKO_WEBRTC_ICESERVERS_BACKEND"] == expected
+    assert passed_env["NEKO_WEBRTC_IP_RETRIEVAL_URL"] == "disabled"
 
 
 @pytest.mark.asyncio
@@ -588,7 +591,7 @@ async def test_start_browser_omits_ice_env_when_turn_url_empty(
     sb = _RecordingSandbox()
     await sb.start_browser()
     idx = sb.commands.index("/usr/local/bin/start-browser.sh")
-    assert sb.envs_log[idx] is None
+    assert sb.envs_log[idx] == {"NEKO_WEBRTC_IP_RETRIEVAL_URL": "disabled"}
 
 
 class _BareSandbox(Sandbox):

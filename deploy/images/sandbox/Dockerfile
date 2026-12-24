@@ -261,7 +261,11 @@ COPY --from=neko /usr/lib/xorg/modules/input/neko_drv.so /usr/lib/xorg/modules/i
 # CubePlex owns watch/takeover at the panel layer (BrowserView overlay), so the
 # member must get input on the first click after "Take over" without a second
 # in-Neko mouse/control toggle. See issue #423.
-RUN sed -i 's/implicit_hosting: false/implicit_hosting: true/' /etc/neko/neko.yaml
+# Also disable Neko's default checkip.amazonaws.com lookup: a transient proxy
+# 502/HTML error poisons nat1to1 ("invalid 1:1 NAT IP mapping") and breaks
+# WebRTC until Neko is restarted.
+RUN sed -i 's/implicit_hosting: false/implicit_hosting: true/' /etc/neko/neko.yaml \
+    && printf '\nwebrtc:\n  ip_retrieval_url: ""\n' >> /etc/neko/neko.yaml
 # Trim the embedded Neko client UI:
 # - hide the "open in new window" (popout) control — useless in the panel;
 # - hide every n.eko logo (connect + loading splashes) so none flashes;
