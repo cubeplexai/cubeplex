@@ -46,6 +46,8 @@ def test_sandbox_image_enables_neko_implicit_hosting() -> None:
     assert "NEKO_WEBRTC_ICESERVERS_BACKEND=" not in text
     # Disable external checkip lookup so transient proxy 502s cannot poison nat1to1.
     assert 'ip_retrieval_url: ""' in text
+    # Rewrite upstream supervisord.conf HOME from /home/<user> to /workspace.
+    assert 'HOME="/home/%(ENV_USER)s"#HOME="/workspace"#g' in text
 
 
 def test_neko_clipboard_close_snippet_stays_an_overlay() -> None:
