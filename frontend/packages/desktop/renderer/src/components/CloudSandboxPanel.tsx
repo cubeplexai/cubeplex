@@ -58,15 +58,14 @@ const KEEPALIVE_MS = 30_000
 const DESKTOP_ASPECT = 1280 / 900
 
 function useContainedSize(aspect: number): {
-  ref: React.RefObject<HTMLDivElement | null>
+  ref: (node: HTMLDivElement | null) => void
   width: number
   height: number
 } {
-  const ref = useRef<HTMLDivElement | null>(null)
+  const [el, setEl] = useState<HTMLDivElement | null>(null)
   const [size, setSize] = useState({ width: 0, height: 0 })
 
   useEffect(() => {
-    const el = ref.current
     if (!el) return
     const measure = (w: number, h: number) => {
       if (w <= 0 || h <= 0) {
@@ -91,9 +90,9 @@ function useContainedSize(aspect: number): {
       measure(el.clientWidth, el.clientHeight)
     }
     return () => ro.disconnect()
-  }, [aspect])
+  }, [el, aspect])
 
-  return { ref, width: size.width, height: size.height }
+  return { ref: setEl, width: size.width, height: size.height }
 }
 
 const COPY = {
