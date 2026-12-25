@@ -102,12 +102,16 @@ x_lock_alive() {
     return 0
 }
 
-NEKO_HOME_DIR="${NEKO_HOME_DIR:-/home/${USER}}"
+NEKO_HOME_DIR="${NEKO_HOME_DIR:-/workspace}"
 mkdir_x11_ok() {
     mkdir -p "${X_TMP_DIR}/.X11-unix"
     chmod 1777 "${X_TMP_DIR}/.X11-unix" 2>/dev/null || true
-    mkdir -p "${NEKO_HOME_DIR}/.config" 2>/dev/null || true
-    chown -R cubeplex:cubeplex "$NEKO_HOME_DIR" 2>/dev/null || true
+    mkdir -p "${NEKO_HOME_DIR}/.config" "${NEKO_HOME_DIR}/.local/share/xorg" 2>/dev/null || true
+    chown cubeplex:cubeplex \
+        "${NEKO_HOME_DIR}/.config" \
+        "${NEKO_HOME_DIR}/.local" \
+        "${NEKO_HOME_DIR}/.local/share" \
+        "${NEKO_HOME_DIR}/.local/share/xorg" 2>/dev/null || true
 }
 
 # Clear stale X11 lock/sockets before starting Xorg, or fix input-socket
