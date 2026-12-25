@@ -313,11 +313,16 @@ RUN echo 'cubeplex ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/90-cubeplex \
 
 # Run Xorg fully rootless (drop the setuid Xorg.wrap) so the neko input socket is
 # owned by the cubeplex user, and load the dummy config from the default path
-# (Xorg.wrap rejects an absolute -config path).
+# (Xorg.wrap rejects an absolute -config path). Also rewrite upstream
+# supervisord.conf's HOME="/home/%(ENV_USER)s" to match this image's
+# HOME=/workspace (cubeplex is created with -M -d /workspace).
 RUN rm -f /usr/lib/xorg/Xorg.wrap \
     && cp /etc/neko/xorg.conf /etc/X11/xorg.conf \
-    && sed -i 's# -config /etc/neko/xorg.conf##' /etc/neko/supervisord.conf \
-    && sed -i 's/chown=root:neko/chown=root:root/' /etc/neko/supervisord.conf
+    && sed -i \
+        -e 's# -config /etc/neko/xorg.conf##' \
+        -e 's/chown=root:neko/chown=root:root/' \
+        -e 's#HOME="/home/%(ENV_USER)s"#HOME="/workspace"#g' \
+        /etc/neko/supervisord.conf
 
 # Stream the image's own Playwright Chromium (version-matched to Playwright so
 # CDP per-page sessions work); stable symlink to the versioned binary.
