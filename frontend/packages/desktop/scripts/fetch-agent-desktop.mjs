@@ -16,21 +16,24 @@
  *   GITHUB_TOKEN           Optional token for GitHub API / release downloads
  */
 
+import { execFileSync } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const DESKTOP_ROOT = path.resolve(__dirname, '..')
 const DEFAULT_OUT_DIR = path.join(DESKTOP_ROOT, 'resources', 'bin')
-const DEFAULT_REPO = 'cubeplex-ai/agent-desktop'
+const DEFAULT_REPO = 'vercel-labs/agent-desktop'
+const DEFAULT_VERSION = 'v1.4.1'
 
 export function parseArgs(argv) {
   const args = {
     platform: process.platform,
     arch: process.arch,
-    version: process.env.AGENT_DESKTOP_VERSION || 'latest',
+    version: process.env.AGENT_DESKTOP_VERSION || DEFAULT_VERSION,
     repo: process.env.AGENT_DESKTOP_REPO || DEFAULT_REPO,
     url: process.env.AGENT_DESKTOP_URL || '',
     source: process.env.AGENT_DESKTOP_BIN || '',
@@ -71,20 +74,33 @@ export function getExecutableName(platform) {
   return platform === 'win32' ? 'agent-desktop.exe' : 'agent-desktop'
 }
 
-export function getAssetName(platform, arch) {
-  const platformTag = platform === 'darwin' ? 'darwin' : platform === 'win32' ? 'windows' : 'linux'
-  const archTag = arch === 'arm64' ? 'arm64' : 'x64'
-  const ext = platform === 'win32' ? '.exe' : ''
-  return `agent-desktop-${platformTag}-${archTag}${ext}`
+export function getTargetTriple(platform, arch) {
+  if (platform === 'darwin') {
+    return arch === 'arm64' ? 'aarch64-apple-darwin' : 'x86_64-apple-darwin'
+  }
+  if (platform === 'win32') {
+    return arch === 'arm64' ? 'aarch64-pc-windows-msvc' : 'x86_64-pc-windows-msvc'
+  }
+  return arch === 'arm64' ? 'aarch64-unknown-linux-gnu' : 'x86_64-unknown-linux-gnu'
+}
+
+export function getAssetName(platform, arch, version = DEFAULT_VERSION) {
+  const tag =
+    version && version !== 'latest'
+      ? version.startsWith('v')
+        ? version
+        : `v${version}`
+      : DEFAULT_VERSION
+  const triple = getTargetTriple(platform, arch)
+  const ext = platform === 'win32' ? 'zip' : 'tar.gz'
+  return `agent-desktop-${tag}-${triple}.${ext}`
 }
 
 export function buildDownloadUrl({ repo, version, platform, arch, url }) {
   if (url) return url
-  const asset = getAssetName(platform, arch)
-  if (!version || version === 'latest') {
-    return `https://github.com/${repo}/releases/latest/download/${asset}`
-  }
-  const tag = version.startsWith('v') ? version : `v${version}`
+  const resolvedVersion = !version || version === 'latest' ? DEFAULT_VERSION : version
+  const tag = resolvedVersion.startsWith('v') ? resolvedVersion : `v${resolvedVersion}`
+  const asset = getAssetName(platform, arch, tag)
   return `https://github.com/${repo}/releases/download/${tag}/${asset}`
 }
 
@@ -142,6 +158,56 @@ async function downloadFile(downloadUrl, destPath, expectedSha256 = '') {
   return bytes.length
 }
 
+function findFileRecursive(dir, targetName) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name)
+    if (entry.isFile() && entry.name === targetName) return full
+    if (entry.isDirectory()) {
+      const found = findFileRecursive(full, targetName)
+      if (found) return found
+    }
+  }
+  return null
+}
+
+function extractArchiveBinary(archivePath, downloadUrl, exeName, destPath) {
+  const lower = downloadUrl.toLowerCase()
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-desktop-extract-'))
+  try {
+    if (lower.endsWith('.tar.gz') || lower.endsWith('.tgz')) {
+      execFileSync('tar', ['-xzf', archivePath, '-C', tmpDir], { stdio: 'pipe' })
+    } else if (lower.endsWith('.zip')) {
+      if (process.platform === 'win32') {
+        execFileSync(
+          'powershell.exe',
+          [
+            '-NoProfile',
+            '-NonInteractive',
+            '-Command',
+            `Expand-Archive -Path '${archivePath.replace(/'/g, "''")}' -DestinationPath '${tmpDir.replace(/'/g, "''")}' -Force`,
+          ],
+          { stdio: 'pipe' },
+        )
+      } else {
+        execFileSync('unzip', ['-o', archivePath, '-d', tmpDir], { stdio: 'pipe' })
+      }
+    } else {
+      fs.renameSync(archivePath, destPath)
+      return
+    }
+    const extracted = findFileRecursive(tmpDir, exeName)
+    if (!extracted) {
+      throw new Error(`Archive from ${downloadUrl} did not contain ${exeName}`)
+    }
+    fs.copyFileSync(extracted, destPath)
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+    if (fs.existsSync(archivePath)) {
+      fs.rmSync(archivePath, { force: true })
+    }
+  }
+}
+
 export async function stageAgentDesktop(rawArgs = parseArgs(process.argv.slice(2))) {
   const exeName = getExecutableName(rawArgs.platform)
   const destPath = path.join(rawArgs.outDir, exeName)
@@ -170,14 +236,22 @@ export async function stageAgentDesktop(rawArgs = parseArgs(process.argv.slice(2
 
   const downloadUrl = buildDownloadUrl(rawArgs)
   const expectedSha256 = rawArgs.sha256 || process.env.AGENT_DESKTOP_SHA256 || ''
+  const isArchive = /\.(tar\.gz|tgz|zip)(?:$|\?)/i.test(downloadUrl)
+  const downloadTarget = isArchive ? `${destPath}.archive` : destPath
   try {
-    const bytes = await downloadFile(downloadUrl, destPath, expectedSha256)
+    const bytes = await downloadFile(downloadUrl, downloadTarget, expectedSha256)
+    if (isArchive) {
+      extractArchiveBinary(downloadTarget, downloadUrl, exeName, destPath)
+    }
     makeExecutable(destPath, rawArgs.platform)
     console.log(
       `[fetch-agent-desktop] Downloaded ${bytes} bytes (${rawArgs.platform}/${rawArgs.arch}) -> ${destPath}`,
     )
     return { status: 'downloaded', destPath, bytes }
   } catch (err) {
+    if (isArchive && fs.existsSync(downloadTarget)) {
+      fs.rmSync(downloadTarget, { force: true })
+    }
     const message = err instanceof Error ? err.message : String(err)
     if (rawArgs.skipIfMissing) {
       console.warn(

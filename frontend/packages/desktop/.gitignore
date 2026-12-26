@@ -1,3 +1,5 @@
 dist/
 dist-electron/
 release/
+resources/bin/agent-desktop
+resources/bin/agent-desktop.exe
