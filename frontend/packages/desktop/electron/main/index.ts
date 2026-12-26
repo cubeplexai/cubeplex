@@ -861,7 +861,12 @@ async function bootstrap(): Promise<void> {
     await shell.openExternal(url)
   })
   ipcMain.handle('cubeplex:shell:reveal-in-file-manager', (_ev, targetPath: string) => {
-    const allowedDirs = [app.getPath('home'), ...policy.listRoots().map((r) => r.path)]
+    const guiBinaryPath = guiAdapter.getSnapshot().binaryPath
+    const allowedDirs = [
+      app.getPath('home'),
+      ...policy.listRoots().map((r) => r.path),
+      ...(guiBinaryPath ? [path.dirname(guiBinaryPath)] : []),
+    ]
     const safePath = validateSafeLocalPath(targetPath, allowedDirs)
     shell.showItemInFolder(safePath)
   })

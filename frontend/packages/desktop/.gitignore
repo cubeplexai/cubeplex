@@ -3,3 +3,5 @@ dist-electron/
 release/
 resources/bin/agent-desktop
 resources/bin/agent-desktop.exe
+resources/bin/cubeplex-agent-desktop
+resources/bin/cubeplex-agent-desktop.exe

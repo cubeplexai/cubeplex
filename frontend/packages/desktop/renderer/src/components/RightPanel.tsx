@@ -445,43 +445,71 @@ export function RightPanel({
                       <Monitor className="size-3.5" />
                       <span>{te(locale, 'desktopGuiControl')}</span>
                     </div>
-                    <button
-                      type="button"
-                      aria-pressed={bridgeState.gui.enabled}
-                      onClick={() => onToggleGuiEnabled(!bridgeState.gui.enabled)}
-                      disabled={!bridgeState.gui.available}
-                      className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50 ${
-                        bridgeState.gui.enabled
-                          ? 'bg-primary text-primary-foreground'
-                          : 'border border-border bg-muted text-foreground hover:bg-muted/80'
-                      }`}
-                    >
-                      {bridgeState.gui.enabled ? te(locale, 'enabled') : te(locale, 'disabled')}
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`text-[11px] font-medium ${
+                          bridgeState.gui.enabled ? 'text-primary' : 'text-muted-foreground'
+                        }`}
+                      >
+                        {bridgeState.gui.enabled ? te(locale, 'enabled') : te(locale, 'disabled')}
+                      </span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={bridgeState.gui.enabled}
+                        aria-label={te(locale, 'desktopGuiControl')}
+                        onClick={() => onToggleGuiEnabled(!bridgeState.gui.enabled)}
+                        disabled={!bridgeState.gui.available}
+                        className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 disabled:cursor-not-allowed disabled:opacity-40 ${
+                          bridgeState.gui.enabled
+                            ? 'border-primary bg-primary'
+                            : 'border-border bg-muted'
+                        }`}
+                      >
+                        <span
+                          className={`pointer-events-none block size-3.5 rounded-full bg-background shadow-xs transition-transform ${
+                            bridgeState.gui.enabled ? 'translate-x-4' : 'translate-x-0.5'
+                          }`}
+                        />
+                      </button>
+                    </div>
                   </div>
                   <p className="text-[11px] leading-relaxed text-muted-foreground">
                     {te(locale, 'desktopGuiDesc')}
                   </p>
-                  <div className="flex items-center justify-between border-t border-border pt-2">
-                    <span className="font-mono text-[11px] text-muted-foreground">
-                      agent-desktop:{' '}
+                  <div className="flex items-center justify-between gap-2 border-t border-border pt-2">
+                    <span className="truncate font-mono text-[11px] text-muted-foreground">
+                      cubeplex-agent-desktop:{' '}
                       {bridgeState.gui.available
                         ? te(locale, 'guiHelperReady')
                         : te(locale, 'guiHelperNotFound')}
                     </span>
-                    <button
-                      type="button"
-                      disabled={refreshingGui}
-                      onClick={() => {
-                        setRefreshingGui(true)
-                        onRefreshGuiStatus()
-                        window.setTimeout(() => setRefreshingGui(false), 450)
-                      }}
-                      className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline disabled:opacity-60"
-                    >
-                      <RefreshCw className={`size-3 ${refreshingGui ? 'animate-spin' : ''}`} />
-                      <span>{te(locale, 'refreshStatus')}</span>
-                    </button>
+                    <div className="flex shrink-0 items-center gap-2">
+                      {bridgeState.gui.binaryPath && (
+                        <button
+                          type="button"
+                          onClick={() => onRevealPath(bridgeState.gui.binaryPath!)}
+                          title={bridgeState.gui.binaryPath}
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground hover:text-foreground hover:underline"
+                        >
+                          <FolderOpen className="size-3" />
+                          <span>{locale === 'zh' ? '定位文件' : 'Reveal'}</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={refreshingGui}
+                        onClick={() => {
+                          setRefreshingGui(true)
+                          onRefreshGuiStatus()
+                          window.setTimeout(() => setRefreshingGui(false), 450)
+                        }}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline disabled:opacity-60"
+                      >
+                        <RefreshCw className={`size-3 ${refreshingGui ? 'animate-spin' : ''}`} />
+                        <span>{te(locale, 'refreshStatus')}</span>
+                      </button>
+                    </div>
                   </div>
                 </div>
 

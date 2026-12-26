@@ -71,6 +71,10 @@ export function parseArgs(argv) {
 }
 
 export function getExecutableName(platform) {
+  return platform === 'win32' ? 'cubeplex-agent-desktop.exe' : 'cubeplex-agent-desktop'
+}
+
+export function getArchiveExecutableName(platform) {
   return platform === 'win32' ? 'agent-desktop.exe' : 'agent-desktop'
 }
 
@@ -234,6 +238,7 @@ export async function stageAgentDesktop(rawArgs = parseArgs(process.argv.slice(2
     return { status: 'copied', destPath }
   }
 
+  const archiveExeName = getArchiveExecutableName(rawArgs.platform)
   const downloadUrl = buildDownloadUrl(rawArgs)
   const expectedSha256 = rawArgs.sha256 || process.env.AGENT_DESKTOP_SHA256 || ''
   const isArchive = /\.(tar\.gz|tgz|zip)(?:$|\?)/i.test(downloadUrl)
@@ -241,7 +246,7 @@ export async function stageAgentDesktop(rawArgs = parseArgs(process.argv.slice(2
   try {
     const bytes = await downloadFile(downloadUrl, downloadTarget, expectedSha256)
     if (isArchive) {
-      extractArchiveBinary(downloadTarget, downloadUrl, exeName, destPath)
+      extractArchiveBinary(downloadTarget, downloadUrl, archiveExeName, destPath)
     }
     makeExecutable(destPath, rawArgs.platform)
     console.log(
