@@ -78,6 +78,8 @@ const DEFAULT_SETTINGS: DesktopSettings = {
   onboardingCompleted: false,
   openAtLogin: false,
   shortcuts: { ...DEFAULT_DESKTOP_SHORTCUTS },
+  guiControlEnabled: false,
+  defaultExecutionTarget: 'cloud_sandbox',
 }
 
 function detectSystemLocale(): DesktopLocale {
@@ -124,6 +126,10 @@ function isAllowedExternalUrl(raw: string): boolean {
 const VALID_THEMES = new Set<DesktopSettings['theme']>(['light', 'dark', 'system'])
 const VALID_LOCALES = new Set<DesktopSettings['locale']>(['en', 'zh'])
 const VALID_LOCALE_PREFS = new Set<DesktopLocalePreference>(['system', 'en', 'zh'])
+const VALID_EXECUTION_TARGETS = new Set<NonNullable<DesktopSettings['defaultExecutionTarget']>>([
+  'cloud_sandbox',
+  'desktop_device',
+])
 
 function sanitizeSettingsPatch(current: DesktopSettings, patch: unknown): DesktopSettings {
   if (!patch || typeof patch !== 'object') return current
@@ -171,6 +177,17 @@ function sanitizeSettingsPatch(current: DesktopSettings, patch: unknown): Deskto
       raw.shortcuts && typeof raw.shortcuts === 'object'
         ? sanitizeShortcutsPatch(currentShortcuts, raw.shortcuts)
         : { ...currentShortcuts },
+    guiControlEnabled:
+      typeof raw.guiControlEnabled === 'boolean'
+        ? raw.guiControlEnabled
+        : (current.guiControlEnabled ?? DEFAULT_SETTINGS.guiControlEnabled),
+    defaultExecutionTarget:
+      typeof raw.defaultExecutionTarget === 'string' &&
+      VALID_EXECUTION_TARGETS.has(
+        raw.defaultExecutionTarget as NonNullable<DesktopSettings['defaultExecutionTarget']>,
+      )
+        ? (raw.defaultExecutionTarget as NonNullable<DesktopSettings['defaultExecutionTarget']>)
+        : (current.defaultExecutionTarget ?? DEFAULT_SETTINGS.defaultExecutionTarget),
   }
 }
 
@@ -271,6 +288,19 @@ function loadSettings(dataDir: string): DesktopSettings {
       onboardingCompleted: parsed.onboardingCompleted ?? DEFAULT_SETTINGS.onboardingCompleted,
       openAtLogin: parsed.openAtLogin ?? DEFAULT_SETTINGS.openAtLogin,
       shortcuts: sanitizeShortcutsPatch(DEFAULT_DESKTOP_SHORTCUTS, parsed.shortcuts),
+      guiControlEnabled:
+        typeof parsed.guiControlEnabled === 'boolean'
+          ? parsed.guiControlEnabled
+          : DEFAULT_SETTINGS.guiControlEnabled,
+      defaultExecutionTarget:
+        typeof parsed.defaultExecutionTarget === 'string' &&
+        VALID_EXECUTION_TARGETS.has(
+          parsed.defaultExecutionTarget as NonNullable<DesktopSettings['defaultExecutionTarget']>,
+        )
+          ? (parsed.defaultExecutionTarget as NonNullable<
+              DesktopSettings['defaultExecutionTarget']
+            >)
+          : DEFAULT_SETTINGS.defaultExecutionTarget,
     }
   } catch {
     return {
@@ -525,6 +555,7 @@ async function bootstrap(): Promise<void> {
   }
 
   const guiAdapter = new GuiAutomationAdapter(policy, {
+    enabled: Boolean(settings.guiControlEnabled),
     checkPermissions: checkMacPermissions,
     requestApproval: requestLocalApproval,
     onStateChanged: () => {
@@ -720,6 +751,15 @@ async function bootstrap(): Promise<void> {
   )
   ipcMain.handle('cubeplex:bridge:set-gui-enabled', (_ev, enabled: boolean) => {
     guiAdapter.setEnabled(Boolean(enabled))
+    settings = {
+      ...settings,
+      guiControlEnabled: guiAdapter.getSnapshot().enabled,
+    }
+    try {
+      saveSettings(dataDir, settings)
+    } catch {
+      // ignore persistence errors
+    }
   })
   ipcMain.handle('cubeplex:bridge:refresh-gui-status', () => guiAdapter.refreshAvailability())
   ipcMain.handle(

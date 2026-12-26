@@ -477,6 +477,11 @@ export function App() {
         setAuth(authState)
         setSettings(desktopSettings)
         setSettingsLoaded(true)
+        if (desktopSettings.defaultExecutionTarget === 'desktop_device' && authState.deviceId) {
+          setExecutionTarget('desktop_device')
+        } else if (desktopSettings.defaultExecutionTarget === 'cloud_sandbox') {
+          setExecutionTarget('cloud_sandbox')
+        }
         setBridgeState(snap)
         setApprovalMode(snap.approvalMode)
         if (pendingApprovals.length > 0) {
@@ -560,8 +565,10 @@ export function App() {
   useEffect(() => {
     if (!auth?.deviceId) {
       setExecutionTarget('cloud_sandbox')
+    } else if (settingsLoaded && settings.defaultExecutionTarget === 'desktop_device') {
+      setExecutionTarget('desktop_device')
     }
-  }, [auth?.deviceId])
+  }, [auth?.deviceId, settingsLoaded, settings.defaultExecutionTarget])
 
   useEffect(() => {
     const root = document.documentElement
@@ -2278,7 +2285,11 @@ export function App() {
         locale={settings.locale}
         error={streamError}
         executionTarget={executionTarget}
-        onChangeExecutionTarget={setExecutionTarget}
+        onChangeExecutionTarget={(next) => {
+          setExecutionTarget(next)
+          setSettings((prev) => ({ ...prev, defaultExecutionTarget: next }))
+          void bridge.settings.update({ defaultExecutionTarget: next }).catch(() => {})
+        }}
         approvalMode={approvalMode}
         onChangeApprovalMode={(mode) => {
           setApprovalMode(mode)
