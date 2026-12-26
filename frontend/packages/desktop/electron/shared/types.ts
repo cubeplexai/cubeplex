@@ -44,6 +44,8 @@ export interface DesktopSettings {
   onboardingCompleted: boolean
   openAtLogin?: boolean
   shortcuts?: DesktopShortcuts
+  guiControlEnabled?: boolean
+  defaultExecutionTarget?: 'cloud_sandbox' | 'desktop_device'
 }
 
 export type BridgeStatus = 'disconnected' | 'connecting' | 'connected'
