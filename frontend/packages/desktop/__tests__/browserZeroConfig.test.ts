@@ -195,26 +195,26 @@ describe('relayDiscovery & zero-config BrowserAdapter', () => {
 
     expect(
       mod.buildDownloadUrl({
-        repo: 'cubeplex-ai/agent-desktop',
-        version: '0.2.0',
+        repo: 'vercel-labs/agent-desktop',
+        version: '1.4.1',
         platform: 'darwin',
         arch: 'arm64',
         url: '',
       }),
     ).toBe(
-      'https://github.com/cubeplex-ai/agent-desktop/releases/download/v0.2.0/agent-desktop-darwin-arm64',
+      'https://github.com/vercel-labs/agent-desktop/releases/download/v1.4.1/agent-desktop-v1.4.1-aarch64-apple-darwin.tar.gz',
     )
 
     expect(
       mod.buildDownloadUrl({
-        repo: 'cubeplex-ai/agent-desktop',
+        repo: 'vercel-labs/agent-desktop',
         version: 'latest',
         platform: 'win32',
         arch: 'x64',
         url: '',
       }),
     ).toBe(
-      'https://github.com/cubeplex-ai/agent-desktop/releases/latest/download/agent-desktop-windows-x64.exe',
+      'https://github.com/vercel-labs/agent-desktop/releases/download/v1.4.1/agent-desktop-v1.4.1-x86_64-pc-windows-msvc.zip',
     )
 
     // Local source copy

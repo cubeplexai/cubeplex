@@ -115,6 +115,7 @@ export function RightPanel({
   const [envSubTab, setEnvSubTab] = useState<'files' | 'browser' | 'computer'>('files')
   const [panelWidth, setPanelWidth] = useState<number>(360)
   const [copiedPairingUri, setCopiedPairingUri] = useState(false)
+  const [refreshingGui, setRefreshingGui] = useState(false)
   const [checkpointPaths, setCheckpointPaths] = useState<Set<string> | undefined>(undefined)
   const draggingRef = useRef(false)
 
@@ -470,10 +471,15 @@ export function RightPanel({
                     </span>
                     <button
                       type="button"
-                      onClick={onRefreshGuiStatus}
-                      className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline"
+                      disabled={refreshingGui}
+                      onClick={() => {
+                        setRefreshingGui(true)
+                        onRefreshGuiStatus()
+                        window.setTimeout(() => setRefreshingGui(false), 450)
+                      }}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline disabled:opacity-60"
                     >
-                      <RefreshCw className="size-3" />
+                      <RefreshCw className={`size-3 ${refreshingGui ? 'animate-spin' : ''}`} />
                       <span>{te(locale, 'refreshStatus')}</span>
                     </button>
                   </div>
