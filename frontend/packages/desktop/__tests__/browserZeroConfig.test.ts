@@ -235,7 +235,7 @@ describe('relayDiscovery & zero-config BrowserAdapter', () => {
       force: false,
     })
     expect(copied.status).toBe('copied')
-    expect(fs.existsSync(path.join(outDir, 'agent-desktop'))).toBe(true)
+    expect(fs.existsSync(path.join(outDir, 'cubeplex-agent-desktop'))).toBe(true)
 
     // Missing source with --skip-if-missing exits cleanly with skipped status
     const skipOutDir = path.join(tmpDir, 'skip-bin')
