@@ -738,6 +738,13 @@ export function App() {
         if (!active || !bootstrap) return
         const normalized = normalizeHistoryMessages(activeConversationId, bootstrap.messages)
         setMessages(normalized)
+        if (normalized.length > 0 && bootstrap.last_execution_target_type) {
+          if (bootstrap.last_execution_target_type === 'desktop_device' && auth?.deviceId) {
+            setExecutionTarget('desktop_device')
+          } else {
+            setExecutionTarget('cloud_sandbox')
+          }
+        }
         setOldestSeq(bootstrap.oldest_seq ?? null)
         setHasOlderMessages(Boolean(bootstrap.has_more))
         setTodos(bootstrap.todos ?? [])
@@ -837,7 +844,7 @@ export function App() {
     return () => {
       active = false
     }
-  }, [apiClient, auth?.authenticated, activeConversationId, consumeEventStream])
+  }, [apiClient, auth?.authenticated, auth?.deviceId, activeConversationId, consumeEventStream])
 
   const handleExpandTopic = useCallback(
     (topicId: string) => {
@@ -1133,6 +1140,11 @@ export function App() {
       setMessages([])
       setOldestSeq(null)
       setHasOlderMessages(false)
+      const preferred =
+        settings.defaultExecutionTarget === 'desktop_device' && auth?.deviceId
+          ? 'desktop_device'
+          : 'cloud_sandbox'
+      setExecutionTarget(preferred)
     } catch (err) {
       if (streamTokenRef.current === myToken) {
         setStreamError(err instanceof Error ? err.message : 'Failed to create conversation')
@@ -1173,6 +1185,11 @@ export function App() {
       setMessages([])
       setOldestSeq(null)
       setHasOlderMessages(false)
+      const preferred =
+        settings.defaultExecutionTarget === 'desktop_device' && auth?.deviceId
+          ? 'desktop_device'
+          : 'cloud_sandbox'
+      setExecutionTarget(preferred)
     } catch (err) {
       if (streamTokenRef.current === myToken) {
         setStreamError(err instanceof Error ? err.message : 'Failed to create topic conversation')

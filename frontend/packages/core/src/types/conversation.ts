@@ -1,3 +1,4 @@
+import type { ExecutionTargetType } from '../api/desktopDevices'
 import type { ReasoningControl } from './events'
 
 export interface Conversation {
@@ -16,4 +17,7 @@ export interface Conversation {
   model_key: string | null
   /** The user's last-sent reasoning control for this conversation. */
   reasoning: ReasoningControl | null
+  /** Sticky last-used execution target persisted on the server per conversation. */
+  last_execution_target_type?: ExecutionTargetType
+  last_execution_device_id?: string | null
 }
