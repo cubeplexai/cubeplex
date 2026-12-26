@@ -305,6 +305,7 @@ async def test_posix_start_terminal_clamps_nofile_and_waits_listen() -> None:
 def test_posix_terminal_shell_command_preserves_custom_home(tmp_path: Path) -> None:
     import os
     import shlex
+    import shutil
     import subprocess
 
     sb = _StubPosixSandbox(
@@ -316,9 +317,22 @@ def test_posix_terminal_shell_command_preserves_custom_home(tmp_path: Path) -> N
     shell_cmd = sb._terminal_shell_command()  # noqa: SLF001
     inner_script = shlex.split(shell_cmd)[-1].replace("exec bash -i", 'printf "%s" "$HOME"')
 
+    path_env = os.environ["PATH"]
+    if shutil.which("getent") is None:
+        # macOS lacks Linux's `getent`; stub it so the fallback parser runs identically.
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        getent_stub = bin_dir / "getent"
+        getent_stub.write_text(
+            f"#!/bin/sh\nprintf 'user:x:%s:%s::%s:/bin/sh\\n' '{os.getuid()}' '{os.getgid()}' '{tmp_path}'\n",
+            encoding="utf-8",
+        )
+        getent_stub.chmod(0o755)
+        path_env = f"{bin_dir}:{path_env}"
+
     out_preserved = subprocess.check_output(
         ["/bin/sh", "-c", inner_script],
-        env={"PATH": os.environ["PATH"], "HOME": "/workspace"},
+        env={"PATH": path_env, "HOME": "/workspace"},
         text=True,
     )
     assert out_preserved == "/workspace"
@@ -326,7 +340,7 @@ def test_posix_terminal_shell_command_preserves_custom_home(tmp_path: Path) -> N
     if os.getuid() != 0:
         out_fallback = subprocess.check_output(
             ["/bin/sh", "-c", inner_script],
-            env={"PATH": os.environ["PATH"], "HOME": "/root"},
+            env={"PATH": path_env, "HOME": "/root"},
             text=True,
         )
         assert out_fallback not in ("", "/", "/root")
