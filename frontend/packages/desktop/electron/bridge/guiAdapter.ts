@@ -173,18 +173,25 @@ export class GuiAutomationAdapter {
     const envBin = process.env.CUBEPLEX_AGENT_DESKTOP_BIN?.trim()
     if (envBin) return envBin
 
-    const exeName = this.platform === 'win32' ? 'agent-desktop.exe' : 'agent-desktop'
+    const exeNames =
+      this.platform === 'win32'
+        ? ['cubeplex-agent-desktop.exe', 'agent-desktop.exe']
+        : ['cubeplex-agent-desktop', 'agent-desktop']
     const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath
     if (resourcesPath) {
-      const bundled = path.join(resourcesPath, 'bin', exeName)
-      if (fs.existsSync(bundled)) return bundled
+      for (const exeName of exeNames) {
+        const bundled = path.join(resourcesPath, 'bin', exeName)
+        if (fs.existsSync(bundled)) return bundled
+      }
     }
 
     const pathEnv = process.env.PATH ?? ''
     for (const dir of pathEnv.split(path.delimiter)) {
       if (!dir) continue
-      const candidate = path.join(dir, exeName)
-      if (fs.existsSync(candidate)) return candidate
+      for (const exeName of exeNames) {
+        const candidate = path.join(dir, exeName)
+        if (fs.existsSync(candidate)) return candidate
+      }
     }
     return null
   }

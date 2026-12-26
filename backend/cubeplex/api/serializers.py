@@ -30,4 +30,6 @@ def serialize_conversation(c: Conversation) -> dict[str, Any]:
         "updated_at": utc_isoformat(c.updated_at),
         "model_key": c.model_key,
         "reasoning": c.reasoning or DEFAULT_REASONING,
+        "last_execution_target_type": c.last_execution_target_type,
+        "last_execution_device_id": c.last_execution_device_id,
     }

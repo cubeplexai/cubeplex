@@ -1,4 +1,5 @@
 import type { AgentEvent, Message, PendingHitl, TodoItem } from '../types'
+import type { ExecutionTargetType } from './desktopDevices'
 import type {
   BackgroundTaskEventPage,
   BackgroundTaskSummary,
@@ -76,6 +77,8 @@ export interface ConversationBootstrap extends HistoryWindowPage {
     created_at: string
   }>
   execution_generation: number
+  last_execution_target_type?: ExecutionTargetType
+  last_execution_device_id?: string | null
   stop_all: StopAllStatus | null
   run_control: RunControlStatus | null
   background_summary: BackgroundTaskSummary

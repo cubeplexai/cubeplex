@@ -1,14 +1,36 @@
 import { useEffect, useRef } from 'react'
-import { Folder, Globe, Sparkles, X } from 'lucide-react'
+import { FileCode, FileText, Folder, Globe, Sparkles, X } from 'lucide-react'
 import { formatSkillLabel } from '@cubeplex/core'
 import type { DesktopLocale } from '@shared/types'
 import type { ContextReference, SelectedSkillChip } from '../lib/contextMentions'
 
+const CODE_FILE_EXT_RE =
+  /\.(ts|tsx|js|jsx|mjs|cjs|py|rs|go|java|kt|swift|c|cc|cpp|h|hpp|cs|rb|php|sh|bash|zsh|sql|css|scss|html|xml|json|yaml|yml|toml|vue|svelte)$/i
+
+function isCodeFileName(name: string): boolean {
+  return CODE_FILE_EXT_RE.test(name)
+}
+
+function renderContextIcon(ref: ContextReference, sizeClass: string) {
+  if (ref.kind === 'folder') {
+    return <Folder className={`${sizeClass} shrink-0 text-amber-500`} aria-hidden />
+  }
+  if (ref.kind === 'file') {
+    return isCodeFileName(ref.label) ? (
+      <FileCode className={`${sizeClass} shrink-0 text-primary`} aria-hidden />
+    ) : (
+      <FileText className={`${sizeClass} shrink-0 text-muted-foreground`} aria-hidden />
+    )
+  }
+  return <Globe className={`${sizeClass} shrink-0 text-sky-500`} aria-hidden />
+}
+
 const COPY = {
   en: {
-    menuTitle: 'Mention local folder or browser tab',
-    empty: 'No matching authorized folders or browser tabs.',
+    menuTitle: 'Mention local folder, file, or browser tab',
+    empty: 'No matching authorized folders, files, or browser tabs.',
     folderBadge: 'Folder',
+    fileBadge: 'File',
     tabBadge: 'Tab',
     closeMenu: 'Close context menu',
     chipsAria: 'Selected skills and context references',
@@ -16,9 +38,10 @@ const COPY = {
     removeContext: (label: string) => `Remove context ${label}`,
   },
   zh: {
-    menuTitle: '引用本地目录或浏览器标签页',
-    empty: '没有匹配的已授权目录或浏览器标签页。',
+    menuTitle: '引用本地目录、文件或浏览器标签页',
+    empty: '没有匹配的已授权目录、文件或浏览器标签页。',
     folderBadge: '目录',
+    fileBadge: '文件',
     tabBadge: '标签页',
     closeMenu: '关闭引用菜单',
     chipsAria: '已选技能与上下文引用',
@@ -113,17 +136,19 @@ export function ContextReferenceMenu({
                   isSelected ? 'bg-muted text-foreground' : 'hover:bg-muted/60'
                 }`}
               >
-                {item.kind === 'folder' ? (
-                  <Folder className="size-3.5 shrink-0 text-amber-500" aria-hidden />
-                ) : (
-                  <Globe className="size-3.5 shrink-0 text-sky-500" aria-hidden />
-                )}
+                {renderContextIcon(item, 'size-3.5')}
                 <div className="min-w-0 flex-1">
                   <div className="truncate font-medium text-foreground">{item.label}</div>
-                  <div className="truncate text-[11px] text-muted-foreground">{item.detail}</div>
+                  <div className="truncate font-mono text-[11px] text-muted-foreground">
+                    {item.detail}
+                  </div>
                 </div>
                 <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
-                  {item.kind === 'folder' ? copy.folderBadge : copy.tabBadge}
+                  {item.kind === 'folder'
+                    ? copy.folderBadge
+                    : item.kind === 'file'
+                      ? copy.fileBadge
+                      : copy.tabBadge}
                 </span>
               </button>
             )
@@ -190,11 +215,7 @@ export function ComposerContextAndSkillChips({
           title={ref.detail}
           className="inline-flex h-6 max-w-[240px] items-center gap-1 rounded-md border border-border bg-muted/60 py-0.5 pl-1.5 pr-0.5 text-xs text-foreground"
         >
-          {ref.kind === 'folder' ? (
-            <Folder className="size-3 shrink-0 text-amber-500" aria-hidden />
-          ) : (
-            <Globe className="size-3 shrink-0 text-sky-500" aria-hidden />
-          )}
+          {renderContextIcon(ref, 'size-3')}
           <span className="truncate font-medium">@{ref.label}</span>
           <button
             type="button"

@@ -7,7 +7,27 @@ files:
   - dist/**/*
   - dist-electron/**/*
   - assets/icon.png
+  - assets/trayTemplate.png
+  - assets/trayTemplate@2x.png
   - package.json
+extraResources:
+  - from: resources/bin
+    to: bin
+    filter:
+      - '**/*'
+      - '!.gitkeep'
+  - from: ../browser-extension
+    to: browser-extension
+    filter:
+      - 'manifest.json'
+      - 'background.js'
+      - 'popup.html'
+      - 'popup.js'
+      - 'icons/*.png'
+publish:
+  - provider: github
+    owner: cubeplexai
+    repo: cubeplex
 protocols:
   - name: CubePlex Desktop Protocol
     schemes:

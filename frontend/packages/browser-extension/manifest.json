@@ -3,10 +3,22 @@
   "name": "CubePlex Browser Relay",
   "version": "0.11.0",
   "description": "Explicitly authorize browser tabs for CubePlex Desktop agents with instant debugger detach.",
-  "permissions": ["debugger", "tabs", "storage"],
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "permissions": ["debugger", "tabs", "tabGroups", "storage"],
   "action": {
     "default_popup": "popup.html",
-    "default_title": "CubePlex Browser Relay"
+    "default_title": "CubePlex Browser Relay",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
   },
   "background": {
     "service_worker": "background.js",

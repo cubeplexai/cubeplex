@@ -3,6 +3,8 @@ import {
   ChevronUp,
   Cloud,
   FileText,
+  FolderOpen,
+  Globe,
   Laptop,
   ListChecks,
   Loader2,
@@ -10,6 +12,7 @@ import {
   Share2,
   Shield,
   Table2,
+  TerminalSquare,
   Workflow,
 } from 'lucide-react'
 import {
@@ -146,6 +149,8 @@ interface ChatWorkbenchProps {
   platform: DesktopPlatform
   rightPanelOpen: boolean
   onToggleRightPanel: () => void
+  activeCloudSandboxTab?: 'files' | 'browser' | 'terminal' | null
+  onOpenCloudSandboxTab?: (tab: 'files' | 'browser' | 'terminal') => void
   onSend: (content: string) => Promise<boolean>
   onSteer?: (content: string) => Promise<boolean>
   onCancelSteer?: (steerId: string) => void
@@ -166,6 +171,7 @@ interface ChatWorkbenchProps {
   isGroupChat?: boolean
   authorizedRoots?: AuthorizedRoot[]
   authorizedTabs?: BrowserTabItem[]
+  externalMentionRef?: { seq: number; ref: ContextReference } | null
   onOpenExternalUrl: (url: string) => void
 }
 
@@ -571,6 +577,8 @@ export function ChatWorkbench({
   platform,
   rightPanelOpen,
   onToggleRightPanel,
+  activeCloudSandboxTab = null,
+  onOpenCloudSandboxTab,
   onSend,
   onSteer,
   onCancelSteer,
@@ -591,6 +599,7 @@ export function ChatWorkbench({
   isGroupChat = false,
   authorizedRoots = [],
   authorizedTabs = [],
+  externalMentionRef = null,
   onOpenExternalUrl,
 }: ChatWorkbenchProps) {
   const [draft, setDraft] = useState('')
@@ -798,10 +807,55 @@ export function ChatWorkbench({
     return filterSlashCommands(slashCommands, query)
   }, [slashMenuOpen, draft, slashCommands])
 
+  const [localFileCandidates, setLocalFileCandidates] = useState<
+    Array<{ path: string; relativePath: string; rootLabel: string; name: string }>
+  >([])
+
+  useEffect(() => {
+    if (!externalMentionRef) return
+    setContextRefs((prev) =>
+      prev.some((r) => r.id === externalMentionRef.ref.id)
+        ? prev
+        : [...prev, externalMentionRef.ref],
+    )
+    textareaRef.current?.focus()
+  }, [externalMentionRef])
+
+  useEffect(() => {
+    if (!atMentionMatch || executionTarget !== 'desktop_device') {
+      setLocalFileCandidates([])
+      return
+    }
+    const searchFn = window.cubeplexDesktop?.localFiles?.search
+    if (!searchFn) {
+      setLocalFileCandidates([])
+      return
+    }
+    let active = true
+    const timer = setTimeout(() => {
+      void searchFn(atMentionMatch.query, 15)
+        .then((results) => {
+          if (active) setLocalFileCandidates(results)
+        })
+        .catch(() => {
+          if (active) setLocalFileCandidates([])
+        })
+    }, 120)
+    return () => {
+      active = false
+      clearTimeout(timer)
+    }
+  }, [atMentionMatch, executionTarget])
+
   const filteredContextItems = useMemo(() => {
     if (!atMentionMatch) return []
-    return filterContextCandidates(authorizedRoots, authorizedTabs, atMentionMatch.query)
-  }, [atMentionMatch, authorizedRoots, authorizedTabs])
+    return filterContextCandidates(
+      authorizedRoots,
+      authorizedTabs,
+      atMentionMatch.query,
+      localFileCandidates,
+    )
+  }, [atMentionMatch, authorizedRoots, authorizedTabs, localFileCandidates])
 
   const handleSelectContextRef = useCallback(
     (item: ContextReference) => {
@@ -935,6 +989,50 @@ export function ChatWorkbench({
               )}
             </button>
           )}
+          {onOpenCloudSandboxTab && workspaceId && executionTarget === 'cloud_sandbox' && (
+            <>
+              <div className="flex items-center gap-0.5">
+                {(
+                  [
+                    {
+                      tab: 'files',
+                      Icon: FolderOpen,
+                      label: locale === 'zh' ? '云端文件' : 'Cloud Files',
+                    },
+                    {
+                      tab: 'browser',
+                      Icon: Globe,
+                      label: locale === 'zh' ? '云端浏览器' : 'Cloud Browser',
+                    },
+                    {
+                      tab: 'terminal',
+                      Icon: TerminalSquare,
+                      label: locale === 'zh' ? '云端终端' : 'Cloud Terminal',
+                    },
+                  ] as const
+                ).map(({ tab, Icon, label }) => {
+                  const isActive = rightPanelOpen && activeCloudSandboxTab === tab
+                  return (
+                    <button
+                      key={tab}
+                      type="button"
+                      onClick={() => onOpenCloudSandboxTab(tab)}
+                      aria-label={label}
+                      title={label}
+                      className={`grid size-7 place-items-center rounded-md border transition-colors ${
+                        isActive
+                          ? 'border-border bg-muted text-foreground'
+                          : 'border-transparent text-muted-foreground hover:bg-muted hover:text-foreground'
+                      }`}
+                    >
+                      <Icon className="size-3.5" />
+                    </button>
+                  )
+                })}
+              </div>
+              <div className="mx-0.5 h-4 w-px bg-border/80" />
+            </>
+          )}
           <button
             type="button"
             onClick={onToggleRightPanel}
@@ -970,7 +1068,11 @@ export function ChatWorkbench({
           {loadingMessages ? (
             <ConversationSkeleton locale={locale} />
           ) : (
-            <div className={`${CHAT_COLUMN_CLASS} space-y-6`}>
+            <div
+              className={`${CHAT_COLUMN_CLASS} ${
+                displayRows.length === 0 ? 'flex min-h-full flex-col justify-center' : 'space-y-6'
+              }`}
+            >
               {/* Earlier messages indicator / button */}
               {(hasOlderMessages || loadingOlderMessages) && (
                 <div className="flex justify-center pb-1">
@@ -993,7 +1095,7 @@ export function ChatWorkbench({
               )}
 
               {displayRows.length === 0 ? (
-                <div className="flex flex-col items-center py-16 text-center">
+                <div className="flex flex-col items-center py-8 text-center">
                   <p className="text-xl font-medium tracking-tight text-foreground">
                     {t(locale, 'readyPrompt')}
                   </p>
@@ -1312,14 +1414,15 @@ export function ChatWorkbench({
               />
 
               {/* Per-turn Execution Target Switcher (Desktop-specific) */}
-              <div className="inline-flex rounded-md border border-border bg-background/60 p-0.5 text-xs">
+              <div className="inline-flex h-7 items-center overflow-hidden rounded-md border border-border bg-muted/60 text-xs">
                 <button
                   type="button"
+                  aria-pressed={executionTarget === 'cloud_sandbox'}
                   onClick={() => onChangeExecutionTarget('cloud_sandbox')}
-                  className={`inline-flex items-center gap-1 rounded px-2 py-0.5 transition-colors ${
+                  className={`inline-flex h-full items-center gap-1 px-2.5 transition-colors ${
                     executionTarget === 'cloud_sandbox'
-                      ? 'bg-card font-medium text-foreground shadow-xs'
-                      : 'text-muted-foreground hover:text-foreground'
+                      ? 'bg-foreground font-medium text-background'
+                      : 'text-muted-foreground hover:bg-muted hover:text-foreground'
                   }`}
                 >
                   <Cloud className="size-3" />
@@ -1327,6 +1430,7 @@ export function ChatWorkbench({
                 </button>
                 <button
                   type="button"
+                  aria-pressed={executionTarget === 'desktop_device'}
                   disabled={!hasLocalDevice}
                   onClick={() => onChangeExecutionTarget('desktop_device')}
                   title={
@@ -1334,10 +1438,10 @@ export function ChatWorkbench({
                       ? te(locale, 'localBridgeTooltipReady')
                       : te(locale, 'localBridgeTooltipUnpaired')
                   }
-                  className={`inline-flex items-center gap-1 rounded px-2 py-0.5 transition-colors disabled:opacity-40 ${
+                  className={`inline-flex h-full items-center gap-1 px-2.5 transition-colors disabled:opacity-40 ${
                     executionTarget === 'desktop_device'
-                      ? 'bg-card font-medium text-foreground shadow-xs'
-                      : 'text-muted-foreground hover:text-foreground'
+                      ? 'bg-foreground font-medium text-background'
+                      : 'text-muted-foreground hover:bg-muted hover:text-foreground'
                   }`}
                 >
                   <Laptop className="size-3" />
@@ -1348,13 +1452,13 @@ export function ChatWorkbench({
               </div>
 
               {executionTarget === 'desktop_device' && (
-                <div className="inline-flex items-center gap-1 rounded-md border border-border bg-background/60 px-2 py-0.5 text-xs text-muted-foreground">
-                  <Shield className="size-3" />
+                <div className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2 text-xs text-muted-foreground">
+                  <Shield className="size-3 shrink-0" />
                   <select
                     aria-label={te(locale, 'approvalModeLabel')}
                     value={approvalMode}
                     onChange={(e) => onChangeApprovalMode(e.target.value as ApprovalMode)}
-                    className="bg-transparent text-xs text-foreground outline-none"
+                    className="h-full cursor-pointer bg-transparent text-xs font-medium text-foreground outline-none"
                   >
                     <option value="ask">{te(locale, 'approvalModeAsk')}</option>
                     <option value="trust_session">{te(locale, 'approvalModeTrustSession')}</option>

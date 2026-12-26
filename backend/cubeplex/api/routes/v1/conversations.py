@@ -2126,6 +2126,8 @@ async def get_conversation_bootstrap(
         "usage_summary": usage_summary,
         "pending_hitl": pending_hitl,
         "execution_generation": conversation.execution_generation,
+        "last_execution_target_type": conversation.last_execution_target_type,
+        "last_execution_device_id": conversation.last_execution_device_id,
         "stop_all": (
             None
             if stop_all_status is None

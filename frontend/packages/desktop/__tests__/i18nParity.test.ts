@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { resolveSystemLocale } from '../electron/shared/locale'
 import { MESSAGES } from '../renderer/src/lib/i18n'
 import { EXTENDED_MESSAGES, te } from '../renderer/src/lib/i18nExtended'
 
@@ -46,5 +47,15 @@ describe('desktop i18n parity', () => {
     expect(te('zh', 'onboardingTitle')).toBe('配置 CubePlex 桌面端')
     expect(te('en', 'notifRunCompleted')).toBe('Response completed')
     expect(te('zh', 'notifRunCompleted')).toBe('回复已完成')
+  })
+
+  it('resolves system locale from preferred language list and falls back to en', () => {
+    expect(resolveSystemLocale(['zh-Hans-CN', 'en-US'])).toBe('zh')
+    expect(resolveSystemLocale(['zh_TW'])).toBe('zh')
+    expect(resolveSystemLocale(['en-GB', 'zh-CN'])).toBe('en')
+    expect(resolveSystemLocale(['ja-JP', 'zh-Hans'])).toBe('zh')
+    expect(resolveSystemLocale(['ja-JP', 'fr-FR', 'ko-KR'])).toBe('en')
+    expect(resolveSystemLocale([])).toBe('en')
+    expect(resolveSystemLocale(undefined)).toBe('en')
   })
 })

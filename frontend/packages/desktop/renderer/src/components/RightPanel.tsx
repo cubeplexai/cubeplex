@@ -1,5 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
+  Check,
+  Copy,
+  ExternalLink,
   FolderOpen,
   FolderPlus,
   Globe,
@@ -20,7 +23,13 @@ import { te } from '../lib/i18nExtended'
 import { extractTaskFileChanges } from '../lib/taskFileChanges'
 import { ArtifactsPanel } from './ArtifactsPanel'
 import { BackgroundTasksPanel } from './BackgroundTasksPanel'
-import { CloudSandboxPanel } from './CloudSandboxPanel'
+import { CloudSandboxPanel, type CloudSandboxTab } from './CloudSandboxPanel'
+import {
+  LocalFileTree,
+  type LocalFileMentionTarget,
+  type LocalFilePreviewResult,
+  type LocalFileTreeEntry,
+} from './LocalFileTree'
 import { LocalTaskChangesPanel } from './LocalTaskChangesPanel'
 
 export type RightPanelTab = 'environment' | 'artifacts' | 'tasks'
@@ -55,6 +64,12 @@ interface RightPanelProps {
   onBackgroundTasksChanged?: (tasks: BackgroundTask[]) => void
   locale?: DesktopLocale
   onOpenExternalUrl: (url: string) => void
+  onListDir?: (dirPath: string) => Promise<LocalFileTreeEntry[]>
+  onReadFilePreview?: (filePath: string) => Promise<LocalFilePreviewResult>
+  onMentionFile?: (target: LocalFileMentionTarget) => void
+  onRevertFile?: (filePath: string) => void | Promise<void>
+  cloudSandboxTab?: CloudSandboxTab
+  onChangeCloudSandboxTab?: (tab: CloudSandboxTab) => void
 }
 
 const MIN_PANEL_WIDTH = 280
@@ -90,18 +105,60 @@ export function RightPanel({
   onBackgroundTasksChanged,
   locale = 'en',
   onOpenExternalUrl,
+  onListDir,
+  onReadFilePreview,
+  onMentionFile,
+  onRevertFile,
+  cloudSandboxTab = 'files',
+  onChangeCloudSandboxTab,
 }: RightPanelProps) {
   const [envSubTab, setEnvSubTab] = useState<'files' | 'browser' | 'computer'>('files')
   const [panelWidth, setPanelWidth] = useState<number>(360)
+  const [copiedPairingUri, setCopiedPairingUri] = useState(false)
+  const [refreshingGui, setRefreshingGui] = useState(false)
+  const [checkpointPaths, setCheckpointPaths] = useState<Set<string> | undefined>(undefined)
   const draggingRef = useRef(false)
+
+  useEffect(() => {
+    if (executionTarget !== 'desktop_device' || !window.cubeplexDesktop?.checkpoints) return
+    let active = true
+    const normalizePathKey = (raw: string): string => {
+      let s = raw.replace(/\\/g, '/')
+      if (platform === 'macos') {
+        s = s.replace(/^\/private\/(var|tmp|etc)\//i, '/$1/')
+      }
+      return platform === 'macos' || platform === 'windows' ? s.toLowerCase() : s
+    }
+    void window.cubeplexDesktop.checkpoints
+      .list()
+      .then((list) => {
+        if (!active) return
+        setCheckpointPaths(new Set<string>(list.map((cp) => normalizePathKey(cp.path))))
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [executionTarget, platform, bridgeState.changedFiles, messages.length])
+
+  useEffect(() => {
+    if (
+      tab === 'environment' &&
+      executionTarget === 'cloud_sandbox' &&
+      (cloudSandboxTab === 'browser' || cloudSandboxTab === 'terminal')
+    ) {
+      setPanelWidth((prev) => {
+        const comfortable = Math.min(680, Math.max(520, Math.round(window.innerWidth * 0.5)))
+        return prev < comfortable ? comfortable : prev
+      })
+    }
+  }, [tab, executionTarget, cloudSandboxTab])
 
   useEffect(() => {
     const onMouseMove = (e: MouseEvent) => {
       if (!draggingRef.current) return
-      const next = Math.min(
-        MAX_PANEL_WIDTH,
-        Math.max(MIN_PANEL_WIDTH, window.innerWidth - e.clientX),
-      )
+      const dynamicMax = Math.max(MAX_PANEL_WIDTH, Math.round(window.innerWidth * 0.72))
+      const next = Math.min(dynamicMax, Math.max(MIN_PANEL_WIDTH, window.innerWidth - e.clientX))
       setPanelWidth(next)
     }
     const onMouseUp = () => {
@@ -267,7 +324,13 @@ export function RightPanel({
         </button>
       </div>
 
-      <div className="flex-1 overflow-y-auto p-4 text-xs">
+      <div
+        className={
+          tab === 'environment' && executionTarget === 'cloud_sandbox'
+            ? 'flex min-h-0 flex-1 flex-col overflow-hidden text-xs'
+            : 'flex-1 overflow-y-auto p-4 text-xs'
+        }
+      >
         {tab === 'tasks' ? (
           <BackgroundTasksPanel
             apiClient={apiClient}
@@ -293,6 +356,8 @@ export function RightPanel({
             baseUrl={baseUrl}
             workspaceId={workspaceId}
             conversationId={conversationId}
+            activeTab={cloudSandboxTab}
+            onChangeTab={onChangeCloudSandboxTab}
             refreshKey={artifactsRefreshKey}
             locale={locale}
             onOpenExternalUrl={onOpenExternalUrl}
@@ -380,38 +445,71 @@ export function RightPanel({
                       <Monitor className="size-3.5" />
                       <span>{te(locale, 'desktopGuiControl')}</span>
                     </div>
-                    <button
-                      type="button"
-                      aria-pressed={bridgeState.gui.enabled}
-                      onClick={() => onToggleGuiEnabled(!bridgeState.gui.enabled)}
-                      disabled={!bridgeState.gui.available}
-                      className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50 ${
-                        bridgeState.gui.enabled
-                          ? 'bg-primary text-primary-foreground'
-                          : 'border border-border bg-muted text-foreground hover:bg-muted/80'
-                      }`}
-                    >
-                      {bridgeState.gui.enabled ? te(locale, 'enabled') : te(locale, 'disabled')}
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`text-[11px] font-medium ${
+                          bridgeState.gui.enabled ? 'text-primary' : 'text-muted-foreground'
+                        }`}
+                      >
+                        {bridgeState.gui.enabled ? te(locale, 'enabled') : te(locale, 'disabled')}
+                      </span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={bridgeState.gui.enabled}
+                        aria-label={te(locale, 'desktopGuiControl')}
+                        onClick={() => onToggleGuiEnabled(!bridgeState.gui.enabled)}
+                        disabled={!bridgeState.gui.available}
+                        className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 disabled:cursor-not-allowed disabled:opacity-40 ${
+                          bridgeState.gui.enabled
+                            ? 'border-primary bg-primary'
+                            : 'border-border bg-muted'
+                        }`}
+                      >
+                        <span
+                          className={`pointer-events-none block size-3.5 rounded-full bg-background shadow-xs transition-transform ${
+                            bridgeState.gui.enabled ? 'translate-x-4' : 'translate-x-0.5'
+                          }`}
+                        />
+                      </button>
+                    </div>
                   </div>
                   <p className="text-[11px] leading-relaxed text-muted-foreground">
                     {te(locale, 'desktopGuiDesc')}
                   </p>
-                  <div className="flex items-center justify-between border-t border-border pt-2">
-                    <span className="font-mono text-[11px] text-muted-foreground">
-                      agent-desktop:{' '}
+                  <div className="flex items-center justify-between gap-2 border-t border-border pt-2">
+                    <span className="truncate font-mono text-[11px] text-muted-foreground">
+                      cubeplex-agent-desktop:{' '}
                       {bridgeState.gui.available
                         ? te(locale, 'guiHelperReady')
                         : te(locale, 'guiHelperNotFound')}
                     </span>
-                    <button
-                      type="button"
-                      onClick={onRefreshGuiStatus}
-                      className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline"
-                    >
-                      <RefreshCw className="size-3" />
-                      <span>{te(locale, 'refreshStatus')}</span>
-                    </button>
+                    <div className="flex shrink-0 items-center gap-2">
+                      {bridgeState.gui.binaryPath && (
+                        <button
+                          type="button"
+                          onClick={() => onRevealPath(bridgeState.gui.binaryPath!)}
+                          title={bridgeState.gui.binaryPath}
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground hover:text-foreground hover:underline"
+                        >
+                          <FolderOpen className="size-3" />
+                          <span>{locale === 'zh' ? '定位文件' : 'Reveal'}</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={refreshingGui}
+                        onClick={() => {
+                          setRefreshingGui(true)
+                          onRefreshGuiStatus()
+                          window.setTimeout(() => setRefreshingGui(false), 450)
+                        }}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline disabled:opacity-60"
+                      >
+                        <RefreshCw className={`size-3 ${refreshingGui ? 'animate-spin' : ''}`} />
+                        <span>{te(locale, 'refreshStatus')}</span>
+                      </button>
+                    </div>
                   </div>
                 </div>
 
@@ -471,13 +569,111 @@ export function RightPanel({
                         : te(locale, 'relayWaiting')}
                     </span>
                   </div>
-                  <div className="font-mono text-[11px] text-muted-foreground">
-                    {te(locale, 'relayPort')}:{' '}
-                    {bridgeState.browser.relayPort ?? te(locale, 'relayStarting')}
-                  </div>
-                  <div className="truncate font-mono text-[10px] text-muted-foreground">
-                    {te(locale, 'relayToken')}: {bridgeState.browser.pairingToken}
-                  </div>
+
+                  {!bridgeState.browser.connected && (
+                    <div className="space-y-2 rounded-md border border-border bg-muted/30 p-2.5">
+                      <div className="font-medium text-foreground">
+                        {locale === 'zh' ? '2 步快速连接浏览器' : '2-Step Quick Setup'}
+                      </div>
+                      <ol className="list-decimal space-y-1.5 pl-4 text-[11px] leading-relaxed text-muted-foreground">
+                        <li>
+                          {locale === 'zh'
+                            ? '打开浏览器扩展页，开启「开发者模式」，将扩展文件夹拖入窗口即可安装：'
+                            : 'Open your browser extensions page, enable Developer mode, and drag the extension folder into it:'}
+                          <div className="mt-1.5 flex flex-wrap gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void window.cubeplexDesktop?.bridge
+                                  ?.openBrowserExtensionsPage?.()
+                                  .catch(() => {})
+                              }
+                              className="inline-flex items-center gap-1 rounded border border-border bg-background px-2 py-1 text-[11px] font-medium text-foreground hover:bg-muted"
+                            >
+                              <ExternalLink className="size-3" />
+                              <span>
+                                {locale === 'zh' ? '打开 Chrome 扩展页' : 'Open Extensions Page'}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void window.cubeplexDesktop?.bridge
+                                  ?.revealExtensionFolder?.()
+                                  .catch(() => {})
+                              }
+                              className="inline-flex items-center gap-1 rounded border border-border bg-background px-2 py-1 text-[11px] font-medium text-foreground hover:bg-muted"
+                            >
+                              <FolderOpen className="size-3" />
+                              <span>
+                                {locale === 'zh' ? '显示扩展文件夹' : 'Reveal Extension Folder'}
+                              </span>
+                            </button>
+                          </div>
+                        </li>
+                        <li>
+                          {locale === 'zh'
+                            ? '点击浏览器工具栏中的 CubePlex 扩展图标 → 点击「Connect to CubePlex Desktop」，在桌面端弹窗点「允许」即完成免密配对。'
+                            : 'Click the CubePlex extension icon → click "Connect to CubePlex Desktop", then click Allow in the popup here (no copy-paste needed).'}
+                        </li>
+                      </ol>
+                    </div>
+                  )}
+
+                  <details className="pt-0.5">
+                    <summary className="cursor-pointer select-none text-[11px] text-muted-foreground hover:text-foreground">
+                      {locale === 'zh' ? '手动配对信息（端口 / Token）' : 'Manual pairing details'}
+                    </summary>
+                    <div className="mt-1.5 space-y-1">
+                      <div className="font-mono text-[11px] text-muted-foreground">
+                        {te(locale, 'relayPort')}:{' '}
+                        {bridgeState.browser.relayPort ?? te(locale, 'relayStarting')}
+                      </div>
+                      <div className="truncate font-mono text-[10px] text-muted-foreground">
+                        {te(locale, 'relayToken')}: {bridgeState.browser.pairingToken}
+                      </div>
+                      {bridgeState.browser.pairingUri && (
+                        <div className="flex items-center gap-1.5 pt-1">
+                          <div
+                            title={bridgeState.browser.pairingUri}
+                            className="min-w-0 flex-1 truncate rounded border border-border bg-muted/40 px-2 py-1 font-mono text-[10px] text-muted-foreground"
+                          >
+                            {bridgeState.browser.pairingUri}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const uri = bridgeState.browser.pairingUri
+                              if (!uri || !navigator.clipboard) return
+                              void navigator.clipboard
+                                .writeText(uri)
+                                .then(() => {
+                                  setCopiedPairingUri(true)
+                                  setTimeout(() => setCopiedPairingUri(false), 1800)
+                                })
+                                .catch(() => {})
+                            }}
+                            className="inline-flex shrink-0 items-center gap-1 rounded border border-border px-2 py-1 text-[10px] font-medium text-foreground hover:bg-muted"
+                          >
+                            {copiedPairingUri ? (
+                              <Check className="size-3 text-emerald-500" />
+                            ) : (
+                              <Copy className="size-3" />
+                            )}
+                            <span>
+                              {copiedPairingUri
+                                ? locale === 'zh'
+                                  ? '已复制'
+                                  : 'Copied'
+                                : locale === 'zh'
+                                  ? '复制配对链接'
+                                  : 'Copy URI'}
+                            </span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </details>
                   {bridgeState.browser.authorizedTabs.length > 0 && (
                     <button
                       type="button"
@@ -531,12 +727,15 @@ export function RightPanel({
             ) : (
               <>
                 <LocalTaskChangesPanel
+                  key={conversationId ?? 'none'}
                   changes={taskFileChanges}
                   fallbackPaths={bridgeState.changedFiles.map((f) => f.path)}
+                  availableCheckpointPaths={checkpointPaths}
                   platform={platform}
                   locale={locale}
                   onRevealPath={onRevealPath}
                   onOpenTerminal={onOpenTerminal}
+                  onRevertFile={onRevertFile}
                 />
 
                 {/* Authorized Folders */}
@@ -558,6 +757,18 @@ export function RightPanel({
                     <p className="rounded-md border border-dashed border-border px-3 py-3 text-muted-foreground">
                       {te(locale, 'noFoldersAuthorizedDesc')}
                     </p>
+                  ) : onListDir ? (
+                    <LocalFileTree
+                      roots={bridgeState.roots}
+                      platform={platform}
+                      locale={locale}
+                      onListDir={onListDir}
+                      onReadFilePreview={onReadFilePreview}
+                      onRevealPath={onRevealPath}
+                      onOpenTerminal={onOpenTerminal}
+                      onRemoveRoot={onRemoveRoot}
+                      onMentionFile={onMentionFile}
+                    />
                   ) : (
                     <div className="space-y-1.5">
                       {bridgeState.roots.map((root) => (

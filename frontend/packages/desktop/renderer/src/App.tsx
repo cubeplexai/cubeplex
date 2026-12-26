@@ -34,6 +34,7 @@ import {
   updateTopic,
   uploadAttachment,
   type AgentEvent,
+  type AttachmentDto,
   type BackgroundTask,
   type Conversation,
   type ExecutionTargetType,
@@ -51,13 +52,16 @@ import {
 import type {
   AuthState,
   BridgeStateSnapshot,
+  BrowserPairingRequestDto,
   DesktopSettings,
   DesktopUpdateState,
   LocalApprovalDecision,
   LocalApprovalRequest,
+  QuickEntrySubmitEvent,
   ServerProfile,
 } from '@shared/types'
 import { createDesktopApiClient, getDesktopBridge } from './lib/desktopBridge'
+import { resolveSystemLocale } from '@shared/locale'
 import { t } from './lib/i18n'
 import { te } from './lib/i18nExtended'
 import {
@@ -88,6 +92,7 @@ import { ServerLoginScreen } from './components/ServerLoginScreen'
 import { Sidebar } from './components/Sidebar'
 import { ChatWorkbench, type ApprovalMode } from './components/ChatWorkbench'
 import { RightPanel, type RightPanelTab } from './components/RightPanel'
+import type { CloudSandboxTab } from './components/CloudSandboxPanel'
 import { SettingsModal } from './components/SettingsModal'
 import { OnboardingModal } from './components/OnboardingModal'
 import { ConversationSearchModal } from './components/ConversationSearchModal'
@@ -107,12 +112,15 @@ export function App() {
   const [auth, setAuth] = useState<AuthState | null>(null)
   const [bootstrapError, setBootstrapError] = useState<string | null>(null)
   const [settingsLoaded, setSettingsLoaded] = useState(false)
-  const [settings, setSettings] = useState<DesktopSettings>({
+  const [settings, setSettings] = useState<DesktopSettings>(() => ({
     hideToTrayOnClose: false,
     theme: 'system',
-    locale: 'en',
+    locale: resolveSystemLocale(
+      typeof navigator !== 'undefined' ? (navigator.languages ?? [navigator.language]) : [],
+    ),
+    localePreference: 'system',
     onboardingCompleted: true,
-  })
+  }))
   const [onboardingOpen, setOnboardingOpen] = useState(false)
 
   const [user, setUser] = useState<MeResult | null>(null)
@@ -147,10 +155,12 @@ export function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
   const [rightPanelOpen, setRightPanelOpen] = useState(false)
   const [rightPanelTab, setRightPanelTab] = useState<RightPanelTab>('environment')
+  const [cloudSandboxTab, setCloudSandboxTab] = useState<CloudSandboxTab>('files')
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [searchOpen, setSearchOpen] = useState(false)
   const [unreadConversationIds, setUnreadConversationIds] = useState<Record<string, true>>({})
   const [localApprovalQueue, setLocalApprovalQueue] = useState<LocalApprovalRequest[]>([])
+  const [browserPairingQueue, setBrowserPairingQueue] = useState<BrowserPairingRequestDto[]>([])
   const [pendingSteers, setPendingSteers] = useState<PendingSteerItem[]>([])
   const [streamBanners, setStreamBanners] = useState<StreamBannerState>(EMPTY_STREAM_BANNER_STATE)
   const [streamDisconnected, setStreamDisconnected] = useState(false)
@@ -193,6 +203,7 @@ export function App() {
   const syncInFlightRef = useRef(false)
   const modalOpenRef = useRef(false)
   const resolvedApprovalIdsRef = useRef<Set<string>>(new Set())
+  const resolvedPairingIdsRef = useRef<Set<string>>(new Set())
   const draftCreatePromiseRef = useRef<Promise<string | null> | null>(null)
   const streamTokenRef = useRef(0)
   const sendingRef = useRef(false)
@@ -457,13 +468,20 @@ export function App() {
       bridge.settings.get(),
       bridge.bridge.getState(),
       bridge.bridge.getPendingLocalApprovals().catch(() => [] as LocalApprovalRequest[]),
+      bridge.bridge.getPendingBrowserPairings?.().catch(() => [] as BrowserPairingRequestDto[]) ??
+        Promise.resolve([] as BrowserPairingRequestDto[]),
     ])
-      .then(([, authState, desktopSettings, snap, pendingApprovals]) => {
+      .then(([, authState, desktopSettings, snap, pendingApprovals, pendingPairings]) => {
         if (!active) return
         prevAuthRef.current = authState
         setAuth(authState)
         setSettings(desktopSettings)
         setSettingsLoaded(true)
+        if (desktopSettings.defaultExecutionTarget === 'desktop_device' && authState.deviceId) {
+          setExecutionTarget('desktop_device')
+        } else if (desktopSettings.defaultExecutionTarget === 'cloud_sandbox') {
+          setExecutionTarget('cloud_sandbox')
+        }
         setBridgeState(snap)
         setApprovalMode(snap.approvalMode)
         if (pendingApprovals.length > 0) {
@@ -473,6 +491,17 @@ export function App() {
               ...prev,
               ...pendingApprovals.filter(
                 (r) => !seen.has(r.requestId) && !resolvedApprovalIdsRef.current.has(r.requestId),
+              ),
+            ]
+          })
+        }
+        if (pendingPairings.length > 0) {
+          setBrowserPairingQueue((prev) => {
+            const seen = new Set(prev.map((r) => r.requestId))
+            return [
+              ...prev,
+              ...pendingPairings.filter(
+                (r) => !seen.has(r.requestId) && !resolvedPairingIdsRef.current.has(r.requestId),
               ),
             ]
           })
@@ -506,12 +535,23 @@ export function App() {
       resolvedApprovalIdsRef.current.add(requestId)
       setLocalApprovalQueue((prev) => prev.filter((r) => r.requestId !== requestId))
     })
+    const unsubPairing = bridge.bridge.onBrowserPairingRequest?.((req) => {
+      setBrowserPairingQueue((prev) =>
+        prev.some((r) => r.requestId === req.requestId) ? prev : [...prev, req],
+      )
+    })
+    const unsubPairingResolved = bridge.bridge.onBrowserPairingResolved?.((requestId) => {
+      resolvedPairingIdsRef.current.add(requestId)
+      setBrowserPairingQueue((prev) => prev.filter((r) => r.requestId !== requestId))
+    })
     return () => {
       active = false
       unsubAuth()
       unsubBridge()
       unsubApproval()
       unsubApprovalResolved()
+      unsubPairing?.()
+      unsubPairingResolved?.()
     }
   }, [bridge, refreshProfiles, resetWorkbenchState])
 
@@ -525,8 +565,10 @@ export function App() {
   useEffect(() => {
     if (!auth?.deviceId) {
       setExecutionTarget('cloud_sandbox')
+    } else if (settingsLoaded && settings.defaultExecutionTarget === 'desktop_device') {
+      setExecutionTarget('desktop_device')
     }
-  }, [auth?.deviceId])
+  }, [auth?.deviceId, settingsLoaded, settings.defaultExecutionTarget])
 
   useEffect(() => {
     const root = document.documentElement
@@ -652,9 +694,7 @@ export function App() {
         setThinkingLevel('default')
         setWorkspaceSkills([...skillsRes.workspace_skills, ...skillsRes.org_skills])
         setWorkspaceMcpConnectors(mcpList)
-        setActiveConversationId((prev) =>
-          prev && convs.some((c) => c.id === prev) ? prev : (convs[0]?.id ?? null),
-        )
+        setActiveConversationId((prev) => (prev && convs.some((c) => c.id === prev) ? prev : null))
       })
       .catch((err: unknown) => {
         if (!active) return
@@ -698,6 +738,13 @@ export function App() {
         if (!active || !bootstrap) return
         const normalized = normalizeHistoryMessages(activeConversationId, bootstrap.messages)
         setMessages(normalized)
+        if (normalized.length > 0 && bootstrap.last_execution_target_type) {
+          if (bootstrap.last_execution_target_type === 'desktop_device' && auth?.deviceId) {
+            setExecutionTarget('desktop_device')
+          } else {
+            setExecutionTarget('cloud_sandbox')
+          }
+        }
         setOldestSeq(bootstrap.oldest_seq ?? null)
         setHasOlderMessages(Boolean(bootstrap.has_more))
         setTodos(bootstrap.todos ?? [])
@@ -797,7 +844,7 @@ export function App() {
     return () => {
       active = false
     }
-  }, [apiClient, auth?.authenticated, activeConversationId, consumeEventStream])
+  }, [apiClient, auth?.authenticated, auth?.deviceId, activeConversationId, consumeEventStream])
 
   const handleExpandTopic = useCallback(
     (topicId: string) => {
@@ -949,7 +996,19 @@ export function App() {
   }, [apiClient, auth?.authenticated, activeWorkspaceId, syncSidebarFromServer])
 
   // Desktop keyboard shortcuts: Cmd/Ctrl+N (new chat), Cmd/Ctrl+K (search), Cmd/Ctrl+, (settings), Cmd/Ctrl+B (sidebar).
-  const newChatRef = useRef<() => void>(() => {})
+  const newChatRef = useRef<() => Promise<void>>(async () => {})
+  const quickEntrySendRef = useRef<(payload: QuickEntrySubmitEvent) => Promise<void>>(
+    async () => {},
+  )
+  const quickEntryInFlightRef = useRef(false)
+  const pendingQuickEntryRef = useRef<QuickEntrySubmitEvent[]>([])
+  const pendingNewChatRef = useRef(false)
+  const mentionSeqRef = useRef(0)
+  const isWorkspaceReadyRef = useRef(false)
+  const [externalMentionRef, setExternalMentionRef] = useState<{
+    seq: number
+    ref: { id: string; kind: 'file'; label: string; detail: string; value: string }
+  } | null>(null)
   const isAuthedRef = useRef(false)
   useEffect(() => {
     isAuthedRef.current = Boolean(auth?.authenticated)
@@ -992,6 +1051,75 @@ export function App() {
     [bridge.bridge],
   )
 
+  const handleAlwaysAllowLocalApproval = useCallback(
+    (
+      requestId: string,
+      suggestion: { kind: 'shell_prefix' | 'fs_path' | 'browser_domain'; pattern: string },
+    ) => {
+      void bridge.policy
+        ?.addAllowRule(suggestion)
+        .catch(() => {})
+        .finally(() => {
+          handleRespondLocalApproval(requestId, 'approve_once')
+        })
+    },
+    [bridge.policy, handleRespondLocalApproval],
+  )
+
+  useEffect(() => {
+    void bridge.powerBlocker?.setActiveRun(isStreaming).catch(() => {})
+  }, [bridge.powerBlocker, isStreaming])
+
+  useEffect(() => {
+    const unsubNewChat = bridge.app?.onNewChat(() => {
+      if (isWorkspaceReadyRef.current) {
+        newChatRef.current()
+      } else {
+        pendingNewChatRef.current = true
+      }
+    })
+    const unsubSettings = bridge.app?.onOpenSettings(() => {
+      setSettingsOpen(true)
+    })
+    const unsubQuickEntry = bridge.app?.onQuickEntrySubmit?.((payload) => {
+      if (!payload?.prompt?.trim()) return
+      if (isWorkspaceReadyRef.current) {
+        quickEntrySendRef.current(payload)
+      } else {
+        pendingQuickEntryRef.current.push(payload)
+      }
+    })
+    void bridge.app?.markRendererReady?.().catch(() => {})
+    return () => {
+      unsubNewChat?.()
+      unsubSettings?.()
+      unsubQuickEntry?.()
+    }
+  }, [bridge.app])
+
+  useEffect(() => {
+    activeWorkspaceIdRef.current = activeWorkspaceId
+    const ready = Boolean(
+      apiClient && auth?.authenticated && auth.profileId === activeProfileKey && activeWorkspaceId,
+    )
+    isWorkspaceReadyRef.current = ready
+    if (!ready) return
+    const runNewChat = pendingNewChatRef.current
+    const queued = pendingQuickEntryRef.current.splice(0)
+    pendingNewChatRef.current = false
+    if (!runNewChat && queued.length === 0) return
+    const drainWsId = activeWorkspaceId
+    void (async () => {
+      if (runNewChat && (queued.length === 0 || activeConvIdRef.current !== null)) {
+        await newChatRef.current()
+      }
+      for (const payload of queued) {
+        if (!isWorkspaceReadyRef.current || activeWorkspaceIdRef.current !== drainWsId) break
+        await quickEntrySendRef.current(payload)
+      }
+    })()
+  }, [apiClient, auth?.authenticated, auth?.profileId, activeProfileKey, activeWorkspaceId])
+
   const handleNewChat = async () => {
     if (!apiClient || !activeWorkspaceId) return
     abortActiveStream()
@@ -999,21 +1127,32 @@ export function App() {
     const myToken = ++streamTokenRef.current
     try {
       const created = await createConversation(apiClient, '')
-      if (streamTokenRef.current !== myToken) return
+      if (
+        streamTokenRef.current !== myToken ||
+        activeWorkspaceIdRef.current !== activeWorkspaceId
+      ) {
+        return
+      }
       skipBootstrapForConvRef.current = created.id
+      activeConvIdRef.current = created.id
       setConversations((prev) => [created, ...prev])
       setActiveConversationId(created.id)
       setMessages([])
       setOldestSeq(null)
       setHasOlderMessages(false)
+      const preferred =
+        settings.defaultExecutionTarget === 'desktop_device' && auth?.deviceId
+          ? 'desktop_device'
+          : 'cloud_sandbox'
+      setExecutionTarget(preferred)
     } catch (err) {
       if (streamTokenRef.current === myToken) {
         setStreamError(err instanceof Error ? err.message : 'Failed to create conversation')
       }
     }
   }
-  newChatRef.current = () => {
-    void handleNewChat()
+  newChatRef.current = async () => {
+    await handleNewChat()
   }
 
   const handleNewTopicChat = async (topicId: string) => {
@@ -1046,6 +1185,11 @@ export function App() {
       setMessages([])
       setOldestSeq(null)
       setHasOlderMessages(false)
+      const preferred =
+        settings.defaultExecutionTarget === 'desktop_device' && auth?.deviceId
+          ? 'desktop_device'
+          : 'cloud_sandbox'
+      setExecutionTarget(preferred)
     } catch (err) {
       if (streamTokenRef.current === myToken) {
         setStreamError(err instanceof Error ? err.message : 'Failed to create topic conversation')
@@ -1185,26 +1329,29 @@ export function App() {
     }
   }, [apiClient, activeConversationId, isStreaming])
 
-  const handleSend = async (content: string): Promise<boolean> => {
+  const handleSend = async (
+    content: string,
+    extraAttachmentDtos: AttachmentDto[] = [],
+  ): Promise<boolean> => {
     if (!apiClient || !activeWorkspaceId || sendingRef.current || pendingHitl) return false
     if (content.trim() === '/compact') {
       return handleCompactConversation()
     }
-    const readyAttachmentIds = pendingAttachments
-      .filter((a) => a.status === 'ready' && a.dto?.id)
-      .map((a) => a.dto!.id)
-    const sentAttachmentMeta = pendingAttachments
-      .filter((a) => a.status === 'ready' && a.dto)
-      .map((a) => ({
-        file_id: a.dto!.id,
-        filename: a.dto!.filename,
-        kind: a.dto!.kind,
-        size_bytes: a.dto!.size_bytes,
-        width: a.dto!.width,
-        height: a.dto!.height,
-        thumbnail_url: a.dto!.thumbnail_url,
-        download_url: a.dto!.download_url,
-      }))
+    const allReadyDtos = [
+      ...pendingAttachments.filter((a) => a.status === 'ready' && a.dto?.id).map((a) => a.dto!),
+      ...extraAttachmentDtos,
+    ]
+    const readyAttachmentIds = allReadyDtos.map((d) => d.id)
+    const sentAttachmentMeta = allReadyDtos.map((d) => ({
+      file_id: d.id,
+      filename: d.filename,
+      kind: d.kind,
+      size_bytes: d.size_bytes,
+      width: d.width,
+      height: d.height,
+      thumbnail_url: d.thumbnail_url,
+      download_url: d.download_url,
+    }))
     sendingRef.current = true
     const myStreamToken = ++streamTokenRef.current
     setStreamError(null)
@@ -1855,6 +2002,74 @@ export function App() {
     }
   }, [bridge.settings, settings.onboardingCompleted])
 
+  quickEntrySendRef.current = async (payload: QuickEntrySubmitEvent) => {
+    const text = payload.prompt.trim()
+    if (!text) return
+    if (sendingRef.current || pendingHitl || quickEntryInFlightRef.current) return
+    if (!payload.screenThumbnailDataUrl || !apiClient || !activeWorkspaceId) {
+      await handleSend(text)
+      return
+    }
+    quickEntryInFlightRef.current = true
+    const targetWsId = activeWorkspaceId
+    const initialConvId = activeConvIdRef.current ?? activeConversationId
+    let expectedConvId = initialConvId
+    const dataUrl = payload.screenThumbnailDataUrl
+    try {
+      const match = /^data:([^;,]+);base64,(.+)$/.exec(dataUrl)
+      if (!match) {
+        await handleSend(text)
+        return
+      }
+      const mime = match[1] || 'image/png'
+      const binary = atob(match[2])
+      const bytes = new Uint8Array(binary.length)
+      for (let i = 0; i < binary.length; i += 1) {
+        bytes[i] = binary.charCodeAt(i)
+      }
+      const file = new File([bytes], 'quick-entry-screen.png', { type: mime })
+      let convId = initialConvId
+      if (!convId && draftCreatePromiseRef.current) {
+        convId = (await draftCreatePromiseRef.current) ?? activeConvIdRef.current
+        expectedConvId = convId
+      }
+      if (activeWorkspaceIdRef.current !== targetWsId) return
+      if (!convId) {
+        const created = await createConversation(apiClient, '')
+        if (
+          activeWorkspaceIdRef.current !== targetWsId ||
+          activeConvIdRef.current !== initialConvId
+        ) {
+          return
+        }
+        skipBootstrapForConvRef.current = created.id
+        activeConvIdRef.current = created.id
+        setConversations((prev) => [created, ...prev])
+        setActiveConversationId(created.id)
+        convId = created.id
+        expectedConvId = created.id
+      }
+      const dto = await uploadAttachment(apiClient, convId, file)
+      if (activeWorkspaceIdRef.current !== targetWsId || activeConvIdRef.current !== convId) {
+        void deleteAttachment(apiClient, convId, dto.id).catch(() => {})
+        return
+      }
+      const sent = await handleSend(text, [dto])
+      if (!sent) {
+        void deleteAttachment(apiClient, convId, dto.id).catch(() => {})
+      }
+    } catch {
+      if (
+        activeWorkspaceIdRef.current === targetWsId &&
+        (activeConvIdRef.current ?? activeConversationId) === expectedConvId
+      ) {
+        await handleSend(text)
+      }
+    } finally {
+      quickEntryInFlightRef.current = false
+    }
+  }
+
   const activeConv = useMemo(() => {
     if (!activeConversationId) return undefined
     const direct = conversations.find((c) => c.id === activeConversationId)
@@ -1866,14 +2081,69 @@ export function App() {
     return undefined
   }, [activeConversationId, conversations, topicConversations])
 
+  const handleRespondBrowserPairing = useCallback(
+    (requestId: string, approved: boolean) => {
+      resolvedPairingIdsRef.current.add(requestId)
+      setBrowserPairingQueue((prev) => prev.filter((r) => r.requestId !== requestId))
+      void bridge.bridge.respondBrowserPairing?.(requestId, approved).catch(() => {})
+    },
+    [bridge],
+  )
+
   const localApprovalOverlay =
     localApprovalQueue.length > 0 ? (
       <LocalApprovalCard
         request={localApprovalQueue[0]}
         locale={settings.locale}
         onRespond={handleRespondLocalApproval}
+        onAlwaysAllow={bridge.policy ? handleAlwaysAllowLocalApproval : undefined}
       />
     ) : null
+
+  const activeBrowserPairing = browserPairingQueue[0] ?? null
+  const isZh = settings.locale === 'zh'
+  const browserPairingOverlay = activeBrowserPairing ? (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs"
+      role="dialog"
+      aria-modal="true"
+    >
+      <div className="w-full max-w-sm rounded-xl border border-border bg-card p-5 text-card-foreground shadow-xl">
+        <div className="text-sm font-semibold">
+          {isZh ? '配对浏览器扩展' : 'Pair Browser Extension'}
+        </div>
+        <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
+          {isZh
+            ? '请核对浏览器中 CubePlex Browser Relay 弹窗显示的 6 位配对码，确认后允许连接。'
+            : 'Confirm the 6-digit code shown in your CubePlex Browser Relay popup to connect.'}
+        </p>
+        <div className="mt-4 rounded-lg border border-border bg-muted/40 px-4 py-3 text-center">
+          <div className="font-mono text-2xl font-bold tracking-[0.25em] text-foreground">
+            {activeBrowserPairing.code}
+          </div>
+          <div className="mt-1 truncate font-mono text-[10px] text-muted-foreground">
+            {activeBrowserPairing.origin}
+          </div>
+        </div>
+        <div className="mt-4 flex items-center justify-end gap-2">
+          <button
+            type="button"
+            onClick={() => handleRespondBrowserPairing(activeBrowserPairing.requestId, false)}
+            className="rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-muted"
+          >
+            {isZh ? '拒绝' : 'Deny'}
+          </button>
+          <button
+            type="button"
+            onClick={() => handleRespondBrowserPairing(activeBrowserPairing.requestId, true)}
+            className="rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90"
+          >
+            {isZh ? '允许连接' : 'Allow'}
+          </button>
+        </div>
+      </div>
+    </div>
+  ) : null
 
   if (bootstrapError) {
     return (
@@ -1882,6 +2152,7 @@ export function App() {
           {bootstrapError}
         </div>
         {localApprovalOverlay}
+        {browserPairingOverlay}
       </>
     )
   }
@@ -1893,6 +2164,7 @@ export function App() {
           Loading CubePlex Desktop…
         </div>
         {localApprovalOverlay}
+        {browserPairingOverlay}
       </>
     )
   }
@@ -1924,6 +2196,7 @@ export function App() {
           }}
         />
         {localApprovalOverlay}
+        {browserPairingOverlay}
       </>
     )
   }
@@ -2029,7 +2302,11 @@ export function App() {
         locale={settings.locale}
         error={streamError}
         executionTarget={executionTarget}
-        onChangeExecutionTarget={setExecutionTarget}
+        onChangeExecutionTarget={(next) => {
+          setExecutionTarget(next)
+          setSettings((prev) => ({ ...prev, defaultExecutionTarget: next }))
+          void bridge.settings.update({ defaultExecutionTarget: next }).catch(() => {})
+        }}
         approvalMode={approvalMode}
         onChangeApprovalMode={(mode) => {
           setApprovalMode(mode)
@@ -2039,6 +2316,18 @@ export function App() {
         platform={bridge.platform}
         rightPanelOpen={rightPanelOpen}
         onToggleRightPanel={() => setRightPanelOpen((v) => !v)}
+        activeCloudSandboxTab={
+          rightPanelOpen && rightPanelTab === 'environment' ? cloudSandboxTab : null
+        }
+        onOpenCloudSandboxTab={(nextTab) => {
+          if (rightPanelOpen && rightPanelTab === 'environment' && cloudSandboxTab === nextTab) {
+            setRightPanelOpen(false)
+            return
+          }
+          setCloudSandboxTab(nextTab)
+          setRightPanelTab('environment')
+          setRightPanelOpen(true)
+        }}
         onSend={handleSend}
         onSteer={handleSteer}
         onCancelSteer={handleCancelSteer}
@@ -2071,6 +2360,7 @@ export function App() {
         isGroupChat={Boolean(activeConv?.is_group_chat)}
         authorizedRoots={bridgeState.roots}
         authorizedTabs={bridgeState.browser.authorizedTabs}
+        externalMentionRef={externalMentionRef}
         onOpenExternalUrl={(url) => {
           void bridge.shell.openExternal(url).catch(() => {})
         }}
@@ -2133,10 +2423,39 @@ export function App() {
           onOpenExternalUrl={(url) => {
             void bridge.shell.openExternal(url).catch(() => {})
           }}
+          onListDir={
+            bridge.localFiles ? (dirPath) => bridge.localFiles!.listDir(dirPath) : undefined
+          }
+          onReadFilePreview={
+            bridge.localFiles ? (filePath) => bridge.localFiles!.readPreview(filePath) : undefined
+          }
+          onMentionFile={(target) => {
+            mentionSeqRef.current += 1
+            setExternalMentionRef({
+              seq: mentionSeqRef.current,
+              ref: {
+                id: `file:${target.path}`,
+                kind: 'file',
+                label: target.name,
+                detail: target.relativePath || target.path,
+                value: target.path,
+              },
+            })
+          }}
+          onRevertFile={
+            bridge.checkpoints
+              ? async (filePath) => {
+                  await bridge.checkpoints!.revertFile(filePath)
+                }
+              : undefined
+          }
+          cloudSandboxTab={cloudSandboxTab}
+          onChangeCloudSandboxTab={setCloudSandboxTab}
         />
       )}
 
       {localApprovalOverlay}
+      {browserPairingOverlay}
 
       <ConversationSearchModal
         open={searchOpen}
@@ -2157,6 +2476,9 @@ export function App() {
           } catch {
             // Keep existing settings on write failure.
           }
+        }}
+        onShortcutsSynced={(shortcuts) => {
+          setSettings((prev) => ({ ...prev, shortcuts }))
         }}
         profiles={profiles}
         activeProfileId={activeProfile.id}

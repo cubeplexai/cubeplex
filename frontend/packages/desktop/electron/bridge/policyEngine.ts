@@ -16,6 +16,22 @@ export interface AuthorizedRootRecord {
   path: string
 }
 
+export type PolicyAllowRuleKind = 'shell_prefix' | 'fs_path' | 'browser_domain'
+
+export interface PolicyAllowRule {
+  id: string
+  kind: PolicyAllowRuleKind
+  pattern: string
+  label?: string
+  createdAt: string
+}
+
+export interface PolicyAllowRuleInput {
+  kind: PolicyAllowRuleKind
+  pattern: string
+  label?: string
+}
+
 export interface PolicyDecision {
   allowed: boolean
   requiresApproval: boolean
@@ -26,6 +42,321 @@ export interface PolicyDecision {
 }
 
 const VALID_APPROVAL_MODES = new Set<ApprovalMode>(['ask', 'trust_session', 'full_auto'])
+const VALID_ALLOW_RULE_KINDS = new Set<PolicyAllowRuleKind>([
+  'shell_prefix',
+  'fs_path',
+  'browser_domain',
+])
+
+const UNSAFE_UNQUOTED_SHELL_CHARS = new Set([
+  ';',
+  '&',
+  '|',
+  '<',
+  '>',
+  '`',
+  '$',
+  '(',
+  ')',
+  '{',
+  '}',
+  '\\',
+  '*',
+  '?',
+  '[',
+  ']',
+  '!',
+  '#',
+])
+
+const UNSAFE_DOUBLE_QUOTED_SHELL_CHARS = new Set([
+  '`',
+  '$',
+  '\\',
+  ';',
+  '&',
+  '|',
+  '<',
+  '>',
+  '(',
+  ')',
+])
+// PowerShell treats Unicode curly quotes and en/em/horizontal dashes as syntax tokens.
+const UNSAFE_UNICODE_SHELL_CHARS_RE = /[\u2018-\u201f\u2013-\u2015]/
+
+const BLOCKED_SHELL_SUGGESTION_BINARIES = new Set([
+  'sh',
+  'bash',
+  'zsh',
+  'fish',
+  'dash',
+  'ash',
+  'ksh',
+  'csh',
+  'cmd',
+  'cmd.exe',
+  'powershell',
+  'powershell.exe',
+  'pwsh',
+  'sudo',
+  'su',
+  'doas',
+  'eval',
+  'exec',
+  'env',
+  'xargs',
+  'rm',
+  'rmdir',
+  'dd',
+  'mkfs',
+  'chmod',
+  'chown',
+  'kill',
+  'killall',
+  'pkill',
+  'curl',
+  'wget',
+  'nc',
+  'ncat',
+  'netcat',
+  'ssh',
+  'scp',
+  'sftp',
+  'rsync',
+  'python',
+  'python3',
+  'node',
+  'deno',
+  'bun',
+  'ruby',
+  'perl',
+  'php',
+  'awk',
+  'sed',
+  'find',
+])
+
+const BLOCKED_GIT_SUGGESTION_SUBCOMMANDS = new Set([
+  'push',
+  'reset',
+  'clean',
+  'rebase',
+  'rm',
+  'filter-branch',
+  'gc',
+  'prune',
+  'config',
+  'remote',
+  'submodule',
+])
+
+const SUBCOMMAND_SUGGESTION_CLIS = new Set([
+  'pnpm',
+  'yarn',
+  'cargo',
+  'go',
+  'make',
+  'ruff',
+  'alembic',
+])
+
+const SAFE_TOKEN_RE = /^[A-Za-z0-9._:-]+$/
+const BROWSER_DOMAIN_RE = /^(\*\.)?(localhost|[a-z0-9-]+(\.[a-z0-9-]+)+)$/
+
+/**
+ * Parse a simple shell command into argv tokens, rejecting any shell
+ * metacharacters, command substitutions, redirections, pipelines, chaining,
+ * newlines, or unclosed quotes so allowlist prefixes cannot be bypassed.
+ */
+export function tokenizeSafeShellCommand(command: string): string[] | null {
+  if (typeof command !== 'string') return null
+  if (
+    command.includes('\0') ||
+    command.includes('\n') ||
+    command.includes('\r') ||
+    UNSAFE_UNICODE_SHELL_CHARS_RE.test(command)
+  ) {
+    return null
+  }
+  const trimmed = command.trim()
+  if (!trimmed) return null
+
+  const tokens: string[] = []
+  let current = ''
+  let hasToken = false
+  let quote: "'" | '"' | null = null
+
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i]
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null
+      } else {
+        current += ch
+      }
+      continue
+    }
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = null
+      } else if (UNSAFE_DOUBLE_QUOTED_SHELL_CHARS.has(ch)) {
+        return null
+      } else {
+        current += ch
+      }
+      continue
+    }
+
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(current)
+        current = ''
+        hasToken = false
+      }
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      hasToken = true
+      continue
+    }
+    if (UNSAFE_UNQUOTED_SHELL_CHARS.has(ch)) {
+      return null
+    }
+    if (ch === '~' && !hasToken) {
+      return null
+    }
+    current += ch
+    hasToken = true
+  }
+
+  if (quote !== null) return null
+  if (hasToken) tokens.push(current)
+  return tokens.length > 0 ? tokens : null
+}
+
+/**
+ * Derive a concise, safe shell_prefix suggestion for an approval prompt,
+ * returning null for compound, metacharacter, or destructive commands.
+ */
+export function suggestSafeShellPrefix(command: string): string | null {
+  const tokens = tokenizeSafeShellCommand(command)
+  if (!tokens || tokens.length === 0) return null
+
+  const first = tokens[0]
+  if (!first || first.includes('=') || first.includes('/') || first.includes('\\')) {
+    return null
+  }
+  if (!SAFE_TOKEN_RE.test(first)) return null
+
+  const cmd0 = first.toLowerCase()
+  if (BLOCKED_SHELL_SUGGESTION_BINARIES.has(cmd0)) return null
+
+  if (cmd0 === 'uv' && tokens[1] === 'run' && tokens[2] && !tokens[2].startsWith('-')) {
+    const sub = tokens[2]
+    if (!SAFE_TOKEN_RE.test(sub) || BLOCKED_SHELL_SUGGESTION_BINARIES.has(sub.toLowerCase())) {
+      return null
+    }
+    return `uv run ${sub}`
+  }
+
+  if (cmd0 === 'npm' && tokens[1] === 'run' && tokens[2] && !tokens[2].startsWith('-')) {
+    return SAFE_TOKEN_RE.test(tokens[2]) ? `npm run ${tokens[2]}` : null
+  }
+
+  if (
+    (cmd0 === 'pnpm' || cmd0 === 'yarn') &&
+    tokens[1] === '--filter' &&
+    tokens[2] &&
+    tokens[3] &&
+    !tokens[3].startsWith('-')
+  ) {
+    if (/^[A-Za-z0-9@/_.-]+$/.test(tokens[2]) && SAFE_TOKEN_RE.test(tokens[3])) {
+      return `${first} --filter ${tokens[2]} ${tokens[3]}`
+    }
+    return null
+  }
+
+  if (cmd0 === 'git') {
+    const sub = tokens[1]
+    if (
+      !sub ||
+      sub.startsWith('-') ||
+      !SAFE_TOKEN_RE.test(sub) ||
+      BLOCKED_GIT_SUGGESTION_SUBCOMMANDS.has(sub.toLowerCase())
+    ) {
+      return null
+    }
+    return `git ${sub}`
+  }
+
+  if (SUBCOMMAND_SUGGESTION_CLIS.has(cmd0)) {
+    const sub = tokens[1]
+    if (sub && !sub.startsWith('-') && SAFE_TOKEN_RE.test(sub)) {
+      return `${first} ${sub}`
+    }
+    return first
+  }
+
+  return first
+}
+
+function hasGlobChars(pattern: string): boolean {
+  return /[*?]/.test(pattern)
+}
+
+function globToRegExp(glob: string, caseInsensitive: boolean): RegExp {
+  const normalized = glob.replace(/\\/g, '/')
+  let regexStr = '^'
+  for (let i = 0; i < normalized.length; i += 1) {
+    const ch = normalized[i]
+    if (ch === '*') {
+      if (normalized[i + 1] === '*') {
+        if (normalized[i + 2] === '/') {
+          regexStr += '(?:.*/)?'
+          i += 2
+        } else {
+          regexStr += '.*'
+          i += 1
+        }
+      } else {
+        regexStr += '[^/]*'
+      }
+    } else if (ch === '?') {
+      regexStr += '[^/]'
+    } else {
+      regexStr += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    }
+  }
+  regexStr += '$'
+  return new RegExp(regexStr, caseInsensitive ? 'i' : '')
+}
+
+function canonicalizeAbsoluteGlob(pattern: string): string {
+  const normalized = pattern.replace(/\\/g, '/')
+  const firstGlobIdx = normalized.search(/[*?]/)
+  if (firstGlobIdx === -1) {
+    return resolveCanonicalPath(pattern).replace(/\\/g, '/')
+  }
+  const lastSlash = normalized.lastIndexOf('/', firstGlobIdx)
+  if (lastSlash <= 0) return normalized
+  const staticPrefix = normalized.slice(0, lastSlash)
+  const globSuffix = normalized.slice(lastSlash + 1)
+  try {
+    const resolvedPrefix = resolveCanonicalPath(staticPrefix).replace(/\\/g, '/')
+    return `${resolvedPrefix.replace(/\/$/, '')}/${globSuffix}`
+  } catch {
+    return normalized
+  }
+}
+
+function normalizeBrowserDomainPattern(raw: string): string {
+  const cleaned = raw.trim().toLowerCase().replace(/\.$/, '')
+  if (!cleaned || !BROWSER_DOMAIN_RE.test(cleaned)) {
+    throw new Error(`Invalid browser domain pattern: ${raw}`)
+  }
+  return cleaned
+}
 
 const SENSITIVE_RELATIVE_SEGMENTS: string[][] = [
   ['.ssh'],
@@ -124,9 +455,11 @@ export function resolveCanonicalPath(targetPath: string, hops = 0): string {
 
 export class PolicyEngine {
   private readonly filePath: string | null
+  private readonly rulesFilePath: string | null
   private readonly platform: NodeJS.Platform
   private readonly homeDir: string
   private roots: AuthorizedRootRecord[] = []
+  private allowRules: PolicyAllowRule[] = []
   private readonly managedReadOnlyRoots = new Set<string>()
   private readonly scopedManagedReadOnlyRoots = new Map<string, Map<string, string>>()
   private approvalMode: ApprovalMode = 'ask'
@@ -137,12 +470,15 @@ export class PolicyEngine {
     platform?: NodeJS.Platform
     homeDir?: string
     initialRoots?: AuthorizedRootRecord[]
+    initialAllowRules?: PolicyAllowRule[]
     managedReadOnlyRoots?: string[]
   }) {
     this.filePath = opts?.dataDir ? path.join(opts.dataDir, 'authorized-roots.json') : null
+    this.rulesFilePath = opts?.dataDir ? path.join(opts.dataDir, 'policy-rules.json') : null
     this.platform = opts?.platform ?? process.platform
     this.homeDir = opts?.homeDir ?? os.homedir()
     this.roots = opts?.initialRoots ? [...opts.initialRoots] : this.loadRoots()
+    this.allowRules = opts?.initialAllowRules ? [...opts.initialAllowRules] : this.loadAllowRules()
     for (const p of opts?.managedReadOnlyRoots ?? []) {
       if (typeof p === 'string' && p.trim().length > 0) {
         this.managedReadOnlyRoots.add(p)
@@ -173,6 +509,33 @@ export class PolicyEngine {
     if (!this.filePath) return
     fs.mkdirSync(path.dirname(this.filePath), { recursive: true })
     fs.writeFileSync(this.filePath, JSON.stringify(this.roots, null, 2), { mode: 0o600 })
+  }
+
+  private loadAllowRules(): PolicyAllowRule[] {
+    if (!this.rulesFilePath) return []
+    try {
+      const raw = fs.readFileSync(this.rulesFilePath, 'utf-8')
+      const parsed = JSON.parse(raw) as PolicyAllowRule[]
+      if (Array.isArray(parsed)) {
+        return parsed.filter(
+          (r) =>
+            typeof r?.id === 'string' &&
+            VALID_ALLOW_RULE_KINDS.has(r?.kind) &&
+            typeof r?.pattern === 'string' &&
+            r.pattern.trim().length > 0 &&
+            typeof r?.createdAt === 'string',
+        )
+      }
+    } catch {
+      // First run or missing file.
+    }
+    return []
+  }
+
+  private saveAllowRules(): void {
+    if (!this.rulesFilePath) return
+    fs.mkdirSync(path.dirname(this.rulesFilePath), { recursive: true })
+    fs.writeFileSync(this.rulesFilePath, JSON.stringify(this.allowRules, null, 2), { mode: 0o600 })
   }
 
   getApprovalMode(): ApprovalMode {
@@ -251,6 +614,218 @@ export class PolicyEngine {
   removeRoot(rootId: string): void {
     this.roots = this.roots.filter((r) => r.id !== rootId)
     this.saveRoots()
+  }
+
+  listAllowRules(): PolicyAllowRule[] {
+    return this.allowRules.map((r) => ({ ...r }))
+  }
+
+  addAllowRule(input: PolicyAllowRuleInput): PolicyAllowRule {
+    if (!input || !VALID_ALLOW_RULE_KINDS.has(input.kind)) {
+      throw new Error(`Invalid allow rule kind: ${String(input?.kind)}`)
+    }
+    if (typeof input.pattern !== 'string' || input.pattern.trim().length === 0) {
+      throw new Error('Allow rule pattern must not be empty')
+    }
+
+    let normalizedPattern: string
+    if (input.kind === 'shell_prefix') {
+      const tokens = tokenizeSafeShellCommand(input.pattern)
+      if (!tokens || tokens.length === 0) {
+        throw new Error('Shell allow rule contains disallowed metacharacters or invalid syntax')
+      }
+      normalizedPattern = tokens.join(' ')
+    } else if (input.kind === 'browser_domain') {
+      normalizedPattern = normalizeBrowserDomainPattern(input.pattern)
+    } else {
+      const rawPattern = input.pattern.trim()
+      if (
+        rawPattern.includes('\0') ||
+        /^[\\/]{2}/.test(rawPattern) ||
+        (this.platform === 'win32' && isUnsafeWindowsPath(rawPattern))
+      ) {
+        throw new Error('Invalid filesystem allow rule pattern')
+      }
+      if (!hasGlobChars(rawPattern) && path.isAbsolute(rawPattern)) {
+        const canonical = resolveCanonicalPath(rawPattern)
+        if (this.isSensitivePath(canonical)) {
+          throw new Error(`Sensitive path cannot be allowlisted: ${canonical}`)
+        }
+        normalizedPattern = canonical
+      } else {
+        normalizedPattern = rawPattern
+      }
+    }
+
+    const label = input.label?.trim() || undefined
+    const existing = this.allowRules.find(
+      (r) => r.kind === input.kind && r.pattern === normalizedPattern,
+    )
+    if (existing) {
+      if (label && existing.label !== label) {
+        existing.label = label
+        this.saveAllowRules()
+      }
+      return { ...existing }
+    }
+
+    const rec: PolicyAllowRule = {
+      id: `rule-${crypto.randomBytes(6).toString('hex')}`,
+      kind: input.kind,
+      pattern: normalizedPattern,
+      ...(label ? { label } : {}),
+      createdAt: new Date().toISOString(),
+    }
+    this.allowRules.push(rec)
+    this.saveAllowRules()
+    return { ...rec }
+  }
+
+  removeAllowRule(ruleId: string): void {
+    const next = this.allowRules.filter((r) => r.id !== ruleId)
+    if (next.length !== this.allowRules.length) {
+      this.allowRules = next
+      this.saveAllowRules()
+    }
+  }
+
+  matchesShellAllowRule(command: string): boolean {
+    if (this.aborted) return false
+    const cmdTokens = tokenizeSafeShellCommand(command)
+    if (!cmdTokens || cmdTokens.length === 0) return false
+
+    for (const rule of this.allowRules) {
+      if (rule.kind !== 'shell_prefix') continue
+      const ruleTokens = tokenizeSafeShellCommand(rule.pattern)
+      if (!ruleTokens || ruleTokens.length === 0) continue
+      if (cmdTokens.length < ruleTokens.length) continue
+      let matched = true
+      for (let i = 0; i < ruleTokens.length; i += 1) {
+        if (cmdTokens[i] !== ruleTokens[i]) {
+          matched = false
+          break
+        }
+      }
+      if (matched) return true
+    }
+    return false
+  }
+
+  private getContainingAuthorizedRoots(canonicalPath: string): string[] {
+    const matched: string[] = []
+    for (const root of this.roots) {
+      try {
+        const resolvedRoot = resolveCanonicalPath(root.path)
+        if (isContainedIn(canonicalPath, resolvedRoot, this.platform)) {
+          matched.push(resolvedRoot)
+        }
+      } catch {
+        // Ignore unresolvable roots.
+      }
+    }
+    return matched
+  }
+
+  matchesFsAllowRule(canonicalPath: string): boolean {
+    if (this.aborted) return false
+    if (
+      typeof canonicalPath !== 'string' ||
+      !canonicalPath.trim() ||
+      canonicalPath.includes('\0')
+    ) {
+      return false
+    }
+    let resolved: string
+    try {
+      resolved = resolveCanonicalPath(canonicalPath)
+    } catch {
+      return false
+    }
+    if (this.platform === 'win32' && isUnsafeWindowsPath(resolved)) return false
+    if (this.isSensitivePath(resolved)) return false
+
+    const containingRoots = this.getContainingAuthorizedRoots(resolved)
+    if (containingRoots.length === 0) return false
+
+    const caseInsensitive = this.platform === 'darwin' || this.platform === 'win32'
+    const normalizedResolved = resolved.replace(/\\/g, '/')
+
+    for (const rule of this.allowRules) {
+      if (rule.kind !== 'fs_path') continue
+      const pat = rule.pattern.trim()
+      if (!pat) continue
+
+      if (!hasGlobChars(pat)) {
+        if (path.isAbsolute(pat)) {
+          try {
+            const resolvedRule = resolveCanonicalPath(pat)
+            if (isContainedIn(resolved, resolvedRule, this.platform)) return true
+          } catch {
+            // Skip unresolvable rule path.
+          }
+        } else {
+          for (const rootPath of containingRoots) {
+            try {
+              const resolvedRule = resolveCanonicalPath(path.resolve(rootPath, pat))
+              if (
+                isContainedIn(resolvedRule, rootPath, this.platform) &&
+                isContainedIn(resolved, resolvedRule, this.platform)
+              ) {
+                return true
+              }
+            } catch {
+              // Skip unresolvable relative rule path.
+            }
+          }
+        }
+        continue
+      }
+
+      if (path.isAbsolute(pat)) {
+        const canonicalGlob = canonicalizeAbsoluteGlob(pat)
+        if (globToRegExp(canonicalGlob, caseInsensitive).test(normalizedResolved)) {
+          return true
+        }
+      } else {
+        const re = globToRegExp(pat, caseInsensitive)
+        for (const rootPath of containingRoots) {
+          const rel = path.relative(rootPath, resolved).replace(/\\/g, '/')
+          if (rel && !rel.startsWith('..') && re.test(rel)) {
+            return true
+          }
+        }
+      }
+    }
+    return false
+  }
+
+  matchesBrowserAllowRule(url: string): boolean {
+    if (this.aborted) return false
+    if (typeof url !== 'string' || !url.trim()) return false
+    let parsed: URL
+    try {
+      parsed = new URL(url)
+    } catch {
+      return false
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+    const hostname = parsed.hostname.toLowerCase().replace(/\.$/, '')
+    if (!hostname) return false
+
+    for (const rule of this.allowRules) {
+      if (rule.kind !== 'browser_domain') continue
+      const pat = rule.pattern.trim().toLowerCase().replace(/\.$/, '')
+      if (!pat) continue
+      if (pat.startsWith('*.')) {
+        const base = pat.slice(2)
+        if (base && (hostname === base || hostname.endsWith(`.${base}`))) {
+          return true
+        }
+      } else if (hostname === pat) {
+        return true
+      }
+    }
+    return false
   }
 
   grantManagedReadOnlyRoot(scopeKey: string, slotKey: string, canonicalPath: string): void {
@@ -435,15 +1010,20 @@ export class PolicyEngine {
       }
     }
 
+    let requiresApproval = this.requiresApprovalForRisk(riskLevel)
+    if (requiresApproval && riskLevel === 'L1' && this.matchesFsAllowRule(canonical)) {
+      requiresApproval = false
+    }
+
     return {
       allowed: true,
-      requiresApproval: this.requiresApprovalForRisk(riskLevel),
+      requiresApproval,
       riskLevel,
       canonicalPath: canonical,
     }
   }
 
-  evaluateShell(cwd: string | undefined): PolicyDecision {
+  evaluateShell(cwd: string | undefined, command?: string): PolicyDecision {
     if (this.aborted) {
       return {
         allowed: false,
@@ -463,6 +1043,18 @@ export class PolicyEngine {
         reason: 'No authorized folder configured for shell execution',
       }
     }
-    return this.evaluatePath(targetCwd, 'L2')
+    const decision = this.evaluatePath(targetCwd, 'L2')
+    if (
+      decision.allowed &&
+      decision.requiresApproval &&
+      typeof command === 'string' &&
+      this.matchesShellAllowRule(command)
+    ) {
+      return {
+        ...decision,
+        requiresApproval: false,
+      }
+    }
+    return decision
   }
 }

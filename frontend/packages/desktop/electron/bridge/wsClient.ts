@@ -33,6 +33,44 @@ const INITIAL_BACKOFF_MS = 1_000
 const MAX_BACKOFF_MS = 30_000
 const HEARTBEAT_MS = 25_000
 
+function compactPreview(raw: unknown, maxLen = 84): string | null {
+  if (typeof raw !== 'string') return null
+  const cleaned = raw.replace(/\s+/g, ' ').trim()
+  if (!cleaned) return null
+  return cleaned.length <= maxLen ? cleaned : `${cleaned.slice(0, maxLen - 1)}…`
+}
+
+export function formatRpcActionLabel(
+  namespace: string,
+  method: string,
+  params: Record<string, unknown>,
+): string {
+  if (namespace === 'shell') {
+    const cmd = compactPreview(params.command)
+    if (cmd) return `$ ${cmd}`
+  } else if (namespace === 'fs') {
+    const rawPath = compactPreview(params.path, 64)
+    if (rawPath) {
+      const base = rawPath.split(/[\\/]/).filter(Boolean).pop() || rawPath
+      return `${namespace}.${method}: ${base}`
+    }
+  } else if (namespace === 'browser') {
+    const rawUrl = compactPreview(params.url, 64)
+    if (rawUrl) {
+      try {
+        const parsed = new URL(rawUrl)
+        return `browser.${method}: ${parsed.hostname}${parsed.pathname === '/' ? '' : parsed.pathname}`
+      } catch {
+        return `browser.${method}: ${rawUrl}`
+      }
+    }
+  } else if (namespace === 'gui') {
+    const detail = compactPreview(params.app ?? params.target, 64)
+    if (detail) return `gui.${method}: ${detail}`
+  }
+  return `${namespace}.${method}`
+}
+
 export class BridgeWsClient {
   private readonly opts: BridgeWsClientOptions
   private ws: WebSocket | null = null
@@ -317,7 +355,7 @@ export class BridgeWsClient {
       })
       return
     }
-    const actionLabel = `${namespace}.${method}`
+    const actionLabel = formatRpcActionLabel(namespace, method, params)
     this.inFlightRequestIds.set(requestId, actionLabel)
     this.opts.onRpcActivityChanged?.({
       inFlightCount: this.inFlightRequestIds.size,

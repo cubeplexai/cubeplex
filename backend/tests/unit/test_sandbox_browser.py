@@ -107,22 +107,25 @@ def test_start_browser_heals_stale_x11_lock_and_down_neko_when_stack_already_up(
     live-view returned 502.
     """
     import os
+    import shutil
     import socket
     import subprocess
+    import tempfile
 
     script_path = _REPO_ROOT / "deploy" / "images" / "sandbox" / "neko" / "start-browser.sh"
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    x_tmp = tmp_path / "xtmp"
+    # Keep UNIX socket paths under a short /tmp dir (macOS AF_UNIX sun_path max is 104 bytes).
+    sock_dir = tempfile.TemporaryDirectory(dir="/tmp", prefix="cb-sup-")
+    x_tmp = Path(sock_dir.name) / "x"
     (x_tmp / ".X11-unix").mkdir(parents=True)
     # Stale lock pointing at a dead PID + stale sockets.
     (x_tmp / ".X99-lock").write_text("     999999\n", encoding="utf-8")
     (x_tmp / ".X11-unix" / "X99").write_text("", encoding="utf-8")
     (x_tmp / "xf86-input-neko.sock").write_text("", encoding="utf-8")
 
-    # Create a real UNIX socket so `[ -S "$SUPERVISOR_SOCK" ]` is true.
-    sup_sock = tmp_path / "supervisor.sock"
+    sup_sock = Path(sock_dir.name) / "s.sock"
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     srv.bind(str(sup_sock))
 
@@ -133,6 +136,10 @@ def test_start_browser_heals_stale_x11_lock_and_down_neko_when_stack_already_up(
     # Stub `id` to report root so the script stays in-process without sudo.
     (bin_dir / "id").write_text("#!/bin/sh\necho 0\n", encoding="utf-8")
     (bin_dir / "id").chmod(0o755)
+    if shutil.which("flock") is None:
+        # macOS lacks util-linux `flock`; single-process test needs no inter-process lock.
+        (bin_dir / "flock").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (bin_dir / "flock").chmod(0o755)
 
     # Stub `supervisorctl`: x-server/openbox start FATAL, chromium RUNNING.
     # Starting x-server creates the input socket; restarting neko flips neko_up.
@@ -210,6 +217,7 @@ exit 1
         )
     finally:
         srv.close()
+        sock_dir.cleanup()
 
     assert "neko ready (port 8080)" in res.stdout
     assert "chromium already ready (CDP 9222)" in res.stdout
@@ -220,6 +228,7 @@ exit 1
     assert "restart neko" in log_lines
 
 
+@pytest.mark.skipif(not Path("/proc").is_dir(), reason="requires Linux /proc/<pid>/environ")
 def test_start_browser_restarts_supervisord_only_when_ice_env_changes(
     tmp_path: Path,
 ) -> None:
@@ -227,6 +236,7 @@ def test_start_browser_restarts_supervisord_only_when_ice_env_changes(
     import os
     import socket
     import subprocess
+    import tempfile
 
     script_path = _REPO_ROOT / "deploy" / "images" / "sandbox" / "neko" / "start-browser.sh"
     bin_dir = tmp_path / "bin"
@@ -234,7 +244,8 @@ def test_start_browser_restarts_supervisord_only_when_ice_env_changes(
     x_tmp = tmp_path / "xtmp"
     (x_tmp / ".X11-unix").mkdir(parents=True)
 
-    sup_sock = tmp_path / "supervisor.sock"
+    sock_dir = tempfile.TemporaryDirectory(dir="/tmp", prefix="cb-sup-")
+    sup_sock = Path(sock_dir.name) / "s.sock"
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     srv.bind(str(sup_sock))
 
@@ -346,6 +357,7 @@ env | grep '^NEKO_WEBRTC_ICESERVERS_' > "{new_sup_env_log}"
         assert f"NEKO_WEBRTC_ICESERVERS_FRONTEND={new_ice}" in captured
     finally:
         srv.close()
+        sock_dir.cleanup()
         if old_proc.poll() is None:
             old_proc.kill()
             old_proc.wait()
