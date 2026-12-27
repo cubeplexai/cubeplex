@@ -7,6 +7,7 @@ const sidebars: SidebarsConfig = {
       type: 'category',
       label: 'Changelog',
       items: [
+        'changelog/0.12.0',
         'changelog/0.11.0',
         'changelog/0.10.0',
         'changelog/0.9.5',

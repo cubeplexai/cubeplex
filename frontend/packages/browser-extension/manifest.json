@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "CubePlex Browser Relay",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Explicitly authorize browser tabs for CubePlex Desktop agents with instant debugger detach.",
   "icons": {
     "16": "icons/icon16.png",
