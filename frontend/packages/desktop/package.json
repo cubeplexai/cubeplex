@@ -1,6 +1,6 @@
 {
   "name": "@cubeplex/desktop",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "private": true,
   "description": "CubePlex cross-platform desktop client (Electron + React + Vite)",
   "main": "dist-electron/main/index.js",

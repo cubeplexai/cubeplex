@@ -189,8 +189,8 @@ Set `image` only to override:
 ```yaml
 image:
   # Pin a different image version than the chart's appVersion:
-  backend:  { tag: "v0.11.0" }
-  frontend: { tag: "v0.11.0" }
+  backend:  { tag: "v0.12.0" }
+  frontend: { tag: "v0.12.0" }
 ```
 
 For a self-built / private-registry image, also set the location:
@@ -585,7 +585,7 @@ egress:
   sandboxNamespace: "opensandbox"
   webhook:
     image:
-      tag: "v0.11.0"             # same release version as backend/frontend
+      tag: "v0.12.0"             # same release version as backend/frontend
     # MUST exactly match opensandbox-server's configured egress.image.
     # Chart default. Docker Hub override: docker.io/opensandbox/egress:release-1.1.1
     egressImage: "sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/egress:release-1.1.1"
@@ -766,7 +766,7 @@ needed, just your `values.local.yaml`:
 
 ```bash
 helm upgrade --install cubeplex oci://ghcr.io/cubeplexai/charts/cubeplex \
-  --version 0.11.0 \
+  --version 0.12.0 \
   --namespace cubeplex --create-namespace \
   --values values.local.yaml \
   --wait --timeout 10m
@@ -1055,8 +1055,8 @@ image:
   registry: "ghcr.io"
   repository: "cubeplexai"
   pullPolicy: "IfNotPresent"
-  backend:  { name: "cubeplex-backend",  tag: "" }     # tag required (e.g. v0.11.0)
-  frontend: { name: "cubeplex-frontend", tag: "" }     # tag required (e.g. v0.11.0)
+  backend:  { name: "cubeplex-backend",  tag: "" }     # tag required (e.g. v0.12.0)
+  frontend: { name: "cubeplex-frontend", tag: "" }     # tag required (e.g. v0.12.0)
 
 backend:
   replicaCount: 1
@@ -1164,8 +1164,8 @@ opensandbox:
 
 ```yaml
 image:
-  backend:  { tag: "v0.11.0" }
-  frontend: { tag: "v0.11.0" }
+  backend:  { tag: "v0.12.0" }
+  frontend: { tag: "v0.12.0" }
 
 backend:
   sandbox:

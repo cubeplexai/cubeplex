@@ -685,7 +685,7 @@ def create_app(
     app = FastAPI(
         title="CubePlex API",
         description="AI Agent System Backend",
-        version="0.11.0",
+        version="0.12.0",
         lifespan=lifespan,
     )
 
