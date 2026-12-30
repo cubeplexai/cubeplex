@@ -12,6 +12,7 @@ from cubeplex.models.conversation_chunk import ConversationChunk
 from cubeplex.models.conversation_execution import ConversationExecutionAdmission
 from cubeplex.models.conversation_participant import ConversationParticipant
 from cubeplex.models.conversation_share import ConversationShare, ShareScope
+from cubeplex.models.creation import Creation
 from cubeplex.models.credential import Credential
 from cubeplex.models.desktop import (
     DesktopDevice,
@@ -85,6 +86,7 @@ __all__ = [
     "BackgroundTask",
     "BackgroundTaskEvent",
     "BillingEvent",
+    "Creation",
     "Conversation",
     "ConversationChunk",
     "ConversationExecutionAdmission",

@@ -236,6 +236,7 @@ async def _resolve_sandbox_scope(
 
     from cubeplex.models.conversation import Conversation
     from cubeplex.models.topic import Topic
+    from cubeplex.services.creation_store import by_conversation
 
     conv_stmt = select(
         cast(Any, Conversation.topic_id),
@@ -248,6 +249,10 @@ async def _resolve_sandbox_scope(
     row = (await session.execute(conv_stmt)).first()
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
+    # The ordinary panel, browser and artifact write-back share this resolver.
+    # A creation must never map to a workspace or topic sandbox through these paths.
+    if await by_conversation(session, conversation_id) is not None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Sandbox not found")
     topic_id, creator_user_id, is_group_chat = row
     creator_user_id_s = str(creator_user_id)
     if topic_id is None:

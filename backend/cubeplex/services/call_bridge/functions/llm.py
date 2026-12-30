@@ -29,6 +29,7 @@ from cubeplex.llm.config import ModelCost
 from cubeplex.llm.resolver import resolve_model_preset
 from cubeplex.llm.snapshot import LLMSnapshot, load_llm_snapshot
 from cubeplex.metrics import record_llm_call
+from cubeplex.middleware.cost import track_model
 from cubeplex.models.billing import BillingEvent, LlmBillingEvent
 from cubeplex.models.public_id import generate_public_id
 from cubeplex.repositories.billing import BillingRepository
@@ -249,6 +250,17 @@ async def _complete(
     async def _load_snapshot(*_args: Any, **_kwargs: Any) -> LLMSnapshot:
         return snap
 
+    def _build_model(*args: Any, **kwargs: Any) -> Any:
+        return track_model(
+            build_chain_model(*args, **kwargs),
+            conversation_id=ctx.conversation_id,
+            org_id=ctx.org_id,
+            workspace_id=ctx.workspace_id,
+            run_id=ctx.run_id or "",
+            source=operation,
+            command_id=ctx.command_id,
+        )
+
     async with _concurrency_slot(ctx):
         try:
             return await run_oneshot_llm(
@@ -257,7 +269,7 @@ async def _complete(
                 ctx.encryption_backend,
                 load_llm_snapshot=_load_snapshot,
                 resolve_preset=resolve_model_preset,
-                build_chain_model=build_chain_model,
+                build_chain_model=_build_model,
                 preset=None,
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,

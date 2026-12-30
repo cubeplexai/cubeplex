@@ -420,6 +420,9 @@ default:
     threshold_ratio: 0.7
     keep_tail_tokens: 8000
     max_summary_tokens: null
+    # Studio only. Keep off until missing provider usage can be reconciled.
+    studio_summary_timeout_enabled: false
+    studio_summary_timeout_seconds: 60
     min_compact_messages: 4
     fallback_context_window: 128000
 

@@ -15,7 +15,7 @@ import asyncio
 import json
 import shlex
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from cubeloop.agent.types import AgentContext, AgentTool, AgentToolResult
 from cubeloop.middleware.base import Middleware
@@ -29,6 +29,10 @@ from cubeplex.prompts.artifacts import ARTIFACT_PROMPT
 from cubeplex.sandbox.base import Sandbox
 from cubeplex.services.artifact_registration import register_artifact_from_sandbox
 from cubeplex.services.presented_files import PresentedFilePathError, PresentedFileService
+
+if TYPE_CHECKING:
+    from cubeplex.services.creation_delivery import DeliveryActor
+
 
 # ---------------------------------------------------------------------------
 # Input schema for save_artifact
@@ -62,6 +66,7 @@ def _make_save_artifact_tool(
     conversation_id: str,
     org_id: str,
     workspace_id: str,
+    actor: DeliveryActor | None = None,
 ) -> AgentTool[_SaveArtifactArgs]:
     """Build the save_artifact cubeloop.AgentTool backed by sandbox + DB."""
 
@@ -72,7 +77,7 @@ def _make_save_artifact_tool(
         signal: asyncio.Event | None = None,
         on_update: Callable[[StructuredValue], None] | None = None,
     ) -> AgentToolResult:
-        del tool_call_id, signal, on_update
+        del signal, on_update
 
         # Validate path exists in sandbox before delegating to the helper.
         # The helper also checks this, but we catch FileNotFoundError here and
@@ -89,6 +94,10 @@ def _make_save_artifact_tool(
             )
 
         try:
+            if actor is not None and not args.entry_file:
+                from cubeplex.services.creation_delivery import preflight_save
+
+                await preflight_save(actor, sandbox, args.path, tool_call_id)
             artifact = await register_artifact_from_sandbox(
                 sandbox=sandbox,
                 conversation_id=conversation_id,
@@ -101,6 +110,10 @@ def _make_save_artifact_tool(
                 description=args.description,
                 artifact_id=args.artifact_id,
             )
+            if actor is not None and not args.entry_file:
+                from cubeplex.services.creation_delivery import record_saved_file
+
+                await record_saved_file(actor, artifact.id, artifact.version, artifact.path)
         except ValueError as exc:
             return AgentToolResult(
                 content=[TextContent(text=json.dumps({"error": str(exc)}))],
@@ -266,6 +279,7 @@ class ArtifactMiddleware(Middleware):
         org_id: str,
         workspace_id: str,
         run_id: str | None = None,
+        actor: DeliveryActor | None = None,
     ) -> None:
         self.sandbox = sandbox
         self.conversation_id = conversation_id
@@ -274,7 +288,7 @@ class ArtifactMiddleware(Middleware):
         self.run_id = run_id
 
         self._save_artifact_tool: AgentTool[Any] = _make_save_artifact_tool(
-            sandbox, conversation_id, org_id, workspace_id
+            sandbox, conversation_id, org_id, workspace_id, actor
         )
         self._present_file_tool: AgentTool[Any] = _make_present_file_tool(
             sandbox, conversation_id, org_id, workspace_id, run_id

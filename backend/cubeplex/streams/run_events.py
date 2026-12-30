@@ -534,13 +534,15 @@ async def update_run_meta(
 
 # KEYS[1] = meta_key, KEYS[2] = active_key
 # ARGV[1] = last_event_at, ARGV[2] = ttl_seconds, ARGV[3] = run_id,
-# ARGV[4] = optional expected claim token
+# ARGV[4] = optional expected claim token, ARGV[5] = require running status
 _TOUCH_RUN_HEARTBEAT_LUA = """
 if ARGV[4] ~= '' and (redis.call('GET', KEYS[2]) ~= ARGV[3]
     or redis.call('HGET', KEYS[1], 'claim_token') ~= ARGV[4]) then
   return 0
 end
-if redis.call('HGET', KEYS[1], 'status') == 'running' then
+local status = redis.call('HGET', KEYS[1], 'status')
+if ARGV[5] == '1' and status ~= 'running' then return 0 end
+if status == 'running' then
   redis.call('HSET', KEYS[1], 'last_event_at', ARGV[1])
   redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2]))
 end
@@ -559,6 +561,7 @@ async def touch_run_heartbeat(
     conversation_id: str,
     ttl_seconds: int,
     claim_token: str | None = None,
+    running_only: bool = False,
 ) -> None:
     """Refresh ``last_event_at`` without appending a user-visible event.
 
@@ -566,6 +569,8 @@ async def touch_run_heartbeat(
     Without this, bootstrap stale detection treats a live worker as dead.
     Also extends the active-run lock TTL so a long execute cannot drop it.
     """
+    if running_only and not claim_token:
+        raise ValueError("running-only heartbeat requires an execution claim")
     touched = await redis.eval(  # type: ignore[misc]
         _TOUCH_RUN_HEARTBEAT_LUA,
         2,
@@ -575,6 +580,7 @@ async def touch_run_heartbeat(
         str(ttl_seconds),
         run_id,
         claim_token or "",
+        "1" if running_only else "0",
     )
     if not touched:
         raise RunClaimLost("run heartbeat belongs to another attempt")

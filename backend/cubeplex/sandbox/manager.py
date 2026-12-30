@@ -21,7 +21,7 @@ import inspect
 import re
 import time
 import weakref
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -632,12 +632,44 @@ class SandboxManager:
         user_id: str | None,
         org_id: str,
         workspace_id: str,
+        before_reserve: Callable[[AsyncSession], Awaitable[str | None]] | None = None,
     ) -> SandboxAttachment:
         """Get the active sandbox for this scope, or create/revive one."""
         effective_user_id: str | None = None if scope_type == "workspace" else user_id
+
+        async def provisioning_policy(
+            session: AsyncSession, provider: SandboxProvider
+        ) -> EffectivePolicy:
+            policy = await self._resolve_policy(session, org_id=org_id, provider=provider)
+            template = await before_reserve(session) if before_reserve else None
+            if (
+                provider.name == "cubepod"
+                and scope_type == "conversation"
+                and re.fullmatch(r"p-[0-9a-f]{18}", scope_id)
+            ):
+                from cubeplex.services.creation_template import project_policy
+
+                return await project_policy(
+                    session,
+                    policy,
+                    provider,
+                    scope_id,
+                    org_id,
+                    workspace_id,
+                    effective_user_id,
+                    fresh=before_reserve is not None,
+                    template=template,
+                )
+            return policy
+
         async with self._session_factory() as session:
             repo = UserSandboxRepository(session, org_id=org_id, workspace_id=workspace_id)
             record = await repo.get_active_by_scope(scope_type=scope_type, scope_id=scope_id)
+
+            # Creation preparation has a unique scope per attempt. Never
+            # reconnect, revive or join a winner outside the reservation guard.
+            if before_reserve is not None and record is not None:
+                raise SandboxError("Fresh reservation required")
 
             if record and record.status in ("pausing", "resuming"):
                 try:
@@ -675,8 +707,8 @@ class SandboxManager:
 
             if record is None:
                 provider = self.default_provider
-                policy = await self._resolve_policy(session, org_id=org_id, provider=provider)
                 try:
+                    policy = await provisioning_policy(session, provider)
                     reserved = await repo.reserve(
                         user_id=effective_user_id,
                         image=policy.default_image,
@@ -688,6 +720,8 @@ class SandboxManager:
                     )
                 except IntegrityError as exc:
                     await session.rollback()
+                    if before_reserve is not None:
+                        raise SandboxError("Fresh reservation lost") from exc
                     winner = await self._await_provisioning_winner(repo, scope_type, scope_id)
                     if winner is not None and winner.status == "running":
                         backend = await self._connect_existing(
@@ -745,6 +779,8 @@ class SandboxManager:
                     record = revived
 
             if record.status in ("terminated", "failed"):
+                provider = self.default_provider
+                policy = await provisioning_policy(session, provider)
                 claimed = await repo.claim_for_provisioning(record.id)
                 if not claimed:
                     winner = await self._await_provisioning_winner(repo, scope_type, scope_id)
@@ -758,8 +794,6 @@ class SandboxManager:
                         )
                         return SandboxAttachment(sandbox=backend, user_sandbox_id=winner.id)
                     raise SandboxError(f"provisioning race lost for scope {scope_type}/{scope_id}")
-                provider = self.default_provider
-                policy = await self._resolve_policy(session, org_id=org_id, provider=provider)
                 backend = await self._provision_new_container(
                     session,
                     record,

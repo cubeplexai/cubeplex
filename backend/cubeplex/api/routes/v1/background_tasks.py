@@ -42,6 +42,7 @@ from cubeplex.services.background_task_query import (
     TaskProjection,
 )
 from cubeplex.services.background_tasks import BackgroundTaskService
+from cubeplex.services.creation_store import reject_unbound_control
 from cubeplex.utils.http import content_disposition
 from cubeplex.utils.time import utc_isoformat
 
@@ -200,6 +201,7 @@ async def stop_background_task(
 ) -> StopBackgroundTaskResponse:
     del workspace_id
     await _require_conversation(session, ctx, conversation_id)
+    await reject_unbound_control(session, ctx, conversation_id)
     query = _query_service(session, ctx)
     original = await query.get_task(conversation_id=conversation_id, task_id=task_id)
     if original is None:

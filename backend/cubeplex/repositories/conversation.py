@@ -18,7 +18,7 @@ from sqlalchemy import and_, case, desc, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from cubeplex.agents.checkpointer import shared_checkpointer
-from cubeplex.models import Conversation
+from cubeplex.models import Conversation, Creation
 from cubeplex.models.conversation_participant import ConversationParticipant
 from cubeplex.models.public_id import generate_public_id
 from cubeplex.models.topic import Topic, TopicParticipant
@@ -89,6 +89,12 @@ class ConversationRepository(ScopedRepository[Conversation]):
             ._scoped_select()
             .where(
                 cast(Any, Conversation.deleted_at).is_(None),
+                ~select(cast(Any, Creation.id))
+                .where(
+                    cast(Any, Creation.conversation_id) == Conversation.id,
+                    cast(Any, Creation.user_id) != self.user_id,
+                )
+                .exists(),
                 or_(
                     # B1: personal conv, caller is the creator
                     and_(

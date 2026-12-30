@@ -4,7 +4,7 @@ import json
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 from cubeloop.providers.base import ReasoningControl
@@ -36,6 +36,9 @@ from cubeplex.models.workspace import Workspace
 from cubeplex.repositories.background_task import ConversationExecutionAdmissionRepository
 from cubeplex.repositories.conversation import ConversationRepository
 from cubeplex.services.background_task_lifecycle import require_aware
+
+if TYPE_CHECKING:
+    from cubeplex.services.creation_admit import CreationIntent
 
 
 class ExecutionConflictError(ValueError):
@@ -938,11 +941,14 @@ class ConversationExecutionService:
         admission = await repository.get(admission_id)
         if admission is None:
             raise LookupError("execution admission not found")
+        from cubeplex.services.creation_admit import require_continuation
+
         conversation = await self._lock_authorized_conversation(
             admission.conversation_id,
             admission.actor_user_id,
         )
         await self.session.refresh(admission, with_for_update=True)
+        await require_continuation(self.session, conversation, admission.actor_user_id, admission)
         if (
             admission.revoked_at is not None
             or admission.run_stop_requested_at is not None
@@ -962,23 +968,48 @@ class ConversationExecutionService:
         intent: UserMessageIntent,
         snapshot: LLMSnapshot,
         now: datetime,
+        creation: "CreationIntent | None" = None,
+        creation_target: str | None = None,
     ) -> AdmittedExecution:
         require_aware(now)
         if namespace not in ("web", "steer", "im") or not 0 < len(source_id) <= 200:
             raise ValueError("a user input requires a namespaced stable source ID")
         if not intent.content.strip() and not intent.attachment_ids:
             raise ValueError("a user input requires content or attachments")
+        from cubeplex.services.creation_admit import check_input, creation_source
+
         conversation = await self._lock_authorized_conversation(conversation_id, actor_user_id)
+        if creation is not None and namespace != "web":
+            raise ExecutionConflictError("creation requires a web input")
+        row = await check_input(
+            self,
+            conversation,
+            actor_user_id=actor_user_id,
+            source_id=source_id,
+            intent=intent,
+            creation=creation,
+            target=creation_target,
+        )
+        bound_source = (
+            creation_source(conversation.id, source_id)
+            if row is not None
+            else f"{namespace}:{source_id}"
+        )
         fingerprint = self._fingerprint(intent)
         repository = ConversationExecutionAdmissionRepository(
             self.session, org_id=self.org_id, workspace_id=self.workspace_id
         )
-        previous = await repository.get_source(
-            source_kind="user_message", source_id=f"{namespace}:{source_id}"
-        )
+        previous = await repository.get_source(source_kind="user_message", source_id=bound_source)
         if previous is not None:
             if (
-                previous.conversation_id != conversation_id
+                (
+                    row is not None
+                    and (
+                        row.root_run_id != previous.run_id
+                        or row.generation != previous.execution_generation
+                    )
+                )
+                or previous.conversation_id != conversation_id
                 or previous.actor_user_id != actor_user_id
                 or previous.execution_kind != "run"
                 or previous.request_fingerprint != fingerprint
@@ -989,10 +1020,12 @@ class ConversationExecutionService:
                     "source is already bound to different or unproven work"
                 )
             execution = ResolvedExecution.model_validate(previous.resolved_execution)
-            if self._needs_run_start(previous):
+            if row is None and self._needs_run_start(previous):
                 self._validate_models(execution, snapshot)
             return AdmittedExecution(previous, execution, False)
 
+        if row is not None and (row.root_run_id is not None or conversation.has_messages):
+            raise ExecutionConflictError("creation conversation already used")
         preset = resolve_model_preset(snapshot, intent.model_key)
         from cubeplex.llm.controls import validate_reasoning_for_chain
 
@@ -1023,7 +1056,7 @@ class ConversationExecutionService:
             conversation_id=conversation_id,
             actor_user_id=actor_user_id,
             source_kind="user_message",
-            source_id=f"{namespace}:{source_id}",
+            source_id=bound_source,
             execution_generation=conversation.execution_generation,
             execution_kind="run",
             request_fingerprint=fingerprint,
@@ -1038,6 +1071,14 @@ class ConversationExecutionService:
             execution.reasoning.model_dump(mode="json") if execution.reasoning is not None else None
         )
         conversation.updated_at = now
+        if row is not None:
+            from cubeplex.services.creation_execution_pin import admit
+            from cubeplex.services.creation_skill import CreationSkillError
+
+            try:
+                await admit(self.session, row, admission)
+            except CreationSkillError as exc:
+                raise ExecutionConflictError("creation installation changed") from exc
         self.session.add(admission)
         await self.session.flush()
         return AdmittedExecution(admission, execution, True)
@@ -1070,7 +1111,10 @@ class ConversationExecutionService:
         if (expected_execution_generation is None) != (expected_generation_closed is None):
             raise ValueError("automatic generation expectation must be complete")
 
+        from cubeplex.services.creation_admit import require_ordinary
+
         conversation = await self._lock_authorized_conversation(conversation_id, actor_user_id)
+        await require_ordinary(self.session, conversation_id)
         fingerprint = self._fingerprint(intent)
         repository = ConversationExecutionAdmissionRepository(
             self.session, org_id=self.org_id, workspace_id=self.workspace_id
@@ -1149,7 +1193,10 @@ class ConversationExecutionService:
         require_aware(now)
         if not notice_id or not owner_token or not intent.content.strip() or intent.attachment_ids:
             raise ValueError("background notice requires stable text-only input")
+        from cubeplex.services.creation_admit import require_continuation
+
         conversation = await self._lock_authorized_conversation(conversation_id, actor_user_id)
+        await require_continuation(self.session, conversation, actor_user_id)
         if (
             conversation.execution_closed_at is not None
             or conversation.execution_generation != execution_generation
@@ -1319,7 +1366,10 @@ class ConversationExecutionService:
         require_aware(now)
         if namespace not in ("web", "steer", "im") or not 0 < len(source_id) <= 200:
             raise ValueError("a user input requires a namespaced stable source ID")
+        from cubeplex.services.creation_admit import require_ordinary
+
         conversation = await self._lock_authorized_conversation(conversation_id, actor_user_id)
+        await require_ordinary(self.session, conversation_id)
         fingerprint = self._fingerprint(intent)
         repository = ConversationExecutionAdmissionRepository(
             self.session, org_id=self.org_id, workspace_id=self.workspace_id
@@ -1376,7 +1426,10 @@ class ConversationExecutionService:
         now: datetime,
     ) -> None:
         require_aware(now)
+        from cubeplex.services.creation_admit import require_ordinary
+
         conversation = await self._lock_authorized_conversation(conversation_id, actor_user_id)
+        await require_ordinary(self.session, conversation_id)
         admission = await self.session.get(
             ConversationExecutionAdmission,
             admission_id,

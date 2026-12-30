@@ -510,6 +510,12 @@ class UserSandboxRepository(ScopedRepository[UserSandbox]):
                 UserSandbox.id == record_id,  # type: ignore[arg-type]
                 UserSandbox.org_id == self.org_id,  # type: ignore[arg-type]
                 UserSandbox.workspace_id == self.workspace_id,  # type: ignore[arg-type]
+                # Studio owns private project volumes through verified release.
+                ~(
+                    (col(UserSandbox.provider) == "cubepod")
+                    & (col(UserSandbox.scope_type) == "conversation")
+                    & col(UserSandbox.scope_id).regexp_match("^p-[0-9a-f]{18}$")
+                ),
                 UserSandbox.status == "paused",  # type: ignore[arg-type]
                 UserSandbox.paused_at.is_not(None),  # type: ignore[union-attr]
                 text("paused_at + :ttl * INTERVAL '1 second' <= NOW()").bindparams(
@@ -783,8 +789,15 @@ class UserSandboxRepository(ScopedRepository[UserSandbox]):
 
     async def acquire_in_use(self, record_id: str, lease_seconds: int) -> None:
         """Set ``in_use_until`` to now+lease_seconds, blocking auto-pause."""
-        record = await self.get(record_id)
+        record = await self.session.scalar(
+            self._scoped_select()
+            .where(col(UserSandbox.id) == record_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
         if record:
+            if record.status == "retention_pending" or record.deleted_at is not None:
+                raise SandboxCleanupRequestedError("Sandbox release in progress")
             record.in_use_until = datetime.now(UTC) + timedelta(seconds=lease_seconds)
             await self.session.commit()
 

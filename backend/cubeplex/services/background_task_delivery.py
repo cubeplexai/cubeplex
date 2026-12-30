@@ -31,6 +31,7 @@ from cubeplex.repositories.steering_message import (
     SteeringMessageQueueFullError,
     SteeringMessageRepository,
 )
+from cubeplex.services import creation_deadline
 from cubeplex.services.background_task_lifecycle import require_aware
 from cubeplex.services.conversation_execution import (
     ConversationExecutionService,
@@ -235,6 +236,8 @@ class BackgroundTaskDeliveryService:
             discard_reason = "notifications_disabled"
         elif task.execution_generation != event.execution_generation:
             discard_reason = "source_mismatch"
+        elif discard_reason is None and await creation_deadline.suppress(self.session, task, event):
+            discard_reason = creation_deadline.REASON
         if discard_reason is not None:
             event.state = BackgroundTaskEventState.discarded.value
             event.discard_reason = discard_reason

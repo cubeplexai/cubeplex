@@ -183,6 +183,7 @@ class AttachmentService:
         filename: str,
         content: bytes,
         mime_type: str | None,
+        persist: bool = True,
     ) -> Attachment:
         """Validate + store + record a new attachment. Returns the persisted row."""
         max_bytes: int = int(config.get("attachments.max_file_bytes", 52428800))
@@ -275,7 +276,7 @@ class AttachmentService:
             width=width,
             height=height,
         )
-        return await self.repo.add(row)
+        return await self.repo.add(row) if persist else row
 
     async def delete_pending(self, *, conversation_id: str, attachment_id: str) -> None:
         """Commit deletion authority before touching objects; failures remain recoverable."""

@@ -411,6 +411,20 @@ class BackgroundTaskService(BackgroundTaskLifecycle):
     async def _validate_sandbox_scope(
         self, conversation: Conversation, sandbox: UserSandbox, actor_user_id: str
     ) -> None:
+        from cubeplex.services.creation_project import project_scope
+        from cubeplex.services.creation_store import by_conversation
+
+        project = await by_conversation(self.session, conversation.id)
+        if project is not None:
+            if (
+                (project.org_id, project.workspace_id, project.user_id)
+                != (self.org_id, self.workspace_id, actor_user_id)
+                or sandbox.scope_type != "conversation"
+                or sandbox.scope_id != project_scope(project)
+                or sandbox.user_id != actor_user_id
+            ):
+                raise LookupError("sandbox not found for this project")
+            return
         ws_mode = await get_workspace_sandbox_mode(self.session, self.workspace_id)
         topic: Topic | None = None
         if conversation.topic_id is not None:

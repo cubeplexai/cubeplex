@@ -18,6 +18,7 @@ class StopRunRequest(BaseModel):
 
 
 class StopAllRequest(BaseModel):
+    creation_key: str | None = Field(default=None, min_length=1, max_length=128)
     model_config = ConfigDict(extra="forbid")
 
     execution_generation: int = Field(strict=True, ge=0)

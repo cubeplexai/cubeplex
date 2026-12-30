@@ -5,7 +5,7 @@ from __future__ import annotations
 import posixpath
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import aioboto3
 from botocore.config import Config as BotoConfig
@@ -15,6 +15,34 @@ from cubeplex.config import config
 
 if TYPE_CHECKING:
     from cubeplex.sandbox.base import Sandbox
+
+
+class ObjectReadSession:
+    """A client scoped to one verification. Never retain bytes or reuse it across requests."""
+
+    def __init__(self, client: Any, bucket: str) -> None:
+        self._client = client
+        self._bucket = bucket
+
+    async def list_sizes(self, prefix: str) -> list[tuple[str, int]]:
+        paginator = self._client.get_paginator("list_objects_v2")
+        result = []
+        async for page in paginator.paginate(Bucket=self._bucket, Prefix=prefix):
+            result.extend((obj["Key"], obj["Size"]) for obj in page.get("Contents", []))
+        return result
+
+    async def read_exact(self, key: str, size: int) -> bytes:
+        response = await self._client.get_object(Bucket=self._bucket, Key=key)
+        body = response["Body"]
+        try:
+            if response.get("ContentLength") != size:
+                raise ValueError("object changed during verification")
+            data: bytes = await body.read()
+            if len(data) != size:
+                raise ValueError("incomplete object")
+            return data
+        finally:
+            body.close()
 
 
 class ObjectStoreClient:
@@ -95,6 +123,11 @@ class ObjectStoreClient:
         async with self._client_ctx() as s3:
             await s3.delete_object(Bucket=self._bucket, Key=key)
         logger.debug("Deleted {}", key)
+
+    @asynccontextmanager
+    async def read_session(self) -> AsyncIterator[ObjectReadSession]:
+        async with self._client_ctx() as s3:
+            yield ObjectReadSession(s3, self._bucket)
 
     async def download_file(self, key: str) -> tuple[bytes, str]:
         """Download an object and return ``(data, content_type)``."""

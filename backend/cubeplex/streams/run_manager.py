@@ -37,6 +37,7 @@ from cubeplex.metrics import (
     AGENT_RUNS_FINISHED,
     run_trigger_label,
 )
+from cubeplex.services.creation_project import creation_mode, project_for_run, run_sandbox
 from cubeplex.services.usage import apply_last_llm_usage
 from cubeplex.streams.execution_adapter import (
     HOST_EVENT_ENQUEUE_TIMEOUT_SECONDS,
@@ -167,6 +168,63 @@ def _log_tool_start(run_id: str, evt: object) -> None:
 
 
 _TOOL_HEARTBEAT_INTERVAL_SECONDS = 30.0
+
+
+def _model_heartbeat(
+    redis: Redis,
+    *,
+    ctx: RunContext,
+    prefix: str,
+    run_id: str,
+    ttl_seconds: int,
+) -> Callable[[Callable[[], bool]], None] | None:
+    """Bind silent renewals to this execution, never to a run ID alone."""
+    from cubeplex.config import config
+
+    execution = ctx.execution
+    if execution is None or not execution.attempt_id:
+        return None
+    token = execution.attempt_id
+    threshold = max(1, int(config.get("lifecycle.stale_run_threshold_seconds", 180)))
+    interval = min(_TOOL_HEARTBEAT_INTERVAL_SECONDS, threshold / 3, max(1, ttl_seconds) / 3)
+
+    def arm(active: Callable[[], bool]) -> None:
+        owner = asyncio.current_task()
+        if owner is None:
+            return
+
+        async def pulse() -> None:
+            while (
+                not owner.done()
+                and not owner.cancelling()
+                and active()
+                and not ctx.execution_ownership_lost
+                and not ctx.execution_finalization_acquired
+                and ctx.execution is execution
+                and execution.attempt_id == token
+            ):
+                try:
+                    async with asyncio.timeout(min(interval, 5.0)):
+                        await touch_run_heartbeat(
+                            redis,
+                            prefix=prefix,
+                            run_id=run_id,
+                            conversation_id=ctx.conversation_id,
+                            ttl_seconds=ttl_seconds,
+                            claim_token=token,
+                            running_only=True,
+                        )
+                except RunClaimLost:
+                    # A new owner or a paused/terminal run must not be renewed.
+                    return
+                except Exception:
+                    logger.warning("Studio model heartbeat unavailable for {}", run_id)
+                await asyncio.sleep(interval)
+
+        worker = asyncio.create_task(pulse(), name="studio-model-heartbeat")
+        owner.add_done_callback(lambda _: worker.cancel())
+
+    return arm
 
 
 class _InFlightToolHeartbeat:
@@ -4359,6 +4417,27 @@ class RunManager:
             reasoning=ctx.execution.execution.reasoning if ctx.execution is not None else reasoning,
         )
 
+        creation_run = bool(extra_ref_holder.get("creation"))
+        revising = extra_ref_holder.get("creation") == "revise"
+        if creation_run:
+            from cubeplex.middleware.cost import track_model
+
+            meter_scope = {
+                "conversation_id": conversation_id,
+                "run_id": run_id,
+                "org_id": ctx.org_id,
+                "workspace_id": ctx.workspace_id,
+                "attempt_id": ctx.execution.attempt_id if ctx.execution else "",
+            }
+            model_heartbeat = _model_heartbeat(
+                self._redis,
+                ctx=ctx,
+                prefix=self._key_prefix,
+                run_id=run_id,
+                ttl_seconds=self._run_event_ttl_seconds,
+            )
+            this_run_model = track_model(this_run_model, heartbeat=model_heartbeat, **meter_scope)
+
         # Extract downstream-required vars from the bound model so middleware,
         # subagent setup, and cost attribution continue working unchanged.
         provider_name = this_run_model.spec.provider_id
@@ -4911,7 +4990,11 @@ class RunManager:
                     require_authority=lambda: self._require_execution_authority(ctx, run_id),
                 )
             )
-            cubeloop_middleware.extend(authority_middleware)
+        from cubeplex.services.creation_skill import creation_skill_for_run
+
+        creation_guard = creation_skill_for_run(ctx, skill_catalog, sandbox)
+        authority_middleware.append(creation_guard)
+        cubeloop_middleware.extend(authority_middleware)
 
         # Cap tool-result text before ToolExecutionEndEvent so a runaway
         # execute/fetch/MCP payload cannot blow the 1 MiB projection budget.
@@ -4942,8 +5025,23 @@ class RunManager:
         if sandbox is not None:
             try:
                 from cubeplex.middleware.artifacts import ArtifactMiddleware
+                from cubeplex.services.creation_delivery import DeliveryActor
 
+                save_actor = (
+                    DeliveryActor(
+                        conversation_id,
+                        ctx.org_id,
+                        ctx.workspace_id,
+                        ctx.user_id,
+                        run_id,
+                        ctx.execution.admission_id,
+                        ctx.execution.start_token,
+                    )
+                    if creation_run and ctx.execution is not None
+                    else None
+                )
                 artifact_mw = ArtifactMiddleware(
+                    actor=save_actor,
                     sandbox=sandbox,
                     conversation_id=conversation_id,
                     org_id=ctx.org_id,
@@ -5028,6 +5126,13 @@ class RunManager:
 
                 _summary_preset = resolve_task_preset(snap, "compaction")
                 _summary_bound_model = build_chain_model(snap, _summary_preset)
+                if creation_run:
+                    _summary_bound_model = track_model(
+                        _summary_bound_model,
+                        source="summary",
+                        heartbeat=model_heartbeat,
+                        **meter_scope,
+                    )
                 _fallback_window = int(_comp_cfg.get("compaction.fallback_context_window", 128000))
                 _model_window = int(_model_config.context_window or 0)
                 _model_max_out = int(_model_config.max_tokens or 0)
@@ -5049,8 +5154,19 @@ class RunManager:
                 _max_summary_tokens = (
                     int(_max_summary_cfg) if _max_summary_cfg is not None else None
                 )
+                compaction_class = CompactionMiddleware
+                compaction_options: dict[str, Any] = {}
+                if creation_run:
+                    from cubeplex.middleware.creation_compaction import (
+                        CreationCompactionMiddleware,
+                        summary_timeout,
+                    )
+
+                    compaction_class = CreationCompactionMiddleware
+                    compaction_options["revising"] = revising
+                    compaction_options["summary_timeout_seconds"] = summary_timeout(_comp_cfg)
                 cubeloop_middleware.append(
-                    CompactionMiddleware(
+                    compaction_class(
                         summary_model=_summary_bound_model,
                         max_tokens_before_compact=int(_ctx_window * _ratio),
                         keep_tail_tokens=int(_comp_cfg.get("compaction.keep_tail_tokens", 8_000)),
@@ -5059,6 +5175,7 @@ class RunManager:
                             _comp_cfg.get("compaction.min_compact_messages", 4)
                         ),
                         tool_result_compressor=preserve_tool_result_for_compaction,
+                        **compaction_options,
                     )
                 )
                 logger.info(
@@ -5072,6 +5189,15 @@ class RunManager:
                 )
         except Exception as _exc:
             logger.warning("CompactionMiddleware not loaded: {}", _exc)
+
+        if revising:
+            from cubeplex.middleware.creation_view import RevisionModeMiddleware
+
+            # Keep the mode out of summaries and checkpoints. Children inherit
+            # authority middleware, but do not use the parent's compactor.
+            revision_mode = RevisionModeMiddleware()
+            cubeloop_middleware.append(revision_mode)
+            authority_middleware.append(revision_mode)
 
         # 6a. HITL channel — always built. The channel is what gives the agent
         # ask_user / sandbox-confirm capability AND the cross-process pause
@@ -5205,6 +5331,7 @@ class RunManager:
 
                 sandbox_mw = SandboxMiddleware(
                     sandbox=sandbox,
+                    studio_exit_codes=creation_run,
                     conversation_id=conversation_id,
                     workspace_id=ctx.workspace_id,
                     command_rules=_command_rules,
@@ -5250,6 +5377,7 @@ class RunManager:
 
                 _cost_mw_for_inherit = [
                     _CostMwPi(
+                        creation_run=creation_run,
                         org_id=ctx.org_id,
                         workspace_id=ctx.workspace_id,
                         user_id=ctx.user_id,
@@ -5308,6 +5436,7 @@ class RunManager:
 
             cubeloop_middleware.append(
                 CostMiddleware(
+                    creation_run=creation_run,
                     org_id=ctx.org_id,
                     workspace_id=ctx.workspace_id,
                     user_id=ctx.user_id,
@@ -5351,6 +5480,27 @@ class RunManager:
         all_tools: list[Any] = (
             _sandbox_tools + _artifact_tools + _todo_tools + _subagent_tools + _builtin_tools
         )
+        if sandbox is not None and ctx.execution is not None:
+            from cubeplex.services.creation_delivery import DeliveryActor, delivery_tool
+
+            actor = DeliveryActor(
+                conversation_id=conversation_id,
+                org_id=ctx.org_id,
+                workspace_id=ctx.workspace_id,
+                user_id=ctx.user_id,
+                run_id=run_id,
+                admission_id=ctx.execution.admission_id,
+                start_token=ctx.execution.start_token,
+            )
+            delivery = await delivery_tool(actor, sandbox)
+            if delivery is not None:
+                all_tools.append(delivery)
+                if creation_run:
+                    from cubeplex.services.creation_stage import Controller
+
+                    controller = Controller(actor, sandbox, first=not revising)
+                    creation_guard.controller = controller
+                    all_tools.append(controller.tool())
 
         logger.info(
             "cubeloop middleware stack: {} layers, {} total tools",
@@ -5971,8 +6121,15 @@ class RunManager:
             except Exception as exc:
                 logger.warning("Skill catalog unavailable for run: {}", exc)
 
+            project = await project_for_run(ctx)
             sandbox_factory = getattr(self._app.state, "sandbox_factory", None)
-            if sandbox_factory:
+            if project is not None:
+                extra_ref_holder["creation"] = creation_mode(project)
+                from cubeplex.services.creation_release import scoped
+
+                skill_catalog = scoped(project, skill_catalog)
+                sandbox = await run_sandbox(project, skill_catalog)
+            elif sandbox_factory:
                 sandbox = sandbox_factory()
             else:
                 try:
@@ -6014,6 +6171,8 @@ class RunManager:
             effective_system_prompt, memory_enabled = await self._load_agent_config_for_run(
                 ctx, catalog_session
             )
+            if project is not None:
+                memory_enabled = False
 
             # Inject the available-skills list so the model knows what it can
             # load via load_skill. Without this the load_skill tool exists but
@@ -6649,8 +6808,15 @@ class RunManager:
             except Exception as exc:
                 logger.warning("Skill catalog unavailable for respond run: {}", exc)
 
+            project = await project_for_run(ctx)
             sandbox_factory = getattr(self._app.state, "sandbox_factory", None)
-            if sandbox_factory:
+            if project is not None:
+                extra_ref_holder["creation"] = creation_mode(project)
+                from cubeplex.services.creation_release import scoped
+
+                skill_catalog = scoped(project, skill_catalog)
+                sandbox = await run_sandbox(project, skill_catalog)
+            elif sandbox_factory:
                 sandbox = sandbox_factory()
             else:
                 try:
@@ -6694,6 +6860,8 @@ class RunManager:
             effective_system_prompt, memory_enabled = await self._load_agent_config_for_run(
                 ctx, catalog_session
             )
+            if project is not None:
+                memory_enabled = False
 
             try:
                 if skill_catalog is not None:

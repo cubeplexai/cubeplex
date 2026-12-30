@@ -1,5 +1,6 @@
 """Conversation attachments API."""
 
+import hashlib
 import secrets
 from typing import Annotated, Literal
 from urllib.parse import quote
@@ -18,6 +19,7 @@ from cubeplex.db import get_session
 from cubeplex.objectstore import get_objectstore_client
 from cubeplex.repositories import AttachmentRepository, ConversationRepository
 from cubeplex.services.attachments import AttachmentService
+from cubeplex.services.creation_store import CreationKey, by_conversation, owner, patch
 
 OFFICE_EXTENSIONS = frozenset({".docx", ".xlsx", ".pptx"})
 OTK_TTL_SECONDS = 300
@@ -69,6 +71,7 @@ async def upload_attachment(
     session: Annotated[AsyncSession, Depends(get_session)],
     ctx: Annotated[RequestContext, Depends(require_member)],
     file: UploadFile = File(...),
+    asset_key: CreationKey | None = None,
 ) -> dict[str, object]:
     """Upload a file attachment to the conversation."""
     await _require_conversation(session, ctx, conversation_id)
@@ -79,13 +82,49 @@ async def upload_attachment(
     )
     service = AttachmentService(repo=repo)
     content = await file.read()
+    creation = await by_conversation(session, conversation_id)
+    if (creation is None) != (asset_key is None):
+        raise HTTPException(409, "Creation attachments require an asset key")
+    if creation is not None:
+        owner(creation, ctx)
+        digest = hashlib.sha256(content).hexdigest()
+        identity = {"sha256": digest, "filename": file.filename, "mime_type": file.content_type}
+        receipt = creation.data.get("assets", {}).get(asset_key)
+        if receipt:
+            if any(receipt.get(k) != v for k, v in identity.items()):
+                raise HTTPException(409, "Asset key already used")
+            existing = await repo.get_in_conversation(
+                conversation_id=conversation_id, attachment_id=receipt["id"]
+            )
+            if existing is None:
+                raise HTTPException(409, "Bound attachment unavailable")
+            return service.attachment_to_api_dto(
+                existing, base_url=_base_url(workspace_id, conversation_id)
+            )
+        if creation.state != "allocated" or creation.data.get("intent"):
+            raise HTTPException(409, "Creation input is frozen")
     att = await service.upload(
         conversation_id=conversation_id,
         uploader_user_id=ctx.user.id,
         filename=file.filename or "upload",
         content=content,
         mime_type=file.content_type,
+        persist=creation is None,
     )
+    if creation is not None and asset_key is not None:
+        bound = await by_conversation(session, conversation_id, lock=True)
+        assert bound is not None
+        assets = dict(bound.data.get("assets", {}))
+        if asset_key in assets or bound.state != "allocated" or bound.data.get("intent"):
+            # No attachment row is committed for a losing concurrent upload.
+            await session.rollback()
+            await service.objectstore.delete_file(att.object_key)
+            if att.thumbnail_object_key:
+                await service.objectstore.delete_file(att.thumbnail_object_key)
+            raise HTTPException(409, "Creation inputs changed; re-read the asset binding")
+        assets[asset_key] = {**identity, "id": att.id}
+        patch(bound, assets=assets)
+        att = await repo.add(att)
     return service.attachment_to_api_dto(
         att,
         base_url=_base_url(workspace_id, conversation_id),
@@ -225,6 +264,8 @@ async def delete_attachment(
 ) -> Response:
     """Delete a pending attachment. attached state cannot be deleted."""
     await _require_conversation(session, ctx, conversation_id)
+    if await by_conversation(session, conversation_id):
+        raise HTTPException(409, "Bound creation assets are immutable")
     repo = AttachmentRepository(
         session,
         org_id=ctx.org_id,

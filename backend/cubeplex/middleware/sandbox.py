@@ -429,9 +429,17 @@ async def _append_snapshot_output(
     return AppendOutputResult(data_written=True, cleanup_done=True)
 
 
+def _exited(enabled: bool, code: int | None) -> dict[str, Any]:
+    details: dict[str, Any] = {"status": "exited"}
+    if enabled:
+        details["exit_code"] = code
+    return details
+
+
 def _make_execute_tool(
     sandbox: Sandbox,
     *,
+    studio_exit_codes: bool = False,
     workspace_id: str | None = None,
     conversation_id: str | None = None,
     live: dict[str, tuple[ProcessHandle, bool]] | None = None,
@@ -981,7 +989,9 @@ def _make_execute_tool(
                                     _record_executed(workspace_id, conversation_id, args.command)
                             return AgentToolResult(
                                 content=[TextContent(text=output)],
-                                details=await _with_nested_steps({"status": "exited"}, command_id),
+                                details=await _with_nested_steps(
+                                    _exited(studio_exit_codes, snap.exit_code), command_id
+                                ),
                             )
                         now = time.monotonic()
                         if kill_at is not None and now >= kill_at:
@@ -1117,7 +1127,7 @@ def _make_execute_tool(
                 output = _bounded_execute_excerpt(output, suffix=suffix)
             return AgentToolResult(
                 content=[TextContent(text=output)],
-                details={"status": "exited"},
+                details=_exited(studio_exit_codes, result.exit_code),
             )
         finally:
             await _drain_updates()
@@ -1179,6 +1189,7 @@ async def _load_nested_steps(command_id: str) -> list[dict[str, Any]]:
 def _make_foreground_execute_tool(
     sandbox: Sandbox,
     *,
+    studio_exit_codes: bool = False,
     workspace_id: str | None = None,
     conversation_id: str | None = None,
 ) -> AgentTool[_ForegroundExecuteArgs]:
@@ -1187,6 +1198,7 @@ def _make_foreground_execute_tool(
         workspace_id=workspace_id,
         conversation_id=conversation_id,
         auto_background=False,
+        studio_exit_codes=studio_exit_codes,
     )
 
     async def _run_polled(
@@ -1296,7 +1308,9 @@ def _make_foreground_execute_tool(
                 suffix += "\n\n[truncated] full output unavailable"
             return AgentToolResult(
                 content=[TextContent(text=excerpt.render(suffix=suffix))],
-                details=await _with_nested_steps({"status": "exited"}, command_id),
+                details=await _with_nested_steps(
+                    _exited(studio_exit_codes, snapshot.exit_code), command_id
+                ),
                 is_error=bool(snapshot.error),
             )
 
@@ -2400,6 +2414,7 @@ class SandboxMiddleware(Middleware):
         session_factory: Any | None = None,
         validate_task_wait: _TaskWaitValidator | None = None,
         redis: RedisHandle | None = None,
+        studio_exit_codes: bool = False,
     ) -> None:
         self.sandbox = sandbox
         self.conversation_id = conversation_id
@@ -2437,6 +2452,7 @@ class SandboxMiddleware(Middleware):
             self._tools: list[AgentTool[Any]] = [
                 _make_execute_tool(
                     sandbox,
+                    studio_exit_codes=studio_exit_codes,
                     workspace_id=workspace_id,
                     conversation_id=conversation_id,
                     live=self._live_commands,
@@ -2494,6 +2510,7 @@ class SandboxMiddleware(Middleware):
             self._tools = [
                 _make_foreground_execute_tool(
                     sandbox,
+                    studio_exit_codes=studio_exit_codes,
                     workspace_id=workspace_id,
                     conversation_id=conversation_id,
                 ),

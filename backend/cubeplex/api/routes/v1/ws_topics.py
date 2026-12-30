@@ -510,6 +510,16 @@ async def create_topic_conversation(
     if topic is None:
         raise HTTPException(status_code=404, detail="Topic not found")
 
+    if body.creation_key is not None:
+        from cubeplex.services.creation_store import allocate
+
+        if body.member_user_ids:
+            raise HTTPException(409, "An exclusive creation cannot invite participants")
+        bound = await allocate(
+            session, ctx, body.creation_key, topic_id=topic_id, title=body.title or ""
+        )
+        return {"conversation": _serialize_conversation(bound)}
+
     # Match the regular conversation-create flow: empty title triggers
     # auto-title from the first message; has_messages=True puts the row
     # in the sidebar immediately so users see it appear.

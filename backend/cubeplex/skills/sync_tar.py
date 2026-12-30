@@ -22,7 +22,9 @@ def build_tarball(files: list[tuple[str, bytes]]) -> bytes:
     ``mtime=0`` keeps output deterministic for tests.
     """
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=1) as tf:
+    # CubePod archive_sync understands GNU long names but drops PAX path
+    # overrides. Truncated paths can silently overwrite sibling templates.
+    with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=1, format=tarfile.GNU_FORMAT) as tf:
         for rel_path, body in files:
             normalised = rel_path.lstrip("/")
             info = tarfile.TarInfo(name=normalised)

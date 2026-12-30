@@ -140,3 +140,13 @@ When the agent creates a skill (via the skill-creator workflow), the artifact ty
 - **Iterate by describing changes.** After the agent creates an artifact, ask for modifications in follow-up messages. The agent updates the same artifact with a new version, keeping your history clean.
 - **Use the preview panel.** Do not rely solely on the agent's text description. Open the preview to see exactly what was produced, especially for websites and images.
 - **Download important artifacts.** Artifacts live within the conversation. If you need the output long-term, download it to your local machine or a shared drive.
+
+## Video creation receipts
+
+An integration can reserve a private conversation with `creation_key`. Retrying the same reservation with the same inputs returns the original conversation. Upload each source with a distinct `asset_key`. Send one message whose `client_message_id` matches the reserved key. Its `creation` object identifies the intent, pinned video skill, required file roles and optional parent snapshot. Changing the input requires a new key.
+
+Read `GET /api/v1/ws/{workspace_id}/creations/{key}` for the current state. Reply to a pending question through its existing answer route with the displayed `answer_revision`. To stop, submit the key and execution generation to the conversation's `stop-all` route. A finished run can still have work pending. Only `delivered` identifies a verified set of files and a project snapshot.
+
+Read the task's `/usage` subresource with a fixed revision while paging. An incomplete receipt can change as calls finish. Never treat missing counts as zero. The receipt contains no price or payment confirmation.
+
+When the pinned skill reports that new narration is unavailable, a required narration check stops the task with `failure.code` set to `voice_unavailable`. The user does not need to troubleshoot the service or upload audio. Requests that keep an existing soundtrack can proceed. Read the final usage receipt for any model calls that already ran.

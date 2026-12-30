@@ -212,8 +212,10 @@ class LazySandbox(Sandbox):
         catalog: SkillCatalogService | None = None,
         op_timeout_seconds: int | None = None,
         event_service: UserSandboxSyncEventService | None = None,
+        verify_attachment: Callable[[Sandbox], Awaitable[None]] | None = None,
     ) -> None:
         self._manager = manager
+        self._verify_attachment = verify_attachment
         self._scope_type = scope_type
         self._scope_id = scope_id
         self._user_id: str | None = user_id
@@ -360,6 +362,12 @@ class LazySandbox(Sandbox):
                 org_id=self._org_id,
                 workspace_id=self._workspace_id,
             )
+            if self._verify_attachment is not None:
+                try:
+                    await self._verify_attachment(attachment.sandbox)
+                except BaseException:
+                    await attachment.sandbox.close()
+                    raise
             self._sandbox = attachment.sandbox
             self._user_sandbox_id = attachment.user_sandbox_id
             logger.info("Lazy sandbox: ready (id={})", self._sandbox.id)

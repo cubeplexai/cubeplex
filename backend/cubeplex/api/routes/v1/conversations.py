@@ -69,6 +69,20 @@ from cubeplex.services.conversation_execution_status import (
     ConversationExecutionStatusService,
 )
 from cubeplex.services.conversation_steering import steer_conversation_run
+from cubeplex.services.creation_admit import (
+    CreationIntent,
+    creation_source,
+    freeze_input,
+    require_ordinary,
+)
+from cubeplex.services.creation_controls import previous_answer
+from cubeplex.services.creation_store import (
+    CreationKey,
+    allocate,
+    by_conversation,
+    record_stop,
+    reject_unbound_control,
+)
 from cubeplex.services.execution_signals import signal_stopped_runs
 from cubeplex.skills.cache import SkillCache
 from cubeplex.streams.replay_coalescer import ReplayCoalescer
@@ -395,6 +409,7 @@ async def create_conversation(
     ctx: Annotated[RequestContext, Depends(require_member)],
     title: str = "",
     draft: bool = False,
+    creation_key: CreationKey | None = None,
 ) -> dict[str, object]:
     """Create a new conversation.
 
@@ -409,6 +424,10 @@ async def create_conversation(
         workspace_id=ctx.workspace_id,
         user_id=ctx.user.id,
     )
+    if creation_key is not None:
+        return _serialize_conversation(
+            await allocate(session, ctx, creation_key, title=title, draft=draft)
+        )
     conversation = await repo.create(title=title, draft=draft)
     return _serialize_conversation(conversation)
 
@@ -627,6 +646,7 @@ async def delete_conversation(
         )
     # Delete: C(conv) ∨ O(topic) per spec § Access matrix.
     await _require_topic_owner_or_creator_if_topic(session, ctx, existing)
+    await reject_unbound_control(session, ctx, conversation_id)
     now = datetime.now(UTC)
     closed = await ConversationExecutionService(
         session, org_id=ctx.org_id, workspace_id=ctx.workspace_id
@@ -697,6 +717,7 @@ async def upgrade_conversation_to_topic(
     conversation = await conv_repo.get_by_id(conversation_id)
     if conversation is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
+    await reject_unbound_control(session, ctx, conversation_id)
 
     # Lock the conversation row so two concurrent upgrades on the same
     # conversation serialize. Without this, both pass the topic_id-is-null
@@ -886,6 +907,7 @@ async def invite_to_conversation(
     if conversation is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
 
+    await reject_unbound_control(session, ctx, conversation_id)
     cp_repo = ConversationParticipantRepository(
         session,
         org_id=ctx.org_id,
@@ -1060,6 +1082,7 @@ class SandboxConfirmAnswer(BaseModel):
     """Request body for answering a pending sandbox command confirmation."""
 
     decision: Literal["approve", "deny"]
+    answer_revision: str | None = None
     reason: str | None = None
 
 
@@ -1067,6 +1090,7 @@ class AskUserAnswer(BaseModel):
     """Request body for submitting ask_user form answers."""
 
     answers: dict[str, Any]
+    answer_revision: str | None = None
 
 
 class SendMessageRequest(BaseModel):
@@ -1081,6 +1105,7 @@ class SendMessageRequest(BaseModel):
     reasoning: ReasoningControl | None = None
     execution_target_type: Literal["cloud_sandbox", "desktop_device"] | None = None
     execution_device_id: str | None = Field(default=None, max_length=20)
+    creation: CreationIntent | None = None
 
 
 class SendMessageResponse(BaseModel):
@@ -1400,6 +1425,7 @@ async def send_message(
     rds: Annotated[RedisHandle, Depends(redis_dep)],
 ) -> SendMessageResponse | StreamingResponse:
     """Send a user message and start a background run."""
+
     # Use a short-lived session for the pre-check only.
     # Do NOT use Depends(get_session) here — it would hold a pooled connection
     # for the entire SSE stream duration, causing connection leaks on cancellation.
@@ -1410,6 +1436,25 @@ async def send_message(
     # so deferring auto-join past it would let a topic-only caller mutate
     # history without becoming P(conv). All validations below either run-AFTER
     # auto-join (preset / attachments / etc.) or are pure read-only.
+    def response(run_id: str) -> SendMessageResponse | StreamingResponse:
+        accept = raw_request.headers.get("accept", "")
+        if "text/event-stream" in accept:
+            return _build_run_streaming_response(
+                raw_request=raw_request,
+                conversation_id=conversation_id,
+                run_id=run_id,
+                redis_handle=rds,
+            )
+
+        return SendMessageResponse(run_id=run_id)
+
+    creation = request_obj.creation
+    intent = UserMessageIntent(
+        content=request_obj.content,
+        attachment_ids=tuple(request_obj.attachments),
+        model_key=request_obj.model_key,
+        reasoning=request_obj.reasoning,
+    )
     async with async_session_maker() as session:
         conv_repo = ConversationRepository(
             session,
@@ -1424,11 +1469,63 @@ async def send_message(
                 detail=f"Conversation {conversation_id} not found",
             )
 
+        if creation is None:
+            try:
+                await require_ordinary(session, conversation_id)
+            except ExecutionConflictError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     if not (request_obj.content and request_obj.content.strip()) and not request_obj.attachments:
         raise InvalidInputError(
             message="Message must include content or attachments",
             details="Provide content text and/or one or more file attachments",
         )
+
+    if creation is not None:
+        try:
+            async with async_session_maker() as session:
+                if _INSTALL_RE.match(request_obj.content.strip()):
+                    raise ExecutionConflictError("creation cannot install skills")
+                if request_obj.execution_device_id is not None:
+                    raise ExecutionConflictError("creation cannot select a device")
+                if len(request_obj.attachments) > int(
+                    _config.get("attachments.max_per_message", 10)
+                ):
+                    raise ExecutionConflictError("too many creation attachments")
+                existing_run = await freeze_input(
+                    ConversationExecutionService(
+                        session, org_id=ctx.org_id, workspace_id=ctx.workspace_id
+                    ),
+                    conversation_id=conversation_id,
+                    actor_user_id=ctx.user.id,
+                    source_id=request_obj.client_message_id,
+                    intent=intent,
+                    creation=creation,
+                    target=request_obj.execution_target_type,
+                )
+                await session.commit()
+                if existing_run is not None:
+                    previous = await ConversationExecutionAdmissionRepository(
+                        session, org_id=ctx.org_id, workspace_id=ctx.workspace_id
+                    ).get_source(
+                        source_kind="user_message",
+                        source_id=creation_source(conversation_id, creation.key),
+                    )
+                    if (
+                        previous is None
+                        or previous.run_start_token
+                        or previous.run_started_at
+                        or previous.run_finished_at
+                        or previous.revoked_at
+                        or previous.run_stop_requested_at
+                    ):
+                        return response(existing_run)
+                    # The admission committed but no worker has ever claimed it.
+                    # Reuse the original run and the normal durable start claim.
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail="Conversation not found") from exc
+        except ExecutionConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     # Auto-join runs BEFORE the install-fallback short-circuit so a topic-only
     # caller can't mutate conversation history via `install ...` without
@@ -1641,7 +1738,7 @@ async def send_message(
         )
 
     effective_target_type: Literal["cloud_sandbox", "desktop_device"] | None = (
-        request_obj.execution_target_type
+        "cloud_sandbox" if creation is not None else request_obj.execution_target_type
     )
     effective_device_id: str | None = (
         request_obj.execution_device_id.strip()
@@ -1666,13 +1763,13 @@ async def send_message(
             ctx.org_id,
             raw_request.app.state.encryption_backend,
         )
-    intent = UserMessageIntent(
-        content=request_obj.content,
-        attachment_ids=tuple(request_obj.attachments),
-        model_key=request_obj.model_key,
-        reasoning=request_obj.reasoning,
-    )
     try:
+        if creation is not None:
+            from cubeplex.services.creation_prepare import prepare_creation
+
+            # Project restoration and skill IO run outside both admission transactions.
+            if existing_run is None:
+                await prepare_creation(conversation_id)
         async with async_session_maker() as admission_session:
             admitted = await ConversationExecutionService(
                 admission_session,
@@ -1684,10 +1781,19 @@ async def send_message(
                 namespace="web",
                 source_id=request_obj.client_message_id,
                 intent=intent,
+                creation=creation,
+                creation_target=request_obj.execution_target_type,
                 snapshot=_snap,
                 now=datetime.now(UTC),
             )
             await admission_session.commit()
+            if (
+                creation is not None
+                and not admitted.created
+                and admitted.admission.run_start_token is not None
+            ):
+                assert admitted.admission.run_id is not None
+                return response(admitted.admission.run_id)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail="Conversation not found") from exc
     except ExecutionConflictError as exc:
@@ -1766,16 +1872,7 @@ async def send_message(
         )
         await _pref_session.commit()
 
-    accept = raw_request.headers.get("accept", "")
-    if "text/event-stream" in accept:
-        return _build_run_streaming_response(
-            raw_request=raw_request,
-            conversation_id=conversation_id,
-            run_id=run_id,
-            redis_handle=rds,
-        )
-
-    return SendMessageResponse(run_id=run_id)
+    return response(run_id)
 
 
 _DEFAULT_HISTORY_TAIL = 300
@@ -1880,9 +1977,13 @@ async def get_admitted_run(
     ).get_by_id(conversation_id)
     if conversation is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
+    bound = await by_conversation(session, conversation_id)
+    source = (
+        creation_source(conversation_id, client_message_id) if bound else f"web:{client_message_id}"
+    )
     admission = await ConversationExecutionAdmissionRepository(
         session, org_id=ctx.org_id, workspace_id=ctx.workspace_id
-    ).get_source(source_kind="user_message", source_id=f"web:{client_message_id}")
+    ).get_source(source_kind="user_message", source_id=source)
     if (
         admission is None
         or admission.conversation_id != conversation_id
@@ -2459,6 +2560,7 @@ async def cancel_active_run(
     ctx: Annotated[RequestContext, Depends(require_member)],
 ) -> StopRunResponse:
     """Durably stop the named run without closing its conversation generation."""
+    await reject_unbound_control(session, ctx, conversation_id)
     try:
         stopped = await ConversationExecutionService(
             session, org_id=ctx.org_id, workspace_id=ctx.workspace_id
@@ -2499,13 +2601,23 @@ async def stop_all_execution(
 ) -> StopAllResponse:
     """Close only the requested generation, including work without an active run."""
     try:
+        stop_time = datetime.now(UTC)
         stopped = await ConversationExecutionService(
             session, org_id=ctx.org_id, workspace_id=ctx.workspace_id
         ).close_generation(
             conversation_id=conversation_id,
             actor_user_id=ctx.user.id,
             execution_generation=body.execution_generation,
-            now=datetime.now(UTC),
+            now=stop_time,
+        )
+        cleanup_pending = await record_stop(
+            session,
+            ctx,
+            conversation_id,
+            key=body.creation_key,
+            generation=body.execution_generation,
+            pending=stopped.cleanup_pending,
+            now=stop_time,
         )
         await session.commit()
     except LookupError as exc:
@@ -2515,7 +2627,7 @@ async def stop_all_execution(
     response = StopAllResponse(
         execution_generation=stopped.execution_generation,
         accepted=stopped.accepted,
-        cleanup_pending=stopped.cleanup_pending,
+        cleanup_pending=cleanup_pending,
     )
     await signal_stopped_runs(
         raw_request.app.state.run_manager,
@@ -2561,6 +2673,11 @@ async def steer_active_run(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Conversation {conversation_id} not found",
         )
+
+    try:
+        await require_ordinary(session, conversation_id)
+    except ExecutionConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     # Auto-join: steering a paused run also counts as participating.
     cp_repo = ConversationParticipantRepository(
@@ -2648,6 +2765,11 @@ async def cancel_steer(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Conversation {conversation_id} not found",
         )
+
+    try:
+        await require_ordinary(session, conversation_id)
+    except ExecutionConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     steering_repo = SteeringMessageRepository(
         session,
@@ -2769,6 +2891,12 @@ async def submit_sandbox_confirm(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Conversation {conversation_id} not found",
         )
+
+    repeated = await previous_answer(
+        session, ctx, conversation_id, question_id, kind="approve", body=body.model_dump()
+    )
+    if repeated is not None:
+        return repeated
 
     (
         _topic_id,
@@ -2905,6 +3033,12 @@ async def submit_ask_user_answer(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Conversation {conversation_id} not found",
         )
+
+    repeated = await previous_answer(
+        session, ctx, conversation_id, question_id, kind="ask", body=body.model_dump()
+    )
+    if repeated is not None:
+        return repeated
 
     (
         _topic_id,

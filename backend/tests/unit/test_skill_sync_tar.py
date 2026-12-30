@@ -118,3 +118,16 @@ def test_cmd_handles_special_chars_in_skill_name() -> None:
     )
     # shlex.quote should escape; raw single quote must not appear inside the quoted name
     assert "a b'c" not in cmd.split("rm -rf ", 1)[1].split(" ")[0]
+
+
+def test_cubepod_preserves_long_skill_paths_without_pax() -> None:
+    # CubePod archive_sync ignores PAX path overrides, causing collisions.
+    prefix = "org-test__finance-report-video/" + "assets/frames/" * 6
+    files = [(prefix + suffix, suffix.encode()) for suffix in ("中文.html", "index.html")]
+    with tarfile.open(fileobj=io.BytesIO(build_tarball(files)), mode="r:gz") as archive:
+        entries = archive.getmembers()
+        assert not any("path" in item.pax_headers for item in entries)
+        assert [item.name for item in entries] == [name for name, _ in files]
+        for entry, (_, expected) in zip(entries, files, strict=True):
+            stream = archive.extractfile(entry)
+            assert stream is not None and stream.read() == expected

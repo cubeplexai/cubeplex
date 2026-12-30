@@ -336,3 +336,58 @@ async def test_build_persona_update_allow_write_by_trigger(
     assert "persona_get" in names
     assert "persona_update" in names
     assert captured.get("allow_write") is expected_allow_write
+
+
+@pytest.mark.parametrize("mode", [None, "create", "revise"])
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_revision_mode_is_bound_only_to_restored_projects(
+    monkeypatch: pytest.MonkeyPatch, mode: str | None, enabled: bool
+) -> None:
+    from cubeloop.middleware.compaction import CompactionMiddleware
+
+    from cubeplex.config import config
+    from cubeplex.middleware.creation_compaction import CreationCompactionMiddleware
+    from cubeplex.middleware.creation_view import RevisionModeMiddleware
+
+    settings = MagicMock(wraps=config)
+    settings.get.side_effect = lambda key, *a, **kw: (
+        enabled if key == "compaction.enabled" else config.get(key, *a, **kw)
+    )
+    monkeypatch.setattr("cubeplex.config.config", settings)
+    await _build(monkeypatch, sandbox=None, extra={"extra": None, "creation": mode})
+    from cubeplex.agents.graph import create_cubeplex_agent as built
+
+    chain = built.call_args.kwargs["middleware"]
+    compactors = [m for m in chain if isinstance(m, CompactionMiddleware)]
+    modes = [m for m in chain if isinstance(m, RevisionModeMiddleware)]
+    assert len(compactors) == int(enabled)
+    assert len(modes) == int(mode == "revise")
+    if enabled:
+        assert isinstance(compactors[0], CreationCompactionMiddleware) is bool(mode)
+        if modes:
+            assert chain.index(compactors[0]) < chain.index(modes[0])
+
+
+@pytest.mark.parametrize("mode", ["create", "revise"])
+async def test_controlled_tool_registered_per_creation_mode(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    from cubeplex.services.conversation_execution import RunExecutionBinding
+    from cubeplex.services.creation_skill import CreationSkillMiddleware
+
+    monkeypatch.setattr(
+        "cubeplex.services.creation_delivery.delivery_tool",
+        AsyncMock(return_value=MagicMock(name="delivery")),
+    )
+    _agent, tools, _channel = await _build(
+        monkeypatch,
+        sandbox=MagicMock(),
+        execution=RunExecutionBinding("admission", "attempt", "attempt", 4, MagicMock()),
+        extra={"extra": None, "creation": mode},
+    )
+    from cubeplex.agents.graph import create_cubeplex_agent as built
+
+    chain = built.call_args.kwargs["middleware"]
+    (guard,) = [m for m in chain if isinstance(m, CreationSkillMiddleware)]
+    assert guard.controller and guard.controller.first == (mode == "create")
+    assert sum(t.name == "run_creation_stage" for t in tools) == 1

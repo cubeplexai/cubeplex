@@ -197,3 +197,33 @@ async def test_reconnect_failure_after_create_keeps_running_row(
         f"Row still has a placeholder sandbox_id — promote_to_running didn't "
         f"commit before the reconnect failure: {rows[0]}"
     )
+
+
+async def test_fresh_reservation_guard_runs_before_create_and_rejects_reuse(
+    session_factory, mock_encryption_backend
+):
+    from cubeplex.sandbox.manager import SandboxError
+
+    factory, fake_create = session_factory
+    manager = SandboxManager(factory, mock_encryption_backend)
+    scope = {
+        "scope_type": "conversation",
+        "scope_id": "p-new",
+        "user_id": "u1",
+        "org_id": "o1",
+        "workspace_id": "ws1",
+    }
+
+    async def deny(_session: AsyncSession) -> None:
+        raise ValueError("lost preparation")
+
+    async def allow(_session: AsyncSession) -> None:
+        assert fake_create.calls == 0
+
+    with pytest.raises(ValueError, match="lost preparation"):
+        await manager.get_or_create(**scope, before_reserve=deny)
+    assert fake_create.calls == 0
+    await manager.get_or_create(**scope, before_reserve=allow)
+    with pytest.raises(SandboxError, match="Fresh reservation required"):
+        await manager.get_or_create(**scope, before_reserve=allow)
+    assert fake_create.calls == 1

@@ -32,6 +32,7 @@ class UpgradeToTopicRequest(BaseModel):
 
 
 class TopicConversationCreateRequest(BaseModel):
+    creation_key: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
     title: str | None = Field(default=None, max_length=255)
     member_user_ids: list[str] = Field(default_factory=list)
 
