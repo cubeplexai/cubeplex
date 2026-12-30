@@ -120,3 +120,97 @@ async def recover_mount(session: AsyncSession, snapshot: Creation) -> bool:
         mount_recovery={"at": datetime.now(UTC).isoformat(), "reason": "owner_gone_scope_inactive"},
     )
     return True
+
+
+def _unstarted_video(row: Creation, now: float) -> bool:
+    d = row.data
+    lease = d.get("preparing") or {}
+    until = lease.get("until")
+    return (
+        row.state == "allocated"
+        and not row.root_run_id
+        and not row.generation
+        and (d.get("intent") or {}).get("skill") == "finance-report-video"
+        and isinstance(lease.get("token"), str)
+        and bool(lease["token"])
+        and lease["token"] == d.get("mount_nonce")
+        and lease.get("guarded") is True
+        and lease.get("provisioning") is True
+        and lease.get("reserved") is True
+        and not lease.get("instance_seen")
+        and isinstance(until, (int, float))
+        and not isinstance(until, bool)
+        and 0 < until < now
+        and not any(
+            d.get(k)
+            for k in (
+                "project",
+                "skill",
+                "active_runs",
+                "usage",
+                "dispatch_count",
+                "failure",
+                "cancel",
+                "delivery",
+                "manual_hold",
+                "cleanup_pending",
+                "mount_recovery",
+                "pending_hitl",
+                "pending_notices",
+                "pending_background",
+            )
+        )
+    )
+
+
+async def close_expired_start(session: AsyncSession, snapshot: Creation) -> bool:
+    """End an unadmitted attempt, never retry a provider create of uncertain outcome.
+
+    Keep the nonce for independent resource reconciliation. A late CubePod response
+    cannot enter the project: verify_reservation checks state under this same lock.
+    Billing still requires the normal independent refresh_usage coverage checks.
+    """
+    from sqlmodel import col
+
+    from cubeplex.models.conversation_execution import ConversationExecutionAdmission as Run
+    from cubeplex.services.creation_project import project_scope
+
+    now = datetime.now(UTC).timestamp()
+    if not _unstarted_video(snapshot, now):
+        return False
+    # populate_existing may replace the snapshot in place.
+    identity = snapshot.id, snapshot.revision, snapshot.data["mount_nonce"]
+    if not await claim_mount(session, identity[2]):
+        return False
+    row = await by_conversation(session, snapshot.conversation_id, lock=True)
+    if (
+        not row
+        or not _unstarted_video(row, now)
+        or (row.id, row.revision, row.data["mount_nonce"]) != identity
+    ):
+        return False
+    if (
+        await session.scalar(
+            select(col(Run.id)).where(col(Run.conversation_id) == row.conversation_id).limit(1)
+        )
+        is not None
+    ):
+        return False
+    active = await UserSandboxRepository(
+        session, org_id=row.org_id, workspace_id=row.workspace_id
+    ).get_active_by_scope(scope_type="conversation", scope_id=project_scope(row))
+    if active is not None:
+        return False
+    row.state = "failed"
+    patch(
+        row,
+        preparing=None,
+        mount_recovery={"reason": "unadmitted_start_expired", "at": datetime.now(UTC).isoformat()},
+        failure={
+            "code": "project_unavailable",
+            "retryable": False,
+            "attempt_id": identity[2],
+            "attribution": "platform",
+        },
+    )
+    return True

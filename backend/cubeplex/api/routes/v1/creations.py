@@ -37,6 +37,12 @@ async def creation_status(
             return {**_status(row), "edit_status": result}
 
     row = await lookup(session, ctx, key)
+    if row.state == "allocated" and row.data.get("preparing"):
+        from cubeplex.services.creation_recovery import close_expired_start
+
+        if await close_expired_start(session, row):
+            await session.commit()
+        return _status(await refresh_usage(session, ctx, key))
     if row.state in ("running", "waiting_input", "stopping"):
         from cubeplex.services.creation_delivery import reconcile_creation
 
