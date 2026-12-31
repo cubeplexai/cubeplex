@@ -531,6 +531,11 @@ async def prepare_project(row: Creation) -> dict[str, Any]:
             "provider": guest.provider_name,
             "root": _ROOT,
             "base_snapshot_id": base,
+            **(
+                {"base_script": parent["script"]}
+                if parent and "script" in parent and row.data["intent"].get("storyboard_review")
+                else {}
+            ),
         }
 
 

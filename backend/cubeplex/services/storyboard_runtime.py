@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import re
 from collections.abc import Callable
 from datetime import UTC, date, datetime
 from typing import Any, Literal
@@ -82,6 +83,18 @@ class Script(_Strict):
         if len(data) > MAX_BYTES:
             raise ValueError("Script too large")
         return data
+
+
+class RevisionReview(Script):
+    """An empty scene list is only a request to reuse the selected version's exact script."""
+
+    scenes: list[Scene] = Field(
+        max_length=40,
+        description=(
+            "For visual-only changes pass [] to keep the selected script. "
+            "Otherwise supply all revised scenes."
+        ),
+    )
 
 
 class Answer(_Strict):
@@ -238,6 +251,36 @@ async def wait_for_review(
                 continue
 
 
+def _base_script(row: Creation, script: Script) -> dict[str, Any] | None:
+    """Only use the pin restored from the selected, owner-checked project manifest."""
+    from cubeplex.services import creation_rejections as limits
+
+    meta = row.data.get("project") or {}
+    stage = row.data.get("controlled_stage") or {}
+    if "base_script" not in meta:
+        if not script.scenes:
+            raise ValueError("Missing original script")
+        return None
+    if script.scenes and not stage.get("color"):
+        return None
+    if project.creation_mode(row) != "revise" or (
+        stage.get("color") and stage.get("scope") != limits._scope(row)
+    ):
+        raise ValueError("Invalid revision binding")
+    pin = meta["base_script"]
+    if (
+        not isinstance(pin, dict)
+        or not isinstance(pin.get("archive"), str)
+        or not re.fullmatch("[0-9a-f]{32}", pin["archive"])
+        or not isinstance(pin.get("sha256"), str)
+        or not re.fullmatch("[0-9a-f]{64}", pin["sha256"])
+        or type(pin.get("size")) is not int
+        or not 0 < pin["size"] <= MAX_BYTES
+    ):
+        raise ValueError("Invalid original script")
+    return pin
+
+
 async def review(
     actor: delivery.DeliveryActor, script: Script, signal: asyncio.Event | None
 ) -> bool:
@@ -245,21 +288,31 @@ async def review(
 
     if signal and signal.is_set():
         raise asyncio.CancelledError
-    data = script.payload()
     async with async_session_maker() as session:
         row = await delivery._authorized(session, actor)
+        base = _base_script(row, script)
         pin = row.data.get("approved_script")
-        if pin:
-            if pin["sha256"] != hashlib.sha256(data).hexdigest():
-                raise ValueError("Cannot replace approved script")
-            return True
         prefix = project._prefix(row)
+    if base is not None:
+        data = await project._read(prefix + base["archive"] + "/", base["sha256"])
+        if len(data) != base["size"]:
+            raise ValueError("Original script size mismatch")
+        selected = Script.model_validate_json(data)
+    else:
+        selected = script
+        data = selected.payload()
+    if pin:
+        if pin["sha256"] != hashlib.sha256(data).hexdigest():
+            raise ValueError("Cannot replace approved script")
+        return True
     archive = uuid4().hex
     digest = await project._put(prefix + archive + "/", data)
     async with async_session_maker.begin() as session:
         row = await delivery._authorized(session, actor, lock=True)
+        if base != _base_script(row, script):
+            raise ValueError("Selected script changed during review")
         answer = open_review(
-            row, actor.run_id, script, {"archive": archive, "sha256": digest, "size": len(data)}
+            row, actor.run_id, selected, {"archive": archive, "sha256": digest, "size": len(data)}
         )
     return await wait_for_review(actor, answer, signal)
 
@@ -290,7 +343,7 @@ async def script_receipt(row: Creation, snapshot_id: str, delivery_id: str) -> d
     }
 
 
-def tool(actor: delivery.DeliveryActor) -> AgentTool[Script]:
+def tool(actor: delivery.DeliveryActor, *, can_reuse: bool = False) -> AgentTool[Script]:
     async def execute(
         tool_call_id: str,
         args: Script,
@@ -309,10 +362,13 @@ def tool(actor: delivery.DeliveryActor) -> AgentTool[Script]:
 
     return AgentTool(
         name="review_storyboard",
-        parameters=Script,
+        parameters=RevisionReview if can_reuse else Script,
         execute=execute,
         execution_mode="sequential",
-        description="Required before production. Submit all scenes and dated supplemental facts. Wait for server approval. The server archives the exact approved script_data.json.",
+        description=(
+            "Required before production. Submit all scenes and dated supplemental facts. "
+            "Wait for server approval. The server archives the exact approved script_data.json."
+        ),
     )
 
 
@@ -327,7 +383,9 @@ async def production_tools(actor: delivery.DeliveryActor) -> list[AgentTool[Any]
             or not row.data.get("intent", {}).get("storyboard_review")
         ):
             return []
-        tools: list[AgentTool[Any]] = [tool(actor)]
+        tools: list[AgentTool[Any]] = [
+            tool(actor, can_reuse="base_script" in (row.data.get("project") or {}))
+        ]
         if row.data["intent"].get("search_scope"):
             from cubeplex.services import creation_search
 

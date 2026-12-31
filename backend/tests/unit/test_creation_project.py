@@ -522,3 +522,30 @@ def test_mode_uses_bound_project_not_user_content(base: str | None) -> None:
     row.data["project"]["binding"] = "stale"
     with pytest.raises(api.ProjectError, match="project_binding_lost"):
         api.creation_mode(row)
+
+
+async def test_selected_snapshot_supplies_only_its_own_review_pin(runtime: SimpleNamespace) -> None:
+    from cubeplex.services.storyboard_runtime import RevisionReview, Script, _base_script
+
+    source = Task("source")
+    pin = {"archive": "a" * 32, "sha256": "b" * 64, "size": 150}
+    source.data["approved_script"] = pin.copy()
+    version = await publish(runtime, source)
+    source.data["approved_script"]["sha256"] = "c" * 64
+    visual = child("visual", version)
+    visual.data["intent"]["storyboard_review"] = True
+    await create(runtime, visual)
+    request = RevisionReview(scenes=[])
+    assert _base_script(visual, request) == pin
+    edit = Script.model_validate(
+        {"scenes": [{"title": "Changed", "duration": 2, "voiceover": "New text"}]}
+    )
+    assert _base_script(visual, edit) is None
+    visual.data["intent"]["base_snapshot_id"] = "snap-" + "1" * 64
+    with pytest.raises(runtime.api.ProjectError, match="binding"):
+        _base_script(visual, request)
+    ordinary = child("ordinary", version)
+    await create(runtime, ordinary)
+    assert "base_script" not in ordinary.data["project"]
+    with pytest.raises(ValueError, match="Missing original"):
+        _base_script(ordinary, request)

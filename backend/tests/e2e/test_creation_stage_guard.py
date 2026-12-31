@@ -559,3 +559,76 @@ async def test_delegated_search_reserved_once_across_workers(
         assert row.data["search_attempts"][dispatched[1]]["state"] == "unavailable"
         assert row.data["search_attempts"][dispatched[1]]["degraded"] is True
         assert items[0]["attempt_id"] == actor.admission_id
+
+
+@pytest.mark.parametrize("controlled", [True, False])
+async def test_visual_revision_reviews_the_selected_script(
+    stage_actor: delivery.DeliveryActor, monkeypatch: pytest.MonkeyPatch, controlled: bool
+) -> None:
+    from cubeplex.services import creation_project as project
+    from cubeplex.services import storyboard_runtime as runtime
+    from cubeplex.services.creation_controls import build_storyboard_quick_review_card
+
+    class Store:
+        data: dict[str, bytes] = {}
+
+        async def upload_file(self, key: str, data: bytes) -> None:
+            self.data[key] = data
+
+        async def download_file(self, key: str) -> tuple[bytes, None]:
+            return self.data[key], None
+
+    monkeypatch.setattr(project, "get_objectstore_client", Store)
+    monkeypatch.setattr(
+        runtime,
+        "build_storyboard_quick_review_card",
+        lambda **kw: build_storyboard_quick_review_card(**kw, ttl_seconds=1),
+    )
+    original = runtime.Script(
+        scenes=[
+            runtime.Scene(title="First", duration=5, voiceover="One", core_numbers=[0]),
+            runtime.Scene(title="Second", duration=3, voiceover="Two"),
+        ]
+    ).payload()
+    version = "snap-" + "a" * 64
+    archive = "b" * 32
+    async with authorized(stage_actor) as row:
+        digest = await project._put(project._prefix(row) + archive + "/", original)
+        creation_store.patch(
+            row,
+            intent={**row.data["intent"], "storyboard_review": True, "base_snapshot_id": version},
+        )
+        creation_store.patch(
+            row,
+            project={
+                "base_snapshot_id": version,
+                "binding": project._binding(row),
+                "scope_id": project.project_scope(row),
+                "base_script": {"sha256": digest, "size": len(original), "archive": archive},
+            },
+            controlled_stage={
+                "color": "#FF7826" if controlled else None,
+                "scope": limits._scope(row),
+            },
+        )
+    (review,) = await runtime.production_tools(stage_actor)
+    args = review.parameters.model_validate(
+        {
+            "scenes": [{"title": "Rewritten", "duration": 8, "voiceover": "Changed"}]
+            if controlled
+            else []
+        }
+    )
+    (original_key,) = Store.data
+    Store.data[original_key] = b"corrupt"
+    assert (await review.execute("corrupt", args)).is_error
+    async with authorized(stage_actor) as row:
+        assert row.state == "running" and not row.data.get("script_pin")
+    Store.data[original_key] = original
+    result = await asyncio.wait_for(review.execute("first", args), 6)
+    assert not result.is_error
+    async with authorized(stage_actor) as row:
+        assert await runtime.read_script(row) == original
+        assert row.data["approved_script"]["archive"] != archive
+        assert len(row.data["answers"]) == 1
+    assert not (await review.execute("replay", args)).is_error

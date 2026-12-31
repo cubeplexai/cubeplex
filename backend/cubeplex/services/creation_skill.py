@@ -559,7 +559,9 @@ class CreationSkillMiddleware(Middleware):
             guide = outputs[0].content + (
                 "\nFirst resolve creative choices. Use quick_search only for missing facts if available. "
                 "Submit the exact script to review_storyboard before any production tool, including prepare. "
-                "Wait for approval. On rejection revise before resubmitting. The server archives the script."
+                "For visual-only revisions, if the tool supports reuse, send scenes=[] without "
+                "supplemental facts. The server restores the selected version's exact script. "
+                "Wait for approval. On rejection stop. The server archives the script."
             )
             outputs = [outputs[0].model_copy(update={"content": guide}), *outputs[1:]]
         history: list[Message] = []
