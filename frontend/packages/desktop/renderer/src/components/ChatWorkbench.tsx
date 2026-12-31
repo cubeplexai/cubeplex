@@ -622,6 +622,10 @@ export function ChatWorkbench({
   const fileInputRef = useRef<HTMLInputElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const scrollerRef = useRef<HTMLDivElement>(null)
+  const contentRef = useRef<HTMLDivElement>(null)
+  const stickToBottomRef = useRef(true)
+  const lastScrollTopRef = useRef(0)
+  const prevIsStreamingRef = useRef(isStreaming)
   const pendingAnchorRef = useRef<{ prevScrollHeight: number; prevScrollTop: number } | null>(null)
   const lastScrolledConvRef = useRef<string | null>(null)
   const prevMsgCountRef = useRef(0)
@@ -671,6 +675,13 @@ export function ChatWorkbench({
     return -1
   }, [displayRows])
 
+  const scrollToBottom = useCallback(() => {
+    const scroller = scrollerRef.current
+    if (!scroller) return
+    scroller.scrollTop = scroller.scrollHeight
+    lastScrollTopRef.current = scroller.scrollTop
+  }, [])
+
   const triggerLoadEarlier = useCallback(() => {
     if (!hasOlderMessages || loadingOlderMessages || loadingMessages) return
     const scroller = scrollerRef.current
@@ -679,6 +690,7 @@ export function ChatWorkbench({
         prevScrollHeight: scroller.scrollHeight,
         prevScrollTop: scroller.scrollTop,
       }
+      stickToBottomRef.current = false
     }
     onLoadEarlier()
   }, [hasOlderMessages, loadingOlderMessages, loadingMessages, onLoadEarlier])
@@ -691,6 +703,7 @@ export function ChatWorkbench({
     if (messages.length > prevMsgCountRef.current) {
       const delta = scroller.scrollHeight - anchor.prevScrollHeight
       scroller.scrollTop = anchor.prevScrollTop + delta
+      lastScrollTopRef.current = scroller.scrollTop
       pendingAnchorRef.current = null
     } else if (!loadingOlderMessages) {
       pendingAnchorRef.current = null
@@ -703,35 +716,74 @@ export function ChatWorkbench({
   }, [messages.length])
 
   // Scroll to bottom when a newly selected conversation finishes loading.
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (loadingMessages) {
       lastScrolledConvRef.current = null
       pendingAnchorRef.current = null
+      stickToBottomRef.current = true
       return
     }
     if (!conversationId || lastScrolledConvRef.current === conversationId) return
-    const scroller = scrollerRef.current
-    if (scroller) {
-      scroller.scrollTop = scroller.scrollHeight
+    if (scrollerRef.current) {
+      stickToBottomRef.current = true
+      scrollToBottom()
       lastScrolledConvRef.current = conversationId
     }
-  }, [conversationId, loadingMessages, messages.length])
+  }, [conversationId, loadingMessages, messages.length, scrollToBottom])
 
-  // Keep pinned to bottom while streaming if user is already near the bottom.
-  useEffect(() => {
-    if (!isStreaming) return
-    const scroller = scrollerRef.current
-    if (!scroller) return
-    const distanceFromBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight
-    if (distanceFromBottom < 140) {
-      scroller.scrollTop = scroller.scrollHeight
+  // Pin to bottom on follow-up start and keep following new content while pinned.
+  // Checking stickToBottomRef (tracked on user scroll) instead of measuring
+  // post-render distanceFromBottom ensures a tall follow-up message or large
+  // streaming chunk never pushes the scroller past the threshold before scrolling.
+  useLayoutEffect(() => {
+    const startedStreaming = !prevIsStreamingRef.current && isStreaming
+    prevIsStreamingRef.current = isStreaming
+    if (startedStreaming) {
+      stickToBottomRef.current = true
     }
-  }, [messages, isStreaming])
+    if (pendingAnchorRef.current) return
+    if (stickToBottomRef.current) {
+      scrollToBottom()
+    }
+  }, [messages, isStreaming, pendingHitl, error, statusPhase, scrollToBottom])
+
+  // Keep pinned when inner content resizes asynchronously (images, code blocks,
+  // markdown/mermaid renders, tool cards expanding).
+  useEffect(() => {
+    if (loadingMessages) return
+    const content = contentRef.current
+    if (!content || typeof ResizeObserver === 'undefined') return
+    let rafId: number | null = null
+    const ro = new ResizeObserver(() => {
+      if (!stickToBottomRef.current || pendingAnchorRef.current) return
+      if (rafId !== null) return
+      rafId = requestAnimationFrame(() => {
+        rafId = null
+        if (!stickToBottomRef.current || pendingAnchorRef.current) return
+        scrollToBottom()
+      })
+    })
+    ro.observe(content)
+    return () => {
+      ro.disconnect()
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId)
+      }
+    }
+  }, [loadingMessages, scrollToBottom])
 
   const handleScroll = () => {
     const scroller = scrollerRef.current
     if (!scroller) return
-    if (scroller.scrollTop < 120 && hasOlderMessages && !loadingOlderMessages && !loadingMessages) {
+    const nextScrollTop = scroller.scrollTop
+    const distanceFromBottom = scroller.scrollHeight - nextScrollTop - scroller.clientHeight
+    if (distanceFromBottom < 80) {
+      stickToBottomRef.current = true
+    } else if (nextScrollTop < lastScrollTopRef.current) {
+      stickToBottomRef.current = false
+    }
+    lastScrollTopRef.current = nextScrollTop
+    if (nextScrollTop < 120 && hasOlderMessages && !loadingOlderMessages && !loadingMessages) {
       triggerLoadEarlier()
     }
   }
@@ -739,6 +791,7 @@ export function ChatWorkbench({
   const handleJumpToTurn = useCallback((turn: TurnNavItem) => {
     const scroller = scrollerRef.current
     if (!scroller) return
+    stickToBottomRef.current = false
     const nodes = scroller.querySelectorAll<HTMLElement>(`[data-turn-id="${turn.id}"]`)
     if (nodes.length === 0) return
     const firstRect = nodes[0].getBoundingClientRect()
@@ -917,6 +970,8 @@ export function ChatWorkbench({
       setSkillChips([])
       setSlashMenuOpen(false)
       setAtMentionMatch(null)
+      stickToBottomRef.current = true
+      scrollToBottom()
       await onSteer(payload).catch(() => false)
       return
     }
@@ -935,6 +990,8 @@ export function ChatWorkbench({
     setDraft('')
     setContextRefs([])
     setSkillChips([])
+    stickToBottomRef.current = true
+    scrollToBottom()
     const accepted = await onSend(payload).catch(() => false)
     if (!accepted && convIdRef.current === convAtSubmit) {
       setDraft(trimmed)
@@ -1069,6 +1126,7 @@ export function ChatWorkbench({
             <ConversationSkeleton locale={locale} />
           ) : (
             <div
+              ref={contentRef}
               className={`${CHAT_COLUMN_CLASS} ${
                 displayRows.length === 0 ? 'flex min-h-full flex-col justify-center' : 'space-y-6'
               }`}
