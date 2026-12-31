@@ -374,3 +374,130 @@ async def refresh_usage(session: AsyncSession, ctx: RequestContext, key: str) ->
             row.data = {**row.data, "active_runs": active}
     await session.commit()
     return row
+
+
+STORYBOARD_REVIEW_KIND = "storyboard_quick_review"
+STORYBOARD_REVIEW_TTL_SECONDS = 30
+
+
+def _parse_iso_utc(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+def build_storyboard_quick_review_card(
+    *,
+    question_id: str,
+    run_id: str,
+    scenes: list[dict[str, Any]],
+    now: datetime | None = None,
+    ttl_seconds: int = STORYBOARD_REVIEW_TTL_SECONDS,
+) -> dict[str, Any]:
+    """Build a 30s server-side auto-resuming storyboard quick-review pending_hitl card."""
+    from datetime import timedelta
+
+    base = (now or datetime.now(UTC)).astimezone(UTC)
+    auto_resume_at = (
+        (base + timedelta(seconds=max(1, int(ttl_seconds)))).isoformat().replace("+00:00", "Z")
+    )
+    return {
+        "question_id": question_id,
+        "kind": STORYBOARD_REVIEW_KIND,
+        "run_id": run_id,
+        "auto_resume_at": auto_resume_at,
+        "expires_at": auto_resume_at,
+        "paused": False,
+        "scenes": list(scenes),
+    }
+
+
+def should_auto_resume_storyboard_review(
+    row: Creation, *, now: datetime | None = None
+) -> dict[str, Any] | None:
+    """Return the expired unpaused storyboard_quick_review card when server auto-resume should trigger."""
+    if row.state != "waiting_input":
+        return None
+    current = (now or datetime.now(UTC)).astimezone(UTC)
+    for card in row.data.get("pending_hitl", []):
+        if not isinstance(card, dict) or card.get("kind") != STORYBOARD_REVIEW_KIND:
+            continue
+        if card.get("paused"):
+            continue
+        deadline = _parse_iso_utc(card.get("auto_resume_at") or card.get("expires_at"))
+        if deadline is not None and current >= deadline:
+            return card
+    return None
+
+
+async def pause_storyboard_review(
+    session: AsyncSession,
+    ctx: RequestContext,
+    key: str,
+    *,
+    question_id: str,
+    run_id: str,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Transactionally pause the 30s storyboard quick-review countdown or return 409 ALREADY_RENDERING."""
+    from cubeplex.services.creation_store import lookup
+
+    row = await lookup(session, ctx, key, lock=True)
+    current = (now or datetime.now(UTC)).astimezone(UTC)
+    if row.state != "waiting_input":
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "ALREADY_RENDERING",
+                "message": "Creation is no longer waiting for storyboard review",
+            },
+        )
+
+    cards = [dict(c) for c in row.data.get("pending_hitl", []) if isinstance(c, dict)]
+    target_idx = None
+    for idx, card in enumerate(cards):
+        if card.get("kind") == STORYBOARD_REVIEW_KIND:
+            if card.get("question_id") != question_id or card.get("run_id") != run_id:
+                continue
+            target_idx = idx
+            break
+
+    if target_idx is None:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "ALREADY_RENDERING",
+                "message": "Storyboard review card is no longer active",
+            },
+        )
+
+    target = cards[target_idx]
+    if not target.get("paused"):
+        deadline = _parse_iso_utc(target.get("auto_resume_at") or target.get("expires_at"))
+        if deadline is None or current >= deadline:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "ALREADY_RENDERING",
+                    "message": "Storyboard review window already expired",
+                },
+            )
+        target["paused"] = True
+        target["auto_resume_at"] = None
+        target["expires_at"] = None
+        cards[target_idx] = target
+        patch(row, pending_hitl=cards)
+        await session.commit()
+
+    return {
+        "paused": True,
+        "question_id": target.get("question_id"),
+        "run_id": target.get("run_id"),
+    }

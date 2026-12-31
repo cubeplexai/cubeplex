@@ -9,9 +9,15 @@ from cubeplex.auth.context import RequestContext
 from cubeplex.auth.dependencies import require_member
 from cubeplex.db import get_session
 from cubeplex.models import Creation
-from cubeplex.services.creation_controls import refresh_activity, refresh_controls, refresh_usage
+from cubeplex.services.creation_controls import (
+    pause_storyboard_review,
+    refresh_activity,
+    refresh_controls,
+    refresh_usage,
+)
 from cubeplex.services.creation_store import TERMINAL, lookup
 from cubeplex.services.creation_usage import usage_page, usage_summary
+from cubeplex.services.storyboard_progress import current_progress
 
 router = APIRouter(prefix="/ws/{workspace_id}/creations", tags=["creations"])
 
@@ -58,6 +64,7 @@ async def creation_status(
 def _status(row: Creation) -> dict[str, Any]:
     terminal = row.state in TERMINAL
     return {
+        **({"progress": current_progress(row)} if "progress" in row.data else {}),
         "usage": usage_summary(row),
         "active_runs": [] if terminal else row.data.get("active_runs", []),
         "pending_background": 0 if terminal else row.data.get("pending_background", 0),
@@ -81,6 +88,17 @@ def _status(row: Creation) -> dict[str, Any]:
         "skill": row.data.get("skill"),
         "delivery": row.data.get("delivery"),
     }
+
+
+@router.post("/{key}/pause-review")
+async def creation_pause_review(
+    key: str,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    ctx: Annotated[RequestContext, Depends(require_member)],
+    question_id: Annotated[str, Query(min_length=1, max_length=160)],
+    run_id: Annotated[str, Query(min_length=1, max_length=160)],
+) -> dict[str, Any]:
+    return await pause_storyboard_review(session, ctx, key, question_id=question_id, run_id=run_id)
 
 
 @router.get("/{key}/usage")

@@ -46,8 +46,10 @@ def conversations(session: AsyncSession, ctx: RequestContext) -> ConversationRep
     )
 
 
-async def _find(session: AsyncSession, ctx: RequestContext, key: str) -> Creation | None:
-    row: Creation | None = await session.scalar(
+async def _find(
+    session: AsyncSession, ctx: RequestContext, key: str, *, lock: bool = False
+) -> Creation | None:
+    query = (
         select(Creation)
         .where(
             col(Creation.org_id) == ctx.org_id,
@@ -58,11 +60,16 @@ async def _find(session: AsyncSession, ctx: RequestContext, key: str) -> Creatio
         .execution_options(populate_existing=True)
     )
 
+    if lock:
+        query = query.with_for_update()
+    row: Creation | None = await session.scalar(query)
     return row
 
 
-async def lookup(session: AsyncSession, ctx: RequestContext, key: str) -> Creation:
-    row = await _find(session, ctx, key)
+async def lookup(
+    session: AsyncSession, ctx: RequestContext, key: str, *, lock: bool = False
+) -> Creation:
+    row = await _find(session, ctx, key, lock=lock)
     if row is None or not await conversations(session, ctx).get_by_id(row.conversation_id):
         raise HTTPException(404, "Creation not found")
     return row
