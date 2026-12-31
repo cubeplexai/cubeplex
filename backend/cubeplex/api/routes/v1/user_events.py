@@ -126,11 +126,12 @@ async def stream_user_events(
                     ev.workspace_id, ws_org_cache
                 ):
                     continue
+                ev_type = ev.type_value
                 yield _sse_format(
-                    ev.type.value,
+                    ev_type,
                     {
                         "id": ev.id,
-                        "type": ev.type.value,
+                        "type": ev_type,
                         "workspace_id": ev.workspace_id,
                         "payload": ev.payload,
                         "created_at": ev.created_at_iso,

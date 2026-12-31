@@ -367,6 +367,26 @@ export interface MessageStore {
   __commitTurnAndInject(conversationId: string, data: InjectedMessageData): void
   clearStream(): void
   clearLastRunStatus(): void
+  /**
+   * Hydrate per-conversation run lifecycle from server-listed conversations
+   * (e.g. ``GET /conversations`` or topic detail) without clobbering an
+   * in-flight local stream or cancel transition.
+   */
+  syncConversationRunStatuses(
+    conversations: ReadonlyArray<{
+      id: string
+      active_run_status?: 'running' | 'paused_hitl' | null
+    }>,
+  ): void
+  /**
+   * Apply a live ``conversation_run_status`` event from the user event SSE
+   * stream, updating ``runLifecycle`` and marking unread on away completion.
+   */
+  applyConversationRunStatusEvent(payload: {
+    conversation_id: string
+    run_id: string
+    status: 'running' | 'paused_hitl' | 'completed' | 'failed' | 'cancelled'
+  }): void
   /** Mark a conversation unread (local + multi-tab publish). Idempotent. */
   markUnread(conversationId: string): void
   /** Clear unread for a conversation (local + multi-tab publish). Idempotent. */
@@ -4141,6 +4161,67 @@ export const useMessageStore = create<MessageStore>((set, get) => ({
     set({ lastRunStatus: null })
   },
 
+  syncConversationRunStatuses(conversations) {
+    if (conversations.length === 0) return
+    set((s) => {
+      let changed = false
+      const next = { ...s.runLifecycle }
+      for (const convo of conversations) {
+        if (convo.active_run_status === undefined) continue
+        const current = next[convo.id]
+        const isLocallyStreaming = s.isStreaming && s.streamingConversationId === convo.id
+        let target: RunLifecycle
+        if (convo.active_run_status === 'running') {
+          if (current === 'stopping' || current === 'resuming_hitl') continue
+          target = 'running'
+        } else if (convo.active_run_status === 'paused_hitl') {
+          if (current === 'stopping' || current === 'resuming_hitl') continue
+          target = 'paused_hitl'
+        } else {
+          if (isLocallyStreaming || current === 'stopping' || current === 'resuming_hitl') continue
+          target = 'idle'
+        }
+        if (current !== target) {
+          next[convo.id] = target
+          changed = true
+        }
+      }
+      return changed ? { runLifecycle: next } : {}
+    })
+  },
+
+  applyConversationRunStatusEvent(payload) {
+    const { conversation_id: conversationId, status } = payload
+    if (!conversationId) return
+    if (status === 'running') {
+      set((s) => {
+        if (s.runLifecycle[conversationId] === 'stopping') return {}
+        if (s.runLifecycle[conversationId] === 'running') return {}
+        return {
+          runLifecycle: { ...s.runLifecycle, [conversationId]: 'running' },
+        }
+      })
+      return
+    }
+    if (status === 'paused_hitl') {
+      set((s) => {
+        if (s.runLifecycle[conversationId] === 'paused_hitl') return {}
+        return {
+          runLifecycle: { ...s.runLifecycle, [conversationId]: 'paused_hitl' },
+        }
+      })
+      return
+    }
+    // Terminal status: completed / failed / cancelled.
+    set((s) => {
+      if (s.runLifecycle[conversationId] === 'idle') return {}
+      return {
+        runLifecycle: { ...s.runLifecycle, [conversationId]: 'idle' },
+      }
+    })
+    maybeMarkUnreadOnTerminal(get, conversationId)
+  },
+
   markUnread(conversationId) {
     const userId = currentUnreadUserId()
     const prev = get().unreadConversationIds
@@ -4317,6 +4398,13 @@ function rebindUnreadForUser(userId: string | null, prevUserId: string | null): 
     })
   }
 }
+
+// Hydrate per-conversation runLifecycle whenever the conversation list refreshes
+// with server-supplied `active_run_status` fields.
+useConversationStore.subscribe((state, prev) => {
+  if (state.conversations === prev.conversations) return
+  useMessageStore.getState().syncConversationRunStatuses(state.conversations)
+})
 
 // Browser: bind unread persistence to the authenticated user.
 if (typeof window !== 'undefined') {

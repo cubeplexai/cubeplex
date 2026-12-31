@@ -1545,7 +1545,76 @@ class RunManager:
         self._tasks[run_id] = task
         self._observe_task(task, trigger=ctx.trigger, phase="start")
         task.add_done_callback(lambda completed: self._on_task_done(run_id, completed))
+        await self._publish_run_status_event(
+            ctx=ctx, conversation_id=conversation_id, run_id=run_id, status="running"
+        )
         return run_id
+
+    async def _publish_run_status_event(
+        self,
+        *,
+        ctx: RunContext,
+        conversation_id: str,
+        run_id: str,
+        status: str,
+    ) -> None:
+        """Broadcast an ephemeral conversation run-status transition to live SSE clients."""
+        bus = getattr(self._app.state, "user_event_bus", None)
+        if bus is None:
+            return
+        from cubeplex.services.user_event_bus import UserEventDTO
+        from cubeplex.utils.time import utc_isoformat
+
+        user_ids: set[str] = set()
+        if ctx.user_id:
+            user_ids.add(ctx.user_id)
+        if ctx.is_group_chat or ctx.topic_id is not None:
+            with suppress(Exception):
+                from sqlalchemy import select
+
+                from cubeplex.db.engine import async_session_maker
+                from cubeplex.models.conversation_participant import ConversationParticipant
+                from cubeplex.models.topic import TopicParticipant
+
+                async with async_session_maker() as session:
+                    if ctx.topic_id is not None:
+                        rows = (
+                            await session.execute(
+                                select(TopicParticipant.user_id).where(  # type: ignore[call-overload]
+                                    TopicParticipant.topic_id == ctx.topic_id
+                                )
+                            )
+                        ).scalars()
+                        user_ids.update(str(uid) for uid in rows if uid)
+                    if ctx.is_group_chat:
+                        rows = (
+                            await session.execute(
+                                select(ConversationParticipant.user_id).where(  # type: ignore[call-overload]
+                                    ConversationParticipant.conversation_id == conversation_id
+                                )
+                            )
+                        ).scalars()
+                        user_ids.update(str(uid) for uid in rows if uid)
+        if not user_ids:
+            return
+        created_at_iso = utc_isoformat(datetime.now(UTC))
+        payload = {
+            "conversation_id": conversation_id,
+            "run_id": run_id,
+            "status": status,
+        }
+        for uid in user_ids:
+            with suppress(Exception):
+                await bus.publish_local(
+                    UserEventDTO(
+                        id=f"run-status:{run_id}:{status}",
+                        user_id=uid,
+                        workspace_id=ctx.workspace_id,
+                        type="conversation_run_status",
+                        payload=payload,
+                        created_at_iso=created_at_iso,
+                    )
+                )
 
     async def drain_durable_steering(self, run_id: str) -> None:
         """Prompt immediate delivery after an internal durable steer enqueue."""
@@ -2078,6 +2147,9 @@ class RunManager:
         self._tasks[run_id] = task
         self._observe_task(task, trigger=ctx.trigger, phase="resume")
         task.add_done_callback(lambda completed: self._on_task_done(run_id, completed))
+        await self._publish_run_status_event(
+            ctx=ctx, conversation_id=conversation_id, run_id=run_id, status="running"
+        )
         return run_id
 
     async def cancel_paused_run(
@@ -2474,6 +2546,9 @@ class RunManager:
                     await session.commit()
             with suppress(Exception):
                 await record_scheduled_run_terminal_state(run_id=run_id, run_status=terminal_status)
+            await self._publish_run_status_event(
+                ctx=ctx, conversation_id=conversation_id, run_id=run_id, status=terminal_status
+            )
 
         try:
             # New admitted work locks the same conversation before claiming a slot.
@@ -6440,6 +6515,14 @@ class RunManager:
                                         )
                                     await _notice_session.commit()
 
+            if not registration_replaced:
+                await self._publish_run_status_event(
+                    ctx=ctx,
+                    conversation_id=conversation_id,
+                    run_id=run_id,
+                    status=final_status,
+                )
+
             await self._release_run_sandbox(
                 sandbox,
                 sandbox_manager=sandbox_manager,
@@ -7039,3 +7122,10 @@ class RunManager:
                                 now=datetime.now(UTC),
                             )
                             await admission_session.commit()
+            if not registration_replaced:
+                await self._publish_run_status_event(
+                    ctx=ctx,
+                    conversation_id=conversation_id,
+                    run_id=run_id,
+                    status=durable_final_status,
+                )

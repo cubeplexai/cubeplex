@@ -5,6 +5,7 @@ import type { ApiClient } from '../api/client'
 import { markUserEventRead, streamUserEvents } from '../api/userEventStream'
 import { useAuthStore } from '../stores/authStore'
 import { useMemoryEventStore } from '../stores/memoryEventStore'
+import { useMessageStore } from '../stores/messageStore'
 
 // Note: this hook deliberately does NOT persist a per-connection `since`
 // cursor — the in-memory Zustand store can be lost (tab reload/close) before
@@ -48,6 +49,9 @@ export function useUserEvents(client: ApiClient): void {
               void markUserEventRead(client, ev.id).catch(() => {
                 /* swallow */
               })
+            } else if (ev.type === 'conversation_run_status') {
+              // Ephemeral run-status push from UserEventBus — no DB row to ack.
+              useMessageStore.getState().applyConversationRunStatusEvent(ev.payload)
             }
             backoff = 1000 // reset on successful event
           }

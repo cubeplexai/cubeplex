@@ -202,3 +202,18 @@ async def test_cross_instance_redis_pubsub() -> None:
         await bus_b.stop()
         await redis_a.aclose()
         await redis_b.aclose()
+
+
+def test_ephemeral_event_type_round_trips_json() -> None:
+    dto = UserEventDTO(
+        id="run-status:run_1:running",
+        user_id="usr_1",
+        workspace_id="ws_1",
+        type="conversation_run_status",
+        payload={"conversation_id": "conv_1", "run_id": "run_1", "status": "running"},
+        created_at_iso="2026-12-31T00:00:00+00:00",
+    )
+    decoded = UserEventDTO.from_json(dto.to_json())
+    assert decoded.type == "conversation_run_status"
+    assert decoded.type_value == "conversation_run_status"
+    assert decoded.payload == dto.payload

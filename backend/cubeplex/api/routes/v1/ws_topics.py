@@ -25,6 +25,8 @@ from cubeplex.api.schemas.ws_topics import (
 from cubeplex.api.serializers import serialize_conversation
 from cubeplex.auth.context import RequestContext
 from cubeplex.auth.dependencies import require_member
+from cubeplex.cache import RedisHandle, redis_dep
+from cubeplex.config import config as _config
 from cubeplex.db.session import get_session
 from cubeplex.models.background_task import TaskStopReason
 from cubeplex.models.conversation import Conversation
@@ -40,6 +42,7 @@ from cubeplex.sandbox.scope import get_workspace_sandbox_mode
 from cubeplex.services.avatar_store import resolve_avatar_url
 from cubeplex.services.conversation_execution import ConversationExecutionService
 from cubeplex.services.execution_signals import signal_stopped_runs
+from cubeplex.streams.run_events import get_active_runs_batch
 from cubeplex.utils.time import utc_isoformat
 
 router = APIRouter(
@@ -117,8 +120,12 @@ async def _hydrate_participants(
     return [_serialize_participant(p, users_by_id) for p in participants]
 
 
-def _serialize_conversation(conv: Any) -> dict[str, Any]:
-    return serialize_conversation(conv)
+def _serialize_conversation(
+    conv: Any,
+    *,
+    active_run_status: str | None = None,
+) -> dict[str, Any]:
+    return serialize_conversation(conv, active_run_status=active_run_status)
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
@@ -213,6 +220,7 @@ async def get_topic(
     topic_id: str,
     session: Annotated[AsyncSession, Depends(get_session)],
     ctx: Annotated[RequestContext, Depends(require_member)],
+    rds: Annotated[RedisHandle, Depends(redis_dep)],
 ) -> dict[str, Any]:
     repo = _topic_repo(session, ctx)
     topic, participants = await repo.get_with_participants(topic_id)
@@ -221,11 +229,24 @@ async def get_topic(
 
     conv_repo = _conv_repo(session, ctx)
     conversations = await conv_repo.list_by_topic(topic_id)
+    threshold = int(_config.get("lifecycle.stale_run_threshold_seconds", 180))
+    try:
+        active_statuses = await get_active_runs_batch(
+            rds.client,
+            prefix=rds.key_prefix,
+            conversation_ids=[c.id for c in conversations],
+            stale_threshold_seconds=threshold,
+        )
+    except Exception:
+        active_statuses = {}
 
     return {
         "topic": _serialize_topic(topic),
         "participants": await _hydrate_participants(session, list(participants)),
-        "conversations": [_serialize_conversation(c) for c in conversations],
+        "conversations": [
+            _serialize_conversation(c, active_run_status=active_statuses.get(c.id))
+            for c in conversations
+        ],
     }
 
 

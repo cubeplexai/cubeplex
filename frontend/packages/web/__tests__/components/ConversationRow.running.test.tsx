@@ -14,6 +14,7 @@ vi.mock('@/lib/conversationNavFallback', () => navFallback)
 const storeMocks = vi.hoisted(() => ({
   isStreaming: false,
   streamingConversationId: null as string | null,
+  runLifecycle: {} as Record<string, string>,
   unreadConversationIds: {} as Record<string, true>,
   remove: vi.fn(),
   rename: vi.fn(),
@@ -63,18 +64,21 @@ vi.mock('@cubeplex/core', () => {
     selector: (state: {
       isStreaming: boolean
       streamingConversationId: string | null
+      runLifecycle: Record<string, string>
       unreadConversationIds: Record<string, true>
     }) => unknown,
   ) =>
     selector({
       isStreaming: storeMocks.isStreaming,
       streamingConversationId: storeMocks.streamingConversationId,
+      runLifecycle: storeMocks.runLifecycle,
       unreadConversationIds: storeMocks.unreadConversationIds,
     })
   useMessageStore.getState = () => ({
     clearUnread: vi.fn(),
     isStreaming: storeMocks.isStreaming,
     streamingConversationId: storeMocks.streamingConversationId,
+    runLifecycle: storeMocks.runLifecycle,
     unreadConversationIds: storeMocks.unreadConversationIds,
   })
 
@@ -136,6 +140,7 @@ describe('ConversationRow running indicator', () => {
     vi.clearAllMocks()
     storeMocks.isStreaming = false
     storeMocks.streamingConversationId = null
+    storeMocks.runLifecycle = {}
     storeMocks.unreadConversationIds = {}
     storeMocks.pinPending = {}
     storeMocks.conversationParticipants = {}
@@ -178,6 +183,35 @@ describe('ConversationRow running indicator', () => {
 
     renderRow(makeConvo({ id: 'c1' }))
 
+    expect(screen.queryByLabelText(en.sidebar.conversationRunning)).not.toBeInTheDocument()
+  })
+
+  it('keeps showing a spinner for a background running conversation after switching to a new chat', () => {
+    storeMocks.isStreaming = true
+    storeMocks.streamingConversationId = 'c2'
+    storeMocks.runLifecycle = { c1: 'running', c2: 'running' }
+
+    renderRow(makeConvo({ id: 'c1', title: 'Alpha chat' }))
+
+    expect(screen.getByLabelText(en.sidebar.conversationRunning)).toBeInTheDocument()
+  })
+
+  it('shows a spinner from server-hydrated active_run_status until runLifecycle marks it idle', () => {
+    const { rerender } = renderRow(
+      makeConvo({ id: 'c1', title: 'Alpha chat', active_run_status: 'running' }),
+    )
+    expect(screen.getByLabelText(en.sidebar.conversationRunning)).toBeInTheDocument()
+
+    storeMocks.runLifecycle = { c1: 'idle' }
+    rerender(
+      <NextIntlClientProvider locale="en" messages={en}>
+        <ConversationRow
+          convo={makeConvo({ id: 'c1', title: 'Alpha chat', active_run_status: 'running' })}
+          isActive={false}
+          currentWsId="ws-1"
+        />
+      </NextIntlClientProvider>,
+    )
     expect(screen.queryByLabelText(en.sidebar.conversationRunning)).not.toBeInTheDocument()
   })
 

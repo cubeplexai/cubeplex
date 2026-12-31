@@ -76,6 +76,7 @@ from cubeplex.streams.run_events import (
     clear_active_run,
     create_run,
     get_active_run,
+    get_active_runs_batch,
     get_conversation_last_error,
     get_latest_event_id,
     get_run_meta,
@@ -439,6 +440,7 @@ async def get_conversation(
 async def list_conversations(
     session: Annotated[AsyncSession, Depends(get_session)],
     ctx: Annotated[RequestContext, Depends(require_member)],
+    rds: Annotated[RedisHandle, Depends(redis_dep)],
     limit: int = 20,
     offset: int = 0,
 ) -> dict[str, object]:
@@ -450,8 +452,21 @@ async def list_conversations(
         user_id=ctx.user.id,
     )
     conversations, total = await repo.list_all(limit=limit, offset=offset)
+    threshold = int(_config.get("lifecycle.stale_run_threshold_seconds", 180))
+    try:
+        active_statuses = await get_active_runs_batch(
+            rds.client,
+            prefix=rds.key_prefix,
+            conversation_ids=[c.id for c in conversations],
+            stale_threshold_seconds=threshold,
+        )
+    except Exception:
+        active_statuses = {}
     return {
-        "conversations": [_serialize_conversation(c) for c in conversations],
+        "conversations": [
+            _serialize_conversation(c, active_run_status=active_statuses.get(c.id))
+            for c in conversations
+        ],
         "total": total,
         "limit": limit,
         "offset": offset,

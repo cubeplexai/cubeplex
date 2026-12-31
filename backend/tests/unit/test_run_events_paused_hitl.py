@@ -21,6 +21,7 @@ from cubeplex.streams.run_events import (
     RunMeta,
     create_run,
     get_active_run,
+    get_active_runs_batch,
     get_run_meta,
     is_stale_meta,
     update_run_meta,
@@ -135,3 +136,65 @@ async def test_force_claim_stale_protects_paused_hitl(redis):
     # And r2's meta hash must not have been written.
     r2_meta = await get_run_meta(redis, prefix=prefix, run_id="r2")
     assert r2_meta is None
+
+
+async def test_get_active_runs_batch_filters_stale_and_terminal(redis):
+    """Batch lookup returns running + paused_hitl, skips idle, terminal, and stale."""
+    from datetime import UTC, datetime
+
+    prefix = "test_batch_active"
+    now_iso = datetime.now(UTC).isoformat()
+
+    await create_run(
+        redis,
+        prefix=prefix,
+        run_id="r_running",
+        conversation_id="c_running",
+        status="running",
+        started_at=now_iso,
+        user_message="hi",
+        ttl_seconds=60,
+    )
+    await create_run(
+        redis,
+        prefix=prefix,
+        run_id="r_paused",
+        conversation_id="c_paused",
+        status="running",
+        started_at="2020-01-01T00:00:00+00:00",
+        user_message="hi",
+        ttl_seconds=60,
+    )
+    await update_run_meta(redis, prefix=prefix, run_id="r_paused", status="paused_hitl")
+    await create_run(
+        redis,
+        prefix=prefix,
+        run_id="r_stale",
+        conversation_id="c_stale",
+        status="running",
+        started_at="2020-01-01T00:00:00+00:00",
+        user_message="hi",
+        ttl_seconds=60,
+    )
+    await create_run(
+        redis,
+        prefix=prefix,
+        run_id="r_done",
+        conversation_id="c_done",
+        status="running",
+        started_at=now_iso,
+        user_message="hi",
+        ttl_seconds=60,
+    )
+    await update_run_meta(redis, prefix=prefix, run_id="r_done", status="completed")
+
+    statuses = await get_active_runs_batch(
+        redis,
+        prefix=prefix,
+        conversation_ids=["c_running", "c_paused", "c_stale", "c_done", "c_idle"],
+        stale_threshold_seconds=60,
+    )
+    assert statuses == {
+        "c_running": "running",
+        "c_paused": "paused_hitl",
+    }

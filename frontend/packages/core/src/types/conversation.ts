@@ -20,4 +20,6 @@ export interface Conversation {
   /** Sticky last-used execution target persisted on the server per conversation. */
   last_execution_target_type?: ExecutionTargetType
   last_execution_device_id?: string | null
+  /** Live server-side run status hydrated from Redis on list endpoints. */
+  active_run_status?: 'running' | 'paused_hitl' | null
 }
