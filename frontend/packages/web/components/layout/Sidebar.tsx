@@ -107,8 +107,17 @@ export function ConversationRow({
   const hasGroupParticipants = useConversationStore(
     (s) => (s.conversationParticipants[convo.id]?.length ?? 0) > 0,
   )
-  // Spinner while streaming; unread only after completion when away.
-  const isRunning = useMessageStore((s) => s.isStreaming && s.streamingConversationId === convo.id)
+  // Spinner while streaming (either the currently attached stream or any
+  // background conversation tracked in runLifecycle / server list); unread
+  // only after completion when away.
+  const isRunning = useMessageStore((s) => {
+    if (s.isStreaming && s.streamingConversationId === convo.id) return true
+    const lifecycle = s.runLifecycle?.[convo.id]
+    if (lifecycle !== undefined) {
+      return lifecycle === 'running' || lifecycle === 'resuming_hitl'
+    }
+    return convo.active_run_status === 'running'
+  })
   const isUnread = useMessageStore((s) => !!s.unreadConversationIds?.[convo.id])
 
   const [isEditing, setIsEditing] = useState(false)

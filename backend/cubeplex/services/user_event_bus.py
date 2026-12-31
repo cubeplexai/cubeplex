@@ -23,9 +23,13 @@ class UserEventDTO:
     id: str
     user_id: str
     workspace_id: str | None
-    type: UserEventType
+    type: UserEventType | str
     payload: dict[str, Any]
     created_at_iso: str
+
+    @property
+    def type_value(self) -> str:
+        return self.type.value if isinstance(self.type, UserEventType) else self.type
 
     def to_json(self) -> str:
         return json.dumps(
@@ -33,7 +37,7 @@ class UserEventDTO:
                 "id": self.id,
                 "user_id": self.user_id,
                 "workspace_id": self.workspace_id,
-                "type": self.type.value,
+                "type": self.type_value,
                 "payload": self.payload,
                 "created_at_iso": self.created_at_iso,
             }
@@ -42,11 +46,16 @@ class UserEventDTO:
     @classmethod
     def from_json(cls, raw: str | bytes) -> UserEventDTO:
         data = json.loads(raw)
+        raw_type = str(data["type"])
+        try:
+            event_type: UserEventType | str = UserEventType(raw_type)
+        except ValueError:
+            event_type = raw_type
         return cls(
             id=str(data["id"]),
             user_id=str(data["user_id"]),
             workspace_id=data.get("workspace_id"),
-            type=UserEventType(data["type"]),
+            type=event_type,
             payload=data.get("payload") or {},
             created_at_iso=str(data["created_at_iso"]),
         )

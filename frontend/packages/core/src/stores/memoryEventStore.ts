@@ -1,9 +1,9 @@
 import { create } from 'zustand'
-import type { UserEvent } from '../types'
+import type { MemoryUpdatedUserEvent } from '../types'
 
 interface MemoryEventState {
-  byConversation: Record<string, UserEvent[]>
-  add: (ev: UserEvent) => void
+  byConversation: Record<string, MemoryUpdatedUserEvent[]>
+  add: (ev: MemoryUpdatedUserEvent) => void
   markRead: (id: string) => void
   reset: () => void
 }
@@ -19,7 +19,7 @@ export const useMemoryEventStore = create<MemoryEventState>((set) => ({
     }),
   markRead: (id) =>
     set((s) => {
-      const next: Record<string, UserEvent[]> = {}
+      const next: Record<string, MemoryUpdatedUserEvent[]> = {}
       for (const [k, list] of Object.entries(s.byConversation)) {
         next[k] = list.filter((e) => e.id !== id)
       }

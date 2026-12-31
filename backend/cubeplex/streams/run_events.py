@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -408,6 +408,47 @@ async def get_active_run(redis: Redis, *, prefix: str, conversation_id: str) -> 
     if run_id is None:
         return None
     return await get_run_meta(redis, prefix=prefix, run_id=run_id)
+
+
+async def get_active_runs_batch(
+    redis: Redis,
+    *,
+    prefix: str,
+    conversation_ids: Sequence[str],
+    stale_threshold_seconds: int | None = None,
+) -> dict[str, str]:
+    """Return ``{conversation_id: status}`` for conversations with a live run.
+
+    Uses a single ``MGET`` + pipelined ``HGETALL`` so sidebar list endpoints
+    can hydrate running / paused_hitl badges without N+1 Redis round-trips.
+    Stale or terminal metas are omitted.
+    """
+    ids = list(conversation_ids)
+    if not ids:
+        return {}
+    raw_run_ids = await redis.mget([_active_run_key(prefix, cid) for cid in ids])
+    pairs: list[tuple[str, str]] = [
+        (cid, str(rid)) for cid, rid in zip(ids, raw_run_ids, strict=False) if rid
+    ]
+    if not pairs:
+        return {}
+    async with redis.pipeline(transaction=False) as pipe:
+        for _, rid in pairs:
+            pipe.hgetall(_run_meta_key(prefix, rid))
+        raw_metas = await pipe.execute()
+    result: dict[str, str] = {}
+    for (cid, _), raw in zip(pairs, raw_metas, strict=False):
+        meta = _meta_from_hash(raw) if isinstance(raw, dict) else None
+        if meta is None:
+            continue
+        if meta.status not in ("running", "paused_hitl"):
+            continue
+        if stale_threshold_seconds is not None and is_stale_meta(
+            meta, threshold_seconds=stale_threshold_seconds
+        ):
+            continue
+        result[cid] = meta.status
+    return result
 
 
 async def run_claim_matches(
