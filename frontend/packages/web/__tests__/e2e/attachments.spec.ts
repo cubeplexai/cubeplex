@@ -43,15 +43,25 @@ test.describe('M7 attachments happy path', () => {
       const fileChooserPromise = page.waitForEvent('filechooser')
       await page.getByTestId('composer-add-upload').click()
       const fc = await fileChooserPromise
+      const uploadResponsePromise = page.waitForResponse(
+        (response) =>
+          response.request().method() === 'POST' &&
+          /\/conversations\/[^/]+\/attachments$/.test(new URL(response.url()).pathname),
+        { timeout: 15_000 },
+      )
       await fc.setFiles(tmp)
 
       // Chip appears (the remove button is the chip's tell)
       await expect(page.locator('[aria-label^="Remove"]').first()).toBeVisible()
 
-      // Wait for upload to complete: the Loader2 spinner (.animate-spin) inside the chip
-      // disappears once the upload finishes and the server file ID is stored in state.
-      // Without this wait, attachedIds() may still be empty when send is clicked.
-      await expect(page.locator('.animate-spin').first()).toBeHidden({ timeout: 10_000 })
+      // Wait for the upload and for the server file to be stored in client state,
+      // which FileChip shows as a thumbnail. Otherwise attachedIds() may still be
+      // empty when send is clicked.
+      const uploadResponse = await uploadResponsePromise
+      expect(uploadResponse.status()).toBe(201)
+      await expect(page.getByAltText('__tmp_atta.png', { exact: true })).toBeVisible({
+        timeout: 10_000,
+      })
 
       // Type and send. Use a prompt that the LLM will answer quickly without
       // triggering sandbox tool calls (avoiding the 1-2 minute sandbox warm-up).
@@ -184,11 +194,24 @@ test.describe('M7 attachments — home page eager-create flow', () => {
         const fileChooserPromise = page.waitForEvent('filechooser')
         await page.getByTestId('composer-add-upload').click()
         const fc = await fileChooserPromise
-        await fc.setFiles(tmp)
 
-        // Wait for upload completion: the upload-progress spinner inside the chip
-        // disappears when the upload resolves.
-        await expect(page.locator('.animate-spin').first()).toBeHidden({ timeout: 15_000 })
+        // Register before selecting the file because the tiny image can upload
+        // quickly. The pending-attachment request remains held by the route.
+        const uploadResponsePromise = page.waitForResponse(
+          (response) =>
+            response.request().method() === 'POST' &&
+            /\/conversations\/[^/]+\/attachments$/.test(new URL(response.url()).pathname),
+          { timeout: 15_000 },
+        )
+        await fc.setFiles(tmp)
+        const uploadResponse = await uploadResponsePromise
+        expect(uploadResponse.status()).toBe(201)
+
+        // FileChip shows a thumbnail only after the uploaded file is stored in
+        // client state. It uses an SVG progress ring rather than .animate-spin.
+        await expect(page.getByAltText('__tmp_homeflow.png', { exact: true })).toBeVisible({
+          timeout: 15_000,
+        })
 
         // The draft conversation mount starts a pending-attachment hydration.
         // Let it read the uploaded file, but hold that stale response until
