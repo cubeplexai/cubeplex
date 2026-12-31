@@ -356,7 +356,10 @@ async def test_review_pause_and_deadline_serialize(
     async with authorized(actor) as row:
         creation_store.patch(row, intent={**row.data["intent"], "storyboard_review": True})
         answer = open_review(
-            row, actor.run_id, Script(scenes=[Scene(voiceover="One")]), {"sha256": "f" * 64}
+            row,
+            actor.run_id,
+            Script(scenes=[Scene(title="Opening", duration=3, voiceover="One")]),
+            {"sha256": "f" * 64},
         )
         deadline = datetime.fromisoformat(row.data["pending_hitl"][0]["auto_resume_at"])
         key = row.key
@@ -427,7 +430,7 @@ async def test_review_worker_continues_without_status_reader(
     )
     async with authorized(stage_actor) as row:
         creation_store.patch(row, intent={**row.data["intent"], "storyboard_review": True})
-    script = runtime.Script(scenes=[runtime.Scene(voiceover="One")])
+    script = runtime.Script(scenes=[runtime.Scene(title="Opening", duration=3, voiceover="One")])
     tools = await runtime.production_tools(stage_actor)
     assert [t.name for t in tools] == ["review_storyboard"]
     result = await asyncio.wait_for(tools[0].execute("call", script), 6)
@@ -460,7 +463,10 @@ async def test_review_denial_closes_execution_once(
     async with authorized(actor) as row:
         creation_store.patch(row, intent={**row.data["intent"], "storyboard_review": True})
         answer = open_review(
-            row, actor.run_id, Script(scenes=[Scene(voiceover="One")]), {"sha256": "f" * 64}
+            row,
+            actor.run_id,
+            Script(scenes=[Scene(title="Opening", duration=3, voiceover="One")]),
+            {"sha256": "f" * 64},
         )
         key = row.key
     deny = answer.model_copy(update={"decision": "deny"})
@@ -506,7 +512,7 @@ async def test_delegated_search_reserved_once_across_workers(
             "arguments": {"search_list": ["public fact"], "num": 10},
         }
         assert request.headers["X-Studio-Task-Id"] == scope["task_id"]
-        assert request.headers["X-Studio-Attempt-Id"] == body["id"]
+        assert request.headers["X-Studio-Attempt-Id"] == actor.admission_id
         assert request.headers["X-Studio-Call-Id"] == body["id"]
         dispatched.append(body["id"])
         if len(dispatched) == 2:
@@ -551,3 +557,5 @@ async def test_delegated_search_reserved_once_across_workers(
         assert len(items) == 1 and items[0]["units"] == 3
         assert row.data["dispatch_count"] == 1
         assert row.data["search_attempts"][dispatched[1]]["state"] == "unavailable"
+        assert row.data["search_attempts"][dispatched[1]]["degraded"] is True
+        assert items[0]["attempt_id"] == actor.admission_id

@@ -171,7 +171,15 @@ def _script():
 
     return Script.model_validate(
         {
-            "scenes": [{"voiceover": "A", "source": "supplemental"}],
+            "scenes": [
+                {
+                    "title": "Opening",
+                    "duration": 2.5,
+                    "core_numbers": [0],
+                    "voiceover": "A",
+                    "source": "supplemental",
+                }
+            ],
             "supplemental_facts": [
                 {
                     "metric": "m",
@@ -277,11 +285,11 @@ def test_search_is_opt_in_deduplicated_and_bounded(monkeypatch: pytest.MonkeyPat
     monkeypatch.setenv("STUDIO_SEARCH_ACTOR", "o/w/another")
     monkeypatch.setenv("STUDIO_SEARCH_URL", "https://example.org/tools")
     monkeypatch.setenv("STUDIO_SEARCH_TOKEN", "fixture")
-    assert reserve(row, "r", "1", "query") is None
+    assert reserve(row, "r", "1", "query", attempt_id="admission") is None
     monkeypatch.setenv("STUDIO_SEARCH_ACTOR", "o/w/u")
     for i in range(5):
-        key = reserve(row, "r", str(i), "query")
-        assert key and reserve(row, "r", str(i), "other") is None
+        key = reserve(row, "r", str(i), "query", attempt_id="admission")
+        assert key and reserve(row, "r", str(i), "other", attempt_id="admission") is None
         receipt = Receipt(
             source="search_quick",
             tool_name="search_tool",
@@ -293,7 +301,10 @@ def test_search_is_opt_in_deduplicated_and_bounded(monkeypatch: pytest.MonkeyPat
         )
         finish(row, key, receipt, state="received")
         finish(row, key, receipt, state="received")
-    assert reserve(row, "r", "6", "query") is None
+    with pytest.raises(HTTPException) as limited:
+        reserve(row, "r", "6", "query", attempt_id="admission")
+    assert limited.value.status_code == 429
+    assert limited.value.detail["code"] == "QUICK_SEARCH_QUOTA_EXCEEDED"
     row.state = "delivered"
     seal_usage(row, expected_count=5, coverage_confirmed=True)
     page = Ledger(row).snapshot()
@@ -376,7 +387,31 @@ async def test_sse_search_requires_the_reserved_event(
     scope = {"task_id": "sv2_" + "a" * 32, "user_id": "u", "tenant_id": "t"}
     if wrong:
         with pytest.raises(ValueError, match="logical call"):
-            await search.request(scope, "key", "public fact")
+            await search.request(scope, "key", "public fact", attempt_id="admission")
     else:
-        receipt, _ = await search.request(scope, "key", "public fact")
+        receipt, _ = await search.request(scope, "key", "public fact", attempt_id="admission")
         assert receipt.units == 0
+
+
+def test_quick_review_scene_metadata_and_stage():
+    row, _ = _review()
+    card = row.data["pending_hitl"][0]
+    assert card["scenes"][0]["duration"] == 2.5
+    assert card["scenes"][0]["title"] == "Opening"
+    assert "0" in card["scenes"][0]["summary"]
+    assert current_progress(row)["stage_key"] == "storyboard_charts"
+
+
+@pytest.mark.asyncio
+async def test_quota_surfaces_as_degraded_tool_result(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import AsyncMock
+
+    from cubeplex.services import creation_search as search
+
+    monkeypatch.setattr(
+        search, "dispatch", AsyncMock(side_effect=HTTPException(429, detail={"code": search.QUOTA}))
+    )
+    result = await search.tool(SimpleNamespace()).execute("call", search.Query(query="fact"))
+    body = json.loads(result.content[0].text)
+    assert not result.is_error and body["status"] == 429 and body["code"] == search.QUOTA
+    assert body["degraded"] and body["results"] == []

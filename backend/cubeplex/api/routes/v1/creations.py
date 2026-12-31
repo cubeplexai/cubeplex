@@ -64,8 +64,9 @@ async def creation_status(
 
 def _status(row: Creation) -> dict[str, Any]:
     terminal = row.state in TERMINAL
+    progress = current_progress(row) if "progress" in row.data else None
     return {
-        **({"progress": current_progress(row)} if "progress" in row.data else {}),
+        **({"progress": progress, "stage_key": progress["stage_key"]} if progress else {}),
         "usage": usage_summary(row),
         "active_runs": [] if terminal else row.data.get("active_runs", []),
         "pending_background": 0 if terminal else row.data.get("pending_background", 0),

@@ -37,7 +37,10 @@ class _Strict(BaseModel):
 
 
 class Scene(_Strict):
-    title: str | None = Field(default=None, max_length=200)
+    title: str = Field(min_length=1, max_length=200)
+    duration: float = Field(gt=0, le=3600, description="Estimated scene length in seconds")
+    core_numbers: list[str | int | float] = Field(default_factory=list, max_length=10)
+
     voiceover: str = Field(min_length=1, max_length=2000)
     source: Literal["report", "supplemental"] = "report"
 
@@ -161,10 +164,15 @@ def open_review(row: Creation, run_id: str, script: Script, pin: dict[str, Any])
         or row.data.get("delivery_candidate")
     ):
         raise ValueError("Review unavailable")
+    scenes = script.model_dump(exclude_none=True)["scenes"]
+    for scene in scenes:
+        if scene["core_numbers"]:
+            numbers = ", ".join(str(n) for n in scene["core_numbers"])
+            scene["summary"] = f"{scene['voiceover']} ({numbers})"
     card = build_storyboard_quick_review_card(
         question_id="review_" + uuid4().hex,
         run_id=run_id,
-        scenes=script.model_dump(exclude_none=True)["scenes"],
+        scenes=scenes,
         script_digest=pin["sha256"],
     )
     if script.supplemental_facts:

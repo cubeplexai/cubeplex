@@ -15,6 +15,7 @@ import httpx
 from cubeloop.agent.types import AgentTool, AgentToolResult
 from cubeloop.providers.base import TextContent
 from cubeloop.types import StructuredValue
+from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from cubeplex.models import Creation
@@ -22,11 +23,12 @@ from cubeplex.services import creation_delivery as delivery
 from cubeplex.services.creation_store import by_conversation, patch
 from cubeplex.services.creation_usage import Ledger, _now
 
+QUOTA = "QUICK_SEARCH_QUOTA_EXCEEDED"
 LIMIT = 5
 TIMEOUT = 12
 TOOL = "search_tool"
 META = "cue.io/studio-metering-receipt"
-FALLBACK = "No verified supplementary result. Continue with the original report."
+FALLBACK = '{"results":[],"degraded":true,"instruction":"Continue with the original report."}'
 
 
 class Query(BaseModel):
@@ -68,17 +70,20 @@ def enabled(row: Creation) -> bool:
     )
 
 
-def reserve(row: Creation, run_id: str, tool_id: str, query: str) -> str | None:
+def reserve(row: Creation, run_id: str, tool_id: str, query: str, *, attempt_id: str) -> str | None:
     """Reserve before transport. Never replay uncertain dispatches or store query text."""
     if not tool_id or not enabled(row) or row.data.get("approved_script") or row.state != "running":
         return None
     attempts = row.data.get("search_attempts", {})
     identity = json.dumps([row.id, run_id, tool_id]).encode()
     key = "search_" + hashlib.sha256(identity).hexdigest()
-    if len(attempts) >= LIMIT or key in attempts:
+    if key in attempts:
         return None
+    if len(attempts) >= LIMIT:
+        raise HTTPException(429, detail={"code": QUOTA})
     attempt = {
         "run_id": run_id,
+        "attempt_id": attempt_id,
         "started_at": _now(),
         "query_digest": hashlib.sha256(query.encode()).hexdigest(),
         "state": "reserved",
@@ -93,13 +98,13 @@ def finish(row: Creation, key: str, receipt: Receipt | None, *, state: str) -> N
     attempt = attempts[key]
     if attempt["state"] != "reserved":
         return
-    completed = dict(attempt, state=state, ended_at=_now())
+    completed = dict(attempt, state=state, ended_at=_now(), degraded=receipt is None)
     if receipt is not None:
         book = Ledger(row)
         book.start(
             call_id=key,
             run_id=attempt["run_id"],
-            attempt_id=key,
+            attempt_id=attempt["attempt_id"],
             source="search_quick",
             started_at=attempt["started_at"],
             parent_call_id=attempt["parent"],
@@ -125,12 +130,14 @@ def finish(row: Creation, key: str, receipt: Receipt | None, *, state: str) -> N
     patch(row, search_attempts={**attempts, key: completed})
 
 
-async def request(scope: dict[str, str], key: str, query: str) -> tuple[Receipt, str]:
+async def request(
+    scope: dict[str, str], key: str, query: str, *, attempt_id: str
+) -> tuple[Receipt, str]:
     """One JSON tools/call on a stateless MCP endpoint. No retries or redirect forwarding."""
     headers = {
         "Authorization": "Bearer " + os.environ["STUDIO_SEARCH_TOKEN"],
         "X-Studio-Task-Id": scope["task_id"],
-        "X-Studio-Attempt-Id": key,
+        "X-Studio-Attempt-Id": attempt_id,
         "X-Studio-Call-Id": key,
         "X-Tenant-Id": scope["tenant_id"],
         "X-User-Id": scope["user_id"],
@@ -183,7 +190,7 @@ async def dispatch(actor: delivery.DeliveryActor, tool_id: str, query: str) -> s
 
     async with async_session_maker.begin() as session:
         row = await delivery._authorized(session, actor, lock=True)
-        key = reserve(row, actor.run_id, tool_id, query)
+        key = reserve(row, actor.run_id, tool_id, query, attempt_id=actor.admission_id)
         if not key:
             return FALLBACK
         scope = row.data["intent"]["search_scope"]
@@ -192,7 +199,7 @@ async def dispatch(actor: delivery.DeliveryActor, tool_id: str, query: str) -> s
     text = FALLBACK
     try:
         async with asyncio.timeout(TIMEOUT):
-            receipt, text = await request(scope, key, query)
+            receipt, text = await request(scope, key, query, attempt_id=actor.admission_id)
         state = "received"
     except (TimeoutError, httpx.HTTPError):
         state = "unavailable"
@@ -219,7 +226,12 @@ def tool(actor: delivery.DeliveryActor) -> AgentTool[Query]:
     ) -> AgentToolResult:
         if signal and signal.is_set():
             raise asyncio.CancelledError
-        text = await dispatch(actor, tool_call_id, args.query)
+        try:
+            text = await dispatch(actor, tool_call_id, args.query)
+        except HTTPException as exc:
+            if exc.status_code != 429:
+                raise
+            text = json.dumps({**json.loads(FALLBACK), "code": QUOTA, "status": 429})
         return AgentToolResult(content=[TextContent(text=text)])
 
     return AgentTool(

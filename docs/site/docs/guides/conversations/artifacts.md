@@ -153,7 +153,7 @@ When the pinned skill reports that new narration is unavailable, a required narr
 
 ### Review the storyboard before rendering
 
-An integration can set `creation.storyboard_review` to `true` on a new video or revision. The task reports four stages in `progress.stages`. Count completed stages only. The server waits for a decision on the `storyboard_quick_review` card and continues after 30 seconds even if you close the page. The original worker must still be active.
+An integration can set `creation.storyboard_review` to `true` on a new video or revision. The task reports four stages in `progress.stages`. Use `stage_key` to identify the current stage. Count completed stages only. A scene contains its title, estimated duration in seconds, voiceover and any key numbers. The server waits for a decision on the `storyboard_quick_review` card and continues after 30 seconds even if you close the page. The original worker must still be active.
 
 Use these paths relative to the creation URL above.
 
@@ -161,4 +161,4 @@ Use these paths relative to the creation URL above.
 - To continue or cancel, send `POST /answer-review` with `question_id`, `run_id`, `answer_revision` and `decision` set to `approve` or `deny`. Denial stops this creation. On HTTP 409, reload the task and check its current decision.
 - After delivery, use `GET /script?snapshot_id=…` with the delivered snapshot ID. Verify the byte count and SHA-256 against `delivery.script_data`. This private JSON file contains scenes and any supplemental facts. The media list stays unchanged.
 
-If a trusted integration enables delegated quick search, the worker may make up to five requests before review. Each has a 12-second limit. When no verified result is available, production can continue with the original report. Count the `units` on each `search_quick` receipt, including zero. Never add these units to the model token count.
+If a trusted integration enables delegated quick search, the worker may make up to five requests before review. Each has a 12-second limit. A sixth request returns a degraded tool result with status 429 and code `QUICK_SEARCH_QUOTA_EXCEEDED` without contacting the provider. When no verified result is available, production can continue with the original report. Count the `units` on each `search_quick` receipt, including zero. Never add these units to the model token count.
