@@ -63,6 +63,7 @@ def enabled(row: Creation) -> bool:
         and re.fullmatch(r"sv2_[a-f0-9]{32}", scope.get("task_id", ""))
         and url.scheme == "https"
         and url.hostname
+        and url.path == "/api/websearch/"
         and not url.username
         and not url.query
         and not url.fragment
@@ -141,6 +142,8 @@ async def request(
         "X-Studio-Call-Id": key,
         "X-Tenant-Id": scope["tenant_id"],
         "X-User-Id": scope["user_id"],
+        "X-Cue-Subject": scope["user_id"],
+        "X-Cue-Tenant": scope["tenant_id"],
         "X-Billing-Delegated": "studio",
         "Accept": "application/json, text/event-stream",
     }

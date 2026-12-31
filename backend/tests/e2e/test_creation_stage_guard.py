@@ -494,7 +494,7 @@ async def test_delegated_search_reserved_once_across_workers(
 
     actor = stage_actor
     scope = {"task_id": "sv2_" + "1" * 32, "tenant_id": "t", "user_id": "u"}
-    monkeypatch.setenv("STUDIO_SEARCH_URL", "https://example.org/search")
+    monkeypatch.setenv("STUDIO_SEARCH_URL", "https://example.org/api/websearch/")
     monkeypatch.setenv(
         "STUDIO_SEARCH_ACTOR", f"{actor.org_id}/{actor.workspace_id}/{actor.user_id}"
     )

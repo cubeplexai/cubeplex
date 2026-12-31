@@ -283,10 +283,12 @@ def test_search_is_opt_in_deduplicated_and_bounded(monkeypatch: pytest.MonkeyPat
     )
     row.org_id, row.workspace_id, row.user_id, row.root_run_id, row.id = "o", "w", "u", "r", "i"
     monkeypatch.setenv("STUDIO_SEARCH_ACTOR", "o/w/another")
-    monkeypatch.setenv("STUDIO_SEARCH_URL", "https://example.org/tools")
+    monkeypatch.setenv("STUDIO_SEARCH_URL", "https://example.org/api/cubemcp/")
     monkeypatch.setenv("STUDIO_SEARCH_TOKEN", "fixture")
     assert reserve(row, "r", "1", "query", attempt_id="admission") is None
     monkeypatch.setenv("STUDIO_SEARCH_ACTOR", "o/w/u")
+    assert reserve(row, "r", "1", "query", attempt_id="admission") is None
+    monkeypatch.setenv("STUDIO_SEARCH_URL", "https://example.org/api/websearch/")
     for i in range(5):
         key = reserve(row, "r", str(i), "query", attempt_id="admission")
         assert key and reserve(row, "r", str(i), "other", attempt_id="admission") is None
@@ -351,9 +353,11 @@ async def test_sse_search_requires_the_reserved_event(
     from cubeplex.services import creation_search as search
 
     monkeypatch.setenv("STUDIO_SEARCH_TOKEN", "fixture")
-    monkeypatch.setenv("STUDIO_SEARCH_URL", "https://example.org/search")
+    monkeypatch.setenv("STUDIO_SEARCH_URL", "https://example.org/api/websearch/")
 
     def respond(request: httpx.Request) -> httpx.Response:
+        assert request.headers["x-cue-subject"] == request.headers["x-user-id"] == "u"
+        assert request.headers["x-cue-tenant"] == request.headers["x-tenant-id"] == "t"
         event = {
             "id": "key",
             "jsonrpc": "2.0",
