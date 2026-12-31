@@ -405,11 +405,16 @@ async def test_review_pause_and_deadline_serialize(
         assert current.data["answers"][answer.question_id]["automatic"] is not pause_first
 
 
+@pytest.mark.parametrize("use_plan", [True, False])
 async def test_review_worker_continues_without_status_reader(
     stage_actor: delivery.DeliveryActor,
     monkeypatch: pytest.MonkeyPatch,
+    use_plan: bool,
 ) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
     from cubeplex.services import creation_project as project
+    from cubeplex.services import creation_stage as stage
     from cubeplex.services import storyboard_runtime as runtime
     from cubeplex.services.creation_controls import build_storyboard_quick_review_card
 
@@ -428,17 +433,40 @@ async def test_review_worker_continues_without_status_reader(
         "build_storyboard_quick_review_card",
         lambda **kw: build_storyboard_quick_review_card(**kw, ttl_seconds=1),
     )
+    script = runtime.Script(scenes=[runtime.Scene(title="Opening", duration=8, voiceover="One")])
+    raw = '{"width":1920,"height":1080,"duration_ms":8000}'
+    controller = stage.Controller(stage_actor, MagicMock(), first=True)
     async with authorized(stage_actor) as row:
-        creation_store.patch(row, intent={**row.data["intent"], "storyboard_review": True})
-    script = runtime.Script(scenes=[runtime.Scene(title="Opening", duration=3, voiceover="One")])
-    tools = await runtime.production_tools(stage_actor)
+        intent = {**row.data["intent"], "storyboard_review": True, "ratio": "16:9"}
+        creation_store.patch(row, intent=intent)
+        if use_plan:
+            controller.binding = {
+                "first": True,
+                "review_plan": True,
+                "scope": limits._scope(row),
+                "intent": stage._digest(intent),
+            }
+            creation_store.patch(row, controlled_stage=controller.binding, skill={"loaded": True})
+            monkeypatch.setattr(
+                controller,
+                "run",
+                AsyncMock(return_value=(0, {"status": "ok", "script": script.model_dump()})),
+            )
+    tools = await runtime.production_tools(stage_actor, controller)
     assert [t.name for t in tools] == ["review_storyboard"]
-    result = await asyncio.wait_for(tools[0].execute("call", script), 6)
+    submission = runtime.FirstReview(plan=raw) if use_plan else script
+    result = await asyncio.wait_for(tools[0].execute("call", submission), 6)
     assert not result.is_error
     async with authorized(stage_actor) as row:
         assert len(row.data["answers"]) == 1
         assert row.data["progress"]["stage_key"] == "voice_subtitles"
         assert await runtime.read_script(row) == script.payload()
+        if use_plan:
+            assert stage._approved_plan(row, None) == raw
+            with pytest.raises(ValueError, match="approved plan"):
+                stage._approved_plan(row, raw.replace("8000", "9000"))
+        else:
+            assert "reviewed_plan" not in row.data
 
 
 async def test_review_denial_closes_execution_once(
