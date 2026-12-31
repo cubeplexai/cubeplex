@@ -259,6 +259,7 @@ async def test_execute_respond_run_chained_hitl_keeps_slot_and_avoids_post_pause
     from cubeplex.streams.hitl_resume import ClaimResumeOutcome, claim_resume
     from cubeplex.streams.run_events import create_run, get_active_run, get_run_meta
 
+    monkeypatch.setattr("cubeplex.services.creation_project._lookup", AsyncMock(return_value=None))
     redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     prefix = "test_respond_chained"
     cid, rid = "c-chained", "r-chained"
@@ -409,6 +410,7 @@ async def test_execute_respond_run_projection_error_emits_error_and_marks_errore
     from cubeplex.streams.hitl_resume import ClaimResumeOutcome, claim_resume
     from cubeplex.streams.run_events import create_run, get_active_run, get_run_meta
 
+    monkeypatch.setattr("cubeplex.services.creation_project._lookup", AsyncMock(return_value=None))
     redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     prefix = "test_respond_proj_err"
     cid, rid = "c-proj", "r-proj"
