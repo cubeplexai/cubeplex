@@ -46,10 +46,10 @@ test-e2e:
 	pnpm test:e2e
 
 test-e2e-ci:
-	PLAYWRIGHT_FORCE_TTY=1 pnpm test:e2e -- --grep-invert @real-llm
+	PLAYWRIGHT_FORCE_TTY=1 pnpm test:e2e --grep-invert @real-llm
 
 test-e2e-real-llm:
-	PLAYWRIGHT_FORCE_TTY=1 pnpm test:e2e -- --grep @real-llm
+	PLAYWRIGHT_FORCE_TTY=1 pnpm test:e2e --grep @real-llm
 
 install-browsers:
 	pnpm exec playwright install --with-deps chromium
