@@ -134,3 +134,15 @@ flowchart LR
 查询任务的 `/usage` 明细时，翻页期间固定同一修订号。尚未完整的回执可能随调用结束而更新。用量缺失时不能按零计算。回执不提供价格或扣费确认。
 
 如果固定的技能声明暂不支持新合成配音，制作过程中确认必须新增配音后，任务会停止，`failure.code` 为 `voice_unavailable`。用户无需排查服务故障或上传音频。保留已有音轨的修改仍可继续。已发生的模型调用以最终用量回执为准。
+
+### 渲染前确认分镜
+
+集成方可在首创或续改请求中设置 `creation.storyboard_review` 为 `true`。任务在 `progress.stages` 中返回四个阶段，计算进度时只统计已完成的阶段。服务端发出 `storyboard_quick_review` 分镜卡后等待 30 秒。只要原执行进程还在运行，即使关闭页面，到期也会自动继续。
+
+以下接口路径均相对于上文的创作任务地址。
+
+- 如需暂停，在倒计时结束前调用 `POST /pause-review?question_id=…&run_id=…`，两个标识都取自当前卡片。暂停后没有截止时间。
+- 如需继续或取消，向 `POST /answer-review` 提交 `question_id`、`run_id`、`answer_revision` 和 `decision`。其中 `approve` 表示继续，`deny` 表示停止本次制作。遇到 HTTP 409 时重新读取任务，核对当前决定。
+- 交付后，用交付的快照标识请求 `GET /script?snapshot_id=…`。根据 `delivery.script_data` 核对字节数和 SHA-256。私有 JSON 文件包含分镜与补查事实，原有媒体清单保持不变。
+
+受信任的集成方启用托管快搜后，执行进程在快审前最多发出 5 次请求，每次限时 12 秒。没有可验证的结果时，可以使用原报告继续制作。按每笔 `search_quick` 回执中的 `units` 统计用量，保留零值。快搜单位与模型 Token 分开统计。

@@ -150,3 +150,15 @@ Read `GET /api/v1/ws/{workspace_id}/creations/{key}` for the current state. Repl
 Read the task's `/usage` subresource with a fixed revision while paging. An incomplete receipt can change as calls finish. Never treat missing counts as zero. The receipt contains no price or payment confirmation.
 
 When the pinned skill reports that new narration is unavailable, a required narration check stops the task with `failure.code` set to `voice_unavailable`. The user does not need to troubleshoot the service or upload audio. Requests that keep an existing soundtrack can proceed. Read the final usage receipt for any model calls that already ran.
+
+### Review the storyboard before rendering
+
+An integration can set `creation.storyboard_review` to `true` on a new video or revision. The task reports four stages in `progress.stages`. Count completed stages only. The server waits for a decision on the `storyboard_quick_review` card and continues after 30 seconds even if you close the page. The original worker must still be active.
+
+Use these paths relative to the creation URL above.
+
+- To pause before the deadline, send `POST /pause-review?question_id=…&run_id=…` using both IDs from the card. A paused card has no deadline.
+- To continue or cancel, send `POST /answer-review` with `question_id`, `run_id`, `answer_revision` and `decision` set to `approve` or `deny`. Denial stops this creation. On HTTP 409, reload the task and check its current decision.
+- After delivery, use `GET /script?snapshot_id=…` with the delivered snapshot ID. Verify the byte count and SHA-256 against `delivery.script_data`. This private JSON file contains scenes and any supplemental facts. The media list stays unchanged.
+
+If a trusted integration enables delegated quick search, the worker may make up to five requests before review. Each has a 12-second limit. When no verified result is available, production can continue with the original report. Count the `units` on each `search_quick` receipt, including zero. Never add these units to the model token count.

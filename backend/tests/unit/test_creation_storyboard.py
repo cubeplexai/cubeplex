@@ -152,3 +152,231 @@ async def test_pause_storyboard_review_success_and_409_already_rendering(
         )
     assert exc_info.value.status_code == 409
     assert exc_info.value.detail["code"] == "ALREADY_RENDERING"
+
+
+def test_review_binds_the_exact_script_and_run() -> None:
+    import re
+
+    scenes = [{"title": "第一幕", "voiceover": "数值为零"}]
+    card = build_storyboard_quick_review_card(question_id="q", run_id="r", scenes=scenes)
+    assert re.fullmatch("[a-f0-9]{64}", card["answer_revision"])
+    assert card["storyboard"]["scenes"] == scenes
+    assert "数值为零" in card["prompt"]
+    other = build_storyboard_quick_review_card(question_id="q", run_id="r2", scenes=scenes)
+    assert card["answer_revision"] != other["answer_revision"]
+
+
+def _script():
+    from cubeplex.services.storyboard_runtime import Script
+
+    return Script.model_validate(
+        {
+            "scenes": [{"voiceover": "A", "source": "supplemental"}],
+            "supplemental_facts": [
+                {
+                    "metric": "m",
+                    "value": 0,
+                    "as_of_date": "2026-02-01",
+                    "source_url": "https://example.org/source",
+                }
+            ],
+        }
+    )
+
+
+def _review():
+    from cubeplex.services.storyboard_runtime import open_review
+
+    row = _fake_row("running", {"intent": {"storyboard_review": True}})
+    answer = open_review(row, "run", _script(), {"sha256": "a" * 64})
+    return row, answer
+
+
+@pytest.mark.parametrize("field", ["question_id", "answer_revision", "run_id"])
+def test_review_rejects_stale_identities(field: str) -> None:
+    from cubeplex.services.storyboard_runtime import decide, require_review
+
+    row, answer = _review()
+    with pytest.raises(HTTPException):
+        decide(row, answer.model_copy(update={field: "wrong"}))
+    with pytest.raises(ValueError):
+        require_review(row)
+    assert row.state == "waiting_input"
+
+
+def test_exact_deadline_has_one_winner() -> None:
+    from cubeplex.services.storyboard_runtime import decide, rendering
+
+    row, answer = _review()
+    deadline = datetime.fromisoformat(row.data["pending_hitl"][0]["auto_resume_at"])
+    with pytest.raises(HTTPException):
+        decide(row, answer, now=deadline)
+    with pytest.raises(HTTPException):
+        decide(row, answer, automatic=True, now=deadline - timedelta(microseconds=1))
+    receipt = decide(row, answer, automatic=True, now=deadline)
+    rev = row.revision
+    assert decide(row, answer) == receipt
+    assert row.revision == rev
+    with pytest.raises(HTTPException):
+        decide(row, answer.model_copy(update={"decision": "deny"}))
+    rendering(row)
+    assert [s["status"] for s in current_progress(row)["stages"]] == ["completed"] * 3 + ["running"]
+
+
+def test_paused_review_never_expires() -> None:
+    from cubeplex.services.storyboard_runtime import decide, require_review
+
+    row, answer = _review()
+    row.data["pending_hitl"][0]["paused"] = True
+    later = datetime.now(UTC) + timedelta(days=1)
+    with pytest.raises(HTTPException):
+        decide(row, answer, automatic=True, now=later)
+    decide(row, answer.model_copy(update={"decision": "deny"}), now=later)
+    with pytest.raises(ValueError):
+        require_review(row)
+
+
+@pytest.mark.asyncio
+async def test_script_round_trip_and_corrupt_archive(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cubeplex.services import creation_project as project
+    from cubeplex.services.storyboard_runtime import decide, read_script, script_receipt
+
+    objects = {}
+
+    class Store:
+        async def upload_file(self, key, data):
+            objects[key] = data
+
+        async def download_file(self, key):
+            return objects[key], None
+
+    monkeypatch.setattr(project, "get_objectstore_client", Store)
+    row, answer = _review()
+    row.org_id, row.workspace_id, row.user_id, row.conversation_id, row.id = "o", "w", "u", "c", "i"
+    data = _script().payload()
+    digest = await project._put(project._prefix(row) + "a/", data)
+    row.data["script_pin"] = {"sha256": digest, "archive": "a", "size": len(data)}
+    decide(row, answer)
+    assert json.loads(await read_script(row))["supplemental_facts"][0]["value"] == 0
+    pin = (await script_receipt(row, "snap", "d"))["script_data"]
+    assert (pin["snapshot_id"], pin["delivery_id"], pin["sha256"]) == ("snap", "d", digest)
+    objects[next(iter(objects))] = b"changed"
+    with pytest.raises(project.ProjectError):
+        await read_script(row)
+
+
+def test_search_is_opt_in_deduplicated_and_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cubeplex.services.creation_search import Receipt, finish, reserve
+    from cubeplex.services.creation_usage import Ledger, seal_usage
+
+    row = _fake_row(
+        "running",
+        {"intent": {"storyboard_review": True, "search_scope": {"task_id": "sv2_" + "a" * 32}}},
+    )
+    row.org_id, row.workspace_id, row.user_id, row.root_run_id, row.id = "o", "w", "u", "r", "i"
+    monkeypatch.setenv("STUDIO_SEARCH_ACTOR", "o/w/another")
+    monkeypatch.setenv("STUDIO_SEARCH_URL", "https://example.org/tools")
+    monkeypatch.setenv("STUDIO_SEARCH_TOKEN", "fixture")
+    assert reserve(row, "r", "1", "query") is None
+    monkeypatch.setenv("STUDIO_SEARCH_ACTOR", "o/w/u")
+    for i in range(5):
+        key = reserve(row, "r", str(i), "query")
+        assert key and reserve(row, "r", str(i), "other") is None
+        receipt = Receipt(
+            source="search_quick",
+            tool_name="search_tool",
+            tier="standard",
+            call_event_id=f"e{i}",
+            units=i,
+            latency_ms=5,
+            billed_externally=False,
+        )
+        finish(row, key, receipt, state="received")
+        finish(row, key, receipt, state="received")
+    assert reserve(row, "r", "6", "query") is None
+    row.state = "delivered"
+    seal_usage(row, expected_count=5, coverage_confirmed=True)
+    page = Ledger(row).snapshot()
+    assert page["complete"] and row.data["dispatch_count"] == 5
+    assert [i["units"] for i in page["items"]] == list(range(5))
+    assert all(i["call_event_id"] == i["event_id"] and not i["input_tokens"] for i in page["items"])
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("units", -1),
+        ("units", True),
+        ("billed_externally", True),
+        ("tool_name", "research"),
+        ("call_event_id", ""),
+    ],
+)
+def test_reject_invalid_receipt(field: str, value: object) -> None:
+    from cubeplex.services.creation_search import Receipt
+
+    with pytest.raises(ValueError):
+        Receipt.model_validate(
+            {
+                "source": "search_quick",
+                "tool_name": "search_tool",
+                "tier": "standard",
+                "call_event_id": "evt",
+                "units": 1,
+                "latency_ms": 12,
+                "billed_externally": False,
+                field: value,
+            }
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrong", [True, False])
+async def test_sse_search_requires_the_reserved_event(
+    monkeypatch: pytest.MonkeyPatch, wrong: bool
+) -> None:
+    import httpx
+
+    from cubeplex.services import creation_search as search
+
+    monkeypatch.setenv("STUDIO_SEARCH_TOKEN", "fixture")
+    monkeypatch.setenv("STUDIO_SEARCH_URL", "https://example.org/search")
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        event = {
+            "id": "key",
+            "jsonrpc": "2.0",
+            "result": {
+                "content": [],
+                "_meta": {
+                    search.META: {
+                        "tool_name": "search_tool",
+                        "tier": "standard",
+                        "source": "search_quick",
+                        "units": 0,
+                        "latency_ms": 10,
+                        "billed_externally": False,
+                        "call_event_id": "ct_evt_other" if wrong else "ct_evt_key",
+                    }
+                },
+            },
+        }
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text="event: message\ndata: " + json.dumps(event) + "\n\n",
+        )
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(
+        search.httpx,
+        "AsyncClient",
+        lambda **kw: client(transport=httpx.MockTransport(respond), **kw),
+    )
+    scope = {"task_id": "sv2_" + "a" * 32, "user_id": "u", "tenant_id": "t"}
+    if wrong:
+        with pytest.raises(ValueError, match="logical call"):
+            await search.request(scope, "key", "public fact")
+    else:
+        receipt, _ = await search.request(scope, "key", "public fact")
+        assert receipt.units == 0

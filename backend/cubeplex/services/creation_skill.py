@@ -522,6 +522,7 @@ class CreationSkillMiddleware(Middleware):
     def __init__(self, load: Callable[[], Awaitable[list[LoadSkillOutput]]]) -> None:
         self.load = load
         self.controller: Controller | None = None
+        self.review_required = False
         self.voice: creation_voice.VoiceGuard | None = None
         self.watching = False
         self.progress_scope: tuple[str, str | None, int | None] | None = None
@@ -554,6 +555,13 @@ class CreationSkillMiddleware(Middleware):
                 guide = _revision_guide(self.controller.binding.get("color"))
                 markers["creation_revision_guide"] = True
             outputs = [outputs[0].model_copy(update={"content": guide})]
+        if outputs and self.controller and self.review_required:
+            guide = outputs[0].content + (
+                "\nFirst resolve creative choices. Use quick_search only for missing facts if available. "
+                "Submit the exact script to review_storyboard before any production tool, including prepare. "
+                "Wait for approval. On rejection revise before resubmitting. The server archives the script."
+            )
+            outputs = [outputs[0].model_copy(update={"content": guide}), *outputs[1:]]
         history: list[Message] = []
         for index, output in enumerate(outputs):
             call_id = f"creation_skill_{index}"
@@ -633,6 +641,12 @@ class CreationSkillMiddleware(Middleware):
     ) -> BeforeToolCallResult | None:
         # Respond can resume a paused tool before the next context transform.
         loaded = await self.load()
+        if self.controller and self.review_required:
+            if not await self.controller.available(ctx.tool_call.name):
+                return BeforeToolCallResult(
+                    block=True,
+                    reason="Submit review_storyboard and wait for approval before production.",
+                )
         if self.controller and self.controller.active:
             await self.controller.before(ctx.tool_call)
         if self.voice:

@@ -43,7 +43,19 @@ def _known(item: dict[str, Any]) -> bool:
             for kind in ("read", "write")
             if item[f"input_includes_cache_{kind}"]
         )
-        and item["input_tokens"] + item["output_tokens"] > 0
+        and (
+            item["input_tokens"] + item["output_tokens"] > 0
+            if item["source"] != "search_quick"
+            else (
+                all(item[k] == 0 for k in _COUNTERS)
+                and item.get("billed_externally") is False
+                and item.get("call_event_id") == item["event_id"]
+                and item.get("tool_name") == item["model_id"]
+                and type(item.get("units")) is int
+                and item["units"] >= 0
+                and bool(item.get("tier"))
+            )
+        )
     )
 
 
@@ -131,6 +143,7 @@ class Ledger:
         input_includes_cache_write: bool = True,
         attempts_observed: bool = True,
         tool_ids: tuple[str, ...] = (),
+        search_receipt: dict[str, Any] | None = None,
     ) -> None:
         event = {
             "kind": "finish",
@@ -149,6 +162,16 @@ class Ledger:
             "attempts_observed": attempts_observed,
             "tool_ids": list(tool_ids),
         }
+        if search_receipt is not None:
+            from cubeplex.services.creation_search import Receipt
+
+            evidence = Receipt.model_validate(search_receipt)
+            if evidence.call_event_id != event_id or not any(
+                e["kind"] == "start" and e["call_id"] == call_id and e["source"] == "search_quick"
+                for e in self.events
+            ):
+                raise ValueError("Unbound search receipt")
+            event.update(evidence.model_dump())
         alias_key = f"{provider}:{event_id}"
         if self.aliases.get(alias_key, call_id) != call_id:
             self._conflict(event)

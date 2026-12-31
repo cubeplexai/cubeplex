@@ -421,10 +421,21 @@ class Controller:
                 },
             )
 
+    async def available(self, name: str) -> bool:
+        from cubeplex.db.engine import async_session_maker
+
+        if name in {"review_storyboard", "quick_search", "ask_user", "read_file", "view_images"}:
+            return True
+        async with async_session_maker() as session:
+            row = await delivery._authorized(session, self.actor)
+            return bool(row.data.get("approved_script"))
+
     def visible(self, name: str) -> bool:
         if not self.active:
             return name != "run_creation_stage"
         return (not self.first and name == "view_images") or name in (
+            "review_storyboard",
+            "quick_search",
             "run_creation_stage",
             "save_artifact",
             "declare_creation_delivery",
@@ -435,6 +446,8 @@ class Controller:
         from cubeplex.db.engine import async_session_maker
 
         if (not self.first and call.name == "view_images") or call.name in (
+            "review_storyboard",
+            "quick_search",
             "run_creation_stage",
             "declare_creation_delivery",
             "ask_user",
@@ -478,6 +491,11 @@ class Controller:
         async with async_session_maker.begin() as session:
             row = await delivery._authorized(session, self.actor, lock=True)
             self.check(row)
+            from cubeplex.services.storyboard_runtime import rendering, require_review
+
+            require_review(row)
+            if step == 2:
+                rendering(row)
             prev = limits._checks(row)
             attempt.boundary = _Boundary.PREPARE
             if limits.fingerprint(self.actor.run_id, call_id) in limits.stage_faults(row):

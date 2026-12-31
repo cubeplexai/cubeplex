@@ -9,7 +9,7 @@ from cubeplex.services.creation_retention import digest, plan, subject
 from tests.unit.test_creation_retention import POLICY, case
 
 
-def archive(monkeypatch):
+def archive(monkeypatch, script=None):
     c, v, b, reg, _, receipt = case()
     delivery = c.data["delivery"]
     raw = {
@@ -33,9 +33,25 @@ def archive(monkeypatch):
         "project_pin": pin,
         "entry": "demo/index.html",
     }
+    if script is not None:
+        doc["script"] = {
+            "archive": doc["archive"],
+            "size": len(script),
+            "sha256": project._digest(script),
+        }
+        c.data.update(approved_script=doc["script"], script_pin=doc["script"])
+        c.data["intent"]["storyboard_review"] = True
     version = "snap-" + project._digest(project._encode(doc))
     delivery.update(snapshot_id=version, project_pin=pin)
     objects = {project._digest(body): body for body in raw.values()}
+    if script is not None:
+        delivery["script_data"] = {
+            "delivery_id": delivery["id"],
+            "snapshot_id": version,
+            "size": len(script),
+            "sha256": project._digest(script),
+        }
+        objects[project._digest(script)] = script
     objects[version[5:]] = project._encode(doc)
 
     async def read(prefix, key):
@@ -93,5 +109,15 @@ async def test_corrupt_or_incomplete(monkeypatch):
         await rebuild.reconstruct(c, reg.identity)
     objects[project._digest(b"demo")] = b"demo"
     monkeypatch.setattr(rebuild, "_inspect", AsyncMock(return_value={}))
+    with pytest.raises(ValueError):
+        await rebuild.reconstruct(c, reg.identity)
+
+
+@pytest.mark.asyncio
+async def test_review_archive_is_part_of_restore_proof(monkeypatch):
+    data = b'{"scenes":[{"voiceover":"A"}],"supplemental_facts":[]}'
+    c, _, _, reg, _, objects = archive(monkeypatch, data)
+    await rebuild.reconstruct(c, reg.identity)
+    objects[project._digest(data)] = data.replace(b"A", b"B")
     with pytest.raises(ValueError):
         await rebuild.reconstruct(c, reg.identity)

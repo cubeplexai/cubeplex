@@ -125,6 +125,26 @@ async def reconstruct(row: Creation, owner: str) -> Proof:
         and doc.get("parent") == project._base(row)
         and re.fullmatch("[0-9a-f]{32}", doc["archive"])
     )
+    if (
+        doc.get("script")
+        or delivery.get("script_data")
+        or row.data.get("intent", {}).get("storyboard_review")
+    ):
+        from cubeplex.services.storyboard_runtime import read_script
+
+        script = doc.get("script")
+        receipt = delivery.get("script_data")
+        check(
+            isinstance(script, dict)
+            and isinstance(receipt, dict)
+            and row.data.get("intent", {}).get("storyboard_review")
+            and script == row.data.get("approved_script") == row.data.get("script_pin")
+            and receipt.get("snapshot_id") == version
+            and receipt.get("delivery_id") == delivery["id"]
+            and receipt.get("size") == script.get("size")
+            and receipt.get("sha256") == script.get("sha256")
+        )
+        check(project._digest(await read_script(row)) == script["sha256"])
     files = doc["files"]
     parts = doc["parts"]
     check(files and files.keys() == parts.keys())

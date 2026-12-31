@@ -333,3 +333,221 @@ async def test_cancel_before_dispatch_is_sealed_once(
     assert page["revision"] == 2 and page["watermark"] == page["count"] == 0
     assert page["items"] == [] and page["totals_by_model"] == {}
     assert status == {**old, "usage": status["usage"], "revision": old["revision"] + 1}
+
+
+@pytest.mark.parametrize("pause_first", [True, False])
+async def test_review_pause_and_deadline_serialize(
+    stage_actor: delivery.DeliveryActor,
+    pause_first: bool,
+) -> None:
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from cubeplex.db.engine import async_session_maker
+    from cubeplex.services.creation_controls import pause_storyboard_review
+    from cubeplex.services.storyboard_runtime import Scene, Script, decide, open_review
+
+    actor = stage_actor
+    ctx = SimpleNamespace(
+        org_id=actor.org_id, workspace_id=actor.workspace_id, user=SimpleNamespace(id=actor.user_id)
+    )
+    async with authorized(actor) as row:
+        creation_store.patch(row, intent={**row.data["intent"], "storyboard_review": True})
+        answer = open_review(
+            row, actor.run_id, Script(scenes=[Scene(voiceover="One")]), {"sha256": "f" * 64}
+        )
+        deadline = datetime.fromisoformat(row.data["pending_hitl"][0]["auto_resume_at"])
+        key = row.key
+    acquired = asyncio.Event()
+    attempted = asyncio.Event()
+
+    async def contender(pause: bool) -> bool:
+        try:
+            async with async_session_maker.begin() as session:
+                if pause == pause_first:
+                    await creation_store.lookup(session, ctx, key, lock=True)
+                    acquired.set()
+                    await attempted.wait()
+                else:
+                    await acquired.wait()
+                    attempted.set()
+                if pause:
+                    await pause_storyboard_review(
+                        session,
+                        ctx,
+                        key,
+                        question_id=answer.question_id,
+                        run_id=actor.run_id,
+                        now=deadline - timedelta(milliseconds=1),
+                    )
+                else:
+                    locked = await creation_store.lookup(session, ctx, key, lock=True)
+                    decide(locked, answer, automatic=True, now=deadline)
+                return True
+        except HTTPException as exc:
+            assert exc.status_code == 409
+            return False
+
+    winners = await asyncio.wait_for(asyncio.gather(contender(True), contender(False)), 10)
+    assert winners == [pause_first, not pause_first]
+    async with async_session_maker.begin() as session:
+        current = await creation_store.lookup(session, ctx, key, lock=True)
+        if pause_first:
+            assert current.state == "waiting_input" and current.data["pending_hitl"][0]["paused"]
+            decide(current, answer, now=deadline + timedelta(hours=1))
+        assert current.state == "running"
+        assert len(current.data["answers"]) == 1
+        assert current.data["answers"][answer.question_id]["automatic"] is not pause_first
+
+
+async def test_review_worker_continues_without_status_reader(
+    stage_actor: delivery.DeliveryActor,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cubeplex.services import creation_project as project
+    from cubeplex.services import storyboard_runtime as runtime
+    from cubeplex.services.creation_controls import build_storyboard_quick_review_card
+
+    class Store:
+        data: dict[str, bytes] = {}
+
+        async def upload_file(self, key: str, data: bytes) -> None:
+            self.data[key] = data
+
+        async def download_file(self, key: str) -> tuple[bytes, None]:
+            return self.data[key], None
+
+    monkeypatch.setattr(project, "get_objectstore_client", Store)
+    monkeypatch.setattr(
+        runtime,
+        "build_storyboard_quick_review_card",
+        lambda **kw: build_storyboard_quick_review_card(**kw, ttl_seconds=1),
+    )
+    async with authorized(stage_actor) as row:
+        creation_store.patch(row, intent={**row.data["intent"], "storyboard_review": True})
+    script = runtime.Script(scenes=[runtime.Scene(voiceover="One")])
+    tools = await runtime.production_tools(stage_actor)
+    assert [t.name for t in tools] == ["review_storyboard"]
+    result = await asyncio.wait_for(tools[0].execute("call", script), 6)
+    assert not result.is_error
+    async with authorized(stage_actor) as row:
+        assert len(row.data["answers"]) == 1
+        assert row.data["progress"]["stage_key"] == "voice_subtitles"
+        assert await runtime.read_script(row) == script.payload()
+
+
+async def test_review_denial_closes_execution_once(
+    stage_actor: delivery.DeliveryActor,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from cubeplex.api.routes.v1.creations import creation_answer_review
+    from cubeplex.db.engine import async_session_maker
+    from cubeplex.services import execution_signals
+    from cubeplex.services.storyboard_runtime import Scene, Script, open_review
+
+    signal = AsyncMock()
+    monkeypatch.setattr(execution_signals, "signal_stopped_runs", signal)
+    actor = stage_actor
+    ctx = SimpleNamespace(
+        org_id=actor.org_id, workspace_id=actor.workspace_id, user=SimpleNamespace(id=actor.user_id)
+    )
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(run_manager=object())))
+    async with authorized(actor) as row:
+        creation_store.patch(row, intent={**row.data["intent"], "storyboard_review": True})
+        answer = open_review(
+            row, actor.run_id, Script(scenes=[Scene(voiceover="One")]), {"sha256": "f" * 64}
+        )
+        key = row.key
+    deny = answer.model_copy(update={"decision": "deny"})
+    for _ in range(2):
+        async with async_session_maker() as session:
+            result = await creation_answer_review(key, deny, request, session, ctx)
+            assert result["decision"] == "deny"
+    signal.assert_awaited_once()
+    async with async_session_maker() as session:
+        row = await creation_store.lookup(session, ctx, key)
+        assert row.state in {"stopping", "cancelled"}
+        assert not row.data["pending_hitl"] and not row.data["approved_script"]
+        assert row.data["cancel"]["usage_sequence"] == 0
+
+
+async def test_delegated_search_reserved_once_across_workers(
+    stage_actor: delivery.DeliveryActor,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    import httpx
+
+    from cubeplex.services import creation_search as search
+
+    actor = stage_actor
+    scope = {"task_id": "sv2_" + "1" * 32, "tenant_id": "t", "user_id": "u"}
+    monkeypatch.setenv("STUDIO_SEARCH_URL", "https://example.org/search")
+    monkeypatch.setenv(
+        "STUDIO_SEARCH_ACTOR", f"{actor.org_id}/{actor.workspace_id}/{actor.user_id}"
+    )
+    monkeypatch.setenv("STUDIO_SEARCH_TOKEN", "fixture")
+    async with authorized(actor) as row:
+        creation_store.patch(
+            row, intent={**row.data["intent"], "storyboard_review": True, "search_scope": scope}
+        )
+    dispatched = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        assert body["params"] == {
+            "name": "search_tool",
+            "arguments": {"search_list": ["public fact"], "num": 10},
+        }
+        assert request.headers["X-Studio-Task-Id"] == scope["task_id"]
+        assert request.headers["X-Studio-Attempt-Id"] == body["id"]
+        assert request.headers["X-Studio-Call-Id"] == body["id"]
+        dispatched.append(body["id"])
+        if len(dispatched) == 2:
+            raise httpx.ReadTimeout("interrupted")
+        return httpx.Response(
+            200,
+            json={
+                "id": body["id"],
+                "jsonrpc": "2.0",
+                "result": {
+                    "content": [{"type": "text", "text": "fact"}],
+                    "_meta": {
+                        search.META: {
+                            "tool_name": "search_tool",
+                            "tier": "standard",
+                            "source": "search_quick",
+                            "call_event_id": "ct_evt_" + body["id"],
+                            "units": 3,
+                            "latency_ms": 10,
+                            "billed_externally": False,
+                        }
+                    },
+                },
+            },
+        )
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(
+        search.httpx,
+        "AsyncClient",
+        lambda **kw: client(transport=httpx.MockTransport(respond), **kw),
+    )
+    results = await asyncio.gather(
+        *(search.dispatch(actor, "same", "public fact") for _ in range(4))
+    )
+    assert len(dispatched) == 1 and results.count(search.FALLBACK) == 3
+    for _ in range(2):
+        assert await search.dispatch(actor, "timeout", "public fact") == search.FALLBACK
+    assert len(dispatched) == 2
+    async with authorized(actor) as row:
+        items = creation_usage.Ledger(row).snapshot()["items"]
+        assert len(items) == 1 and items[0]["units"] == 3
+        assert row.data["dispatch_count"] == 1
+        assert row.data["search_attempts"][dispatched[1]]["state"] == "unavailable"

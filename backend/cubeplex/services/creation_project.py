@@ -633,6 +633,11 @@ async def snapshot_project(
         payload = _encode(
             {
                 "archive": archive,
+                **(
+                    {"script": row.data["approved_script"]}
+                    if row.data.get("approved_script")
+                    else {}
+                ),
                 "project_pin": project_pin,
                 "source_id": row.id,
                 "conversation_id": row.conversation_id,

@@ -49,6 +49,10 @@ async def refresh_controls(
     if not snapshot.root_run_id or snapshot.state not in ("running", "waiting_input"):
         return
 
+    # In-process review is not an ask_user checkpoint. Never clear its fence
+    # while polling the ordinary conversation channel.
+    if any(c.get("kind") == STORYBOARD_REVIEW_KIND for c in snapshot.data.get("pending_hitl", [])):
+        return
     revision = snapshot.revision
     await session.commit()
     async with shared_checkpointer() as cp:
@@ -195,6 +199,22 @@ async def refresh_activity(
             col(BackgroundTaskEvent.state).in_(("pending", "claimed")),
         )
     )
+    # A lost worker cannot continue in a different admission. Release only
+    # a definitively finished review so reconciliation can record failure.
+    if row.state == "waiting_input":
+        for card in row.data.get("pending_hitl", []):
+            if card["kind"] != STORYBOARD_REVIEW_KIND or card["run_id"] in runs:
+                continue
+            finished = await session.scalar(
+                select(col(Run.run_finished_at)).where(
+                    col(Run.conversation_id) == conversation_id,
+                    col(Run.execution_generation) == row.generation,
+                    col(Run.run_id) == card["run_id"],
+                )
+            )
+            if finished is not None:
+                row.state = "running"
+                patch(row, pending_hitl=[])
     progress = {"active_runs": runs, "pending_background": tasks, "pending_notices": notices}
     if any(row.data.get(k) != v for k, v in progress.items()):
         patch(row, **progress)
@@ -337,7 +357,9 @@ async def refresh_usage(session: AsyncSession, ctx: RequestContext, key: str) ->
         covered = not runs and not calls and not expected and row.state in ("failed", "cancelled")
     else:
         admitted = {run.run_id for run in runs}
-        observed = {call["run_id"] for call in calls if call["source"] != "subagent"}
+        observed = {
+            call["run_id"] for call in calls if call["source"] not in {"subagent", "search_quick"}
+        }
         covered = (
             row.root_run_id in admitted
             and admitted == observed
@@ -357,6 +379,11 @@ async def refresh_usage(session: AsyncSession, ctx: RequestContext, key: str) ->
             drained = status is not None and not status.cleanup_pending
     if not covered and not calls and not expected:
         covered = (drained and _empty_cancel_usage(row)) or _confirmed_pre_model_failure(row, runs)
+    if any(
+        a["state"] in {"reserved", "unconfirmed"}
+        for a in row.data.get("search_attempts", {}).values()
+    ):
+        covered = False
     revision = row.revision
     seal_usage(
         row,
@@ -400,6 +427,7 @@ def build_storyboard_quick_review_card(
     scenes: list[dict[str, Any]],
     now: datetime | None = None,
     ttl_seconds: int = STORYBOARD_REVIEW_TTL_SECONDS,
+    script_digest: str | None = None,
 ) -> dict[str, Any]:
     """Build a 30s server-side auto-resuming storyboard quick-review pending_hitl card."""
     from datetime import timedelta
@@ -416,6 +444,20 @@ def build_storyboard_quick_review_card(
         "expires_at": auto_resume_at,
         "paused": False,
         "scenes": list(scenes),
+        "storyboard": {"scenes": list(scenes)},
+        "prompt": "\n".join(
+            f"{i}. {scene.get('voiceover') or scene.get('title') or ''}"
+            for i, scene in enumerate(scenes, 1)
+        ),
+        "answer_revision": answer_digest(
+            STORYBOARD_REVIEW_KIND,
+            {
+                "question_id": question_id,
+                "run_id": run_id,
+                "scenes": scenes,
+                "script": script_digest,
+            },
+        ),
     }
 
 

@@ -5501,6 +5501,11 @@ class RunManager:
                     controller = Controller(actor, sandbox, first=not revising)
                     creation_guard.controller = controller
                     all_tools.append(controller.tool())
+                    from cubeplex.services.storyboard_runtime import production_tools
+
+                    extra_tools = await production_tools(actor)
+                    creation_guard.review_required = bool(extra_tools)
+                    all_tools.extend(extra_tools)
 
         logger.info(
             "cubeloop middleware stack: {} layers, {} total tools",

@@ -518,7 +518,7 @@ class DeliveryActor:
 
 
 async def _authorized(
-    session: AsyncSession, actor: DeliveryActor, *, lock: bool = False
+    session: AsyncSession, actor: DeliveryActor, *, lock: bool = False, review_id: str | None = None
 ) -> Creation:
     from cubeplex.services.conversation_execution import ConversationExecutionService
     from cubeplex.services.creation_store import by_conversation
@@ -532,7 +532,21 @@ async def _authorized(
     if (
         not row
         or not actor.owns(row)
-        or not can_publish(row, row.revision)
+        or not (
+            can_publish(row, row.revision)
+            if review_id is None
+            else (
+                row.state == "waiting_input"
+                and not row.data.get("cancel")
+                and not row.data.get("cleanup_pending")
+                and any(
+                    card.get("question_id") == review_id
+                    and card.get("run_id") == actor.run_id
+                    and card.get("kind") == "storyboard_quick_review"
+                    for card in row.data.get("pending_hitl", [])
+                )
+            )
+        )
         or not run
         or run.run_id != actor.run_id
         or run.actor_user_id != actor.user_id
@@ -563,6 +577,9 @@ async def preflight_save(actor: DeliveryActor, sandbox: Sandbox, path: str, call
         return
     async with async_session_maker() as session:
         row = await _authorized(session, actor)
+        from cubeplex.services.storyboard_runtime import require_review
+
+        require_review(row)
         if not creation_brief.current(row) or rejections.controlled(
             row.data.get("controlled_stage")
         ):
@@ -634,6 +651,13 @@ async def record_saved_file(
             "run_id": actor.run_id,
             "admission": actor.admission_id,
         }
+        if (
+            row.data.get("intent", {}).get("storyboard_review")
+            and PurePosixPath(name).suffix.lower() in _MIME["main"]
+        ):
+            from cubeplex.services.storyboard_runtime import rendering
+
+            rendering(row)
         patch(row, saved_files=saves)
 
 
@@ -701,7 +725,9 @@ async def declare_delivery(
         if attempt is not None:
             attempt["observed"] = rejections.observe(row, actor.run_id, attempt["call_id"])
         from cubeplex.services.creation_stage import require_finish
+        from cubeplex.services.storyboard_runtime import require_review
 
+        require_review(row)
         require_finish(row)
         intent = row.data["intent"]
         request.require(intent["required_roles"])
@@ -986,6 +1012,8 @@ async def _prepare(row: Creation) -> dict[str, Any]:
         project_pin=candidate.get("project_pin"),
         main=next(f for f in candidate["files"] if f["role"] == "main"),
     )
+    from cubeplex.services.storyboard_runtime import script_receipt
+
     if not isinstance(snapshot_id, str) or not snapshot_id.strip():
         raise ValueError("Snapshot not confirmed")
     if await _inspect_files(request, paths) != candidate["files"]:
@@ -994,6 +1022,7 @@ async def _prepare(row: Creation) -> dict[str, Any]:
         "id": candidate["id"],
         "files": candidate["files"],
         "snapshot_id": snapshot_id,
+        **await script_receipt(row, snapshot_id, candidate["id"]),
         "project_pin": candidate["project_pin"],
         "checks": "passed",
     }
@@ -1092,6 +1121,17 @@ async def reconcile_creation(conversation_id: str) -> None:
             except ValueError:
                 delivery = None
                 outcome = "delivery_invalid"
+        if current.data.get("intent", {}).get("storyboard_review"):
+            from cubeplex.services.storyboard_progress import record_stage_progress
+            from cubeplex.services.storyboard_runtime import rendering
+
+            if delivery:
+                rendering(current)
+            record_stage_progress(
+                current,
+                stage_key=current.data["progress"]["stage_key"],
+                status="completed" if delivery else "failed",
+            )
         if delivery:
             current.state = "delivered"
             patch(current, delivery=delivery, snapshot_lease=None)

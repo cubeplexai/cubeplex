@@ -2,7 +2,7 @@
 
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from cubeplex.auth.context import RequestContext
@@ -18,6 +18,7 @@ from cubeplex.services.creation_controls import (
 from cubeplex.services.creation_store import TERMINAL, lookup
 from cubeplex.services.creation_usage import usage_page, usage_summary
 from cubeplex.services.storyboard_progress import current_progress
+from cubeplex.services.storyboard_runtime import Answer, decide, read_script
 
 router = APIRouter(prefix="/ws/{workspace_id}/creations", tags=["creations"])
 
@@ -115,3 +116,95 @@ async def creation_usage(
         return usage_page(row, revision=revision, cursor=cursor, limit=limit)
     except ValueError as exc:
         raise HTTPException(409, "Invalid creation usage revision or cursor") from exc
+
+
+@router.post("/{key}/answer-review")
+async def creation_answer_review(
+    key: str,
+    answer: Answer,
+    request: Request,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    ctx: Annotated[RequestContext, Depends(require_member)],
+) -> dict[str, Any]:
+    from datetime import UTC, datetime
+
+    from cubeplex.services.conversation_execution import (
+        ConversationExecutionService,
+        ExecutionConflictError,
+    )
+    from cubeplex.services.creation_store import record_stop
+    from cubeplex.services.execution_signals import signal_stopped_runs
+
+    stopped = None
+    if answer.decision == "deny":
+        # Take conversation/admission locks before the creation lock, just
+        # like stop-all. A stale card rolls back the entire close transaction.
+        snapshot = await lookup(session, ctx, key)
+        if answer.question_id in snapshot.data.get("answers", {}):
+            return decide(snapshot, answer)
+        generation = snapshot.generation or 0
+        now = datetime.now(UTC)
+        try:
+            stopped = await ConversationExecutionService(
+                session, org_id=ctx.org_id, workspace_id=ctx.workspace_id
+            ).close_generation(
+                conversation_id=snapshot.conversation_id,
+                actor_user_id=ctx.user.id,
+                execution_generation=generation,
+                now=now,
+            )
+        except (LookupError, ExecutionConflictError) as exc:
+            raise HTTPException(409, "Review changed") from exc
+    row = await lookup(session, ctx, key, lock=True)
+    receipt = decide(row, answer)
+    if stopped:
+        await session.flush()
+        await record_stop(
+            session,
+            ctx,
+            row.conversation_id,
+            key=key,
+            generation=generation,
+            pending=stopped.cleanup_pending,
+            now=now,
+        )
+    await session.commit()
+    if stopped:
+        await signal_stopped_runs(
+            request.app.state.run_manager,
+            conversation_id=row.conversation_id,
+            run_ids=stopped.run_ids,
+            user_id=ctx.user.id,
+            org_id=ctx.org_id,
+            workspace_id=ctx.workspace_id,
+        )
+    return receipt
+
+
+@router.get("/{key}/script")
+async def creation_script(
+    key: str,
+    snapshot_id: Annotated[str, Query(min_length=1, max_length=160)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    ctx: Annotated[RequestContext, Depends(require_member)],
+) -> Response:
+    row = await lookup(session, ctx, key)
+    delivery = row.data.get("delivery") or {}
+    pin = delivery.get("script_data") or {}
+    if (
+        row.state != "delivered"
+        or delivery.get("snapshot_id") != snapshot_id
+        or pin.get("snapshot_id") != snapshot_id
+        or pin.get("delivery_id") != delivery.get("id")
+        or pin.get("sha256") != (row.data.get("approved_script") or {}).get("sha256")
+    ):
+        raise HTTPException(404, "Script not found")
+    data = await read_script(row)
+    return Response(
+        content=data,
+        media_type="application/json",
+        headers={
+            "Cache-Control": "private, no-store",
+            "Content-Disposition": 'attachment; filename="script_data.json"',
+        },
+    )

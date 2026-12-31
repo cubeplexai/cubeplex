@@ -30,6 +30,14 @@ if TYPE_CHECKING:
 Identifier = Annotated[str, Field(min_length=1, max_length=200, pattern=r"^[A-Za-z0-9_-]+$")]
 
 
+class SearchScope(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    task_id: str = Field(pattern=r"^sv2_[0-9a-f]{32}$")
+    tenant_id: Identifier
+    user_id: Identifier
+
+
 class CreationIntent(BaseModel):
     """The caller can select only the versioned video contract, not arbitrary skills."""
 
@@ -42,6 +50,9 @@ class CreationIntent(BaseModel):
     skill: Literal["finance-report-video"]
     base_snapshot_id: Identifier | None = None
     required_roles: list[Literal["main", "cover", "subtitles"]] = Field(min_length=1, max_length=3)
+
+    storyboard_review: bool | None = Field(default=None, exclude_if=lambda x: x is None)
+    search_scope: SearchScope | None = Field(default=None, exclude_if=lambda x: x is None)
 
     # Keep the original v1 digest unchanged when no constraints were supplied.
     ratio: str | None = Field(
@@ -57,6 +68,8 @@ class CreationIntent(BaseModel):
 
     @model_validator(mode="after")
     def validate_roles(self) -> Self:
+        if self.search_scope and not self.storyboard_review:
+            raise ValueError("Search requires a reviewed creation")
         if "main" not in self.required_roles or len(set(self.required_roles)) != len(
             self.required_roles
         ):
@@ -253,6 +266,10 @@ def bind_root(row: Creation, admission: ConversationExecutionAdmission) -> None:
     row.generation = admission.execution_generation
     row.state = "running"
     patch(row, admission_id=admission.id)
+    if row.data.get("intent", {}).get("storyboard_review"):
+        from cubeplex.services.storyboard_progress import record_stage_progress
+
+        record_stage_progress(row, stage_key="script_data")
 
 
 async def require_continuation(
