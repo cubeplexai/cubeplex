@@ -155,6 +155,8 @@ When the pinned skill reports that new narration is unavailable, a required narr
 
 An integration can set `creation.storyboard_review` to `true` on a new video or revision. The task reports four stages in `progress.stages`. Use `stage_key` to identify the current stage. Count completed stages only. A scene contains its title, estimated duration in seconds, voiceover and any key numbers. The server waits for a decision on the `storyboard_quick_review` card and continues after 30 seconds even if you close the page. The original worker must still be active.
 
+For a single chart with plan review enabled, the card is compiled from the same validated plan as the video. Check the labels, values, unit and source before approval. The video uses that exact plan. A conflicting second plan stops preparation.
+
 When the selected version has an archived script, a controlled color change keeps its scenes, narration, numbers and sources. Other visual-only edits can also reuse that script. Each revision still gets a new review and a separate script archive. A missing or corrupt script blocks reuse.
 
 Use these paths relative to the creation URL above.

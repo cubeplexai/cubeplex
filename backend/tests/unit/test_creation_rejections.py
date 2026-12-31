@@ -567,7 +567,7 @@ async def test_connected_replay_after_success_and_project_write(monkeypatch):
     assert ctrl.visible("ask_user")
 
 
-async def first_controller(monkeypatch, *, eligible=True, **overrides):
+async def first_controller(monkeypatch, *, eligible=True, review_plan=False, **overrides):
     import hashlib
 
     from cubeplex.services import creation_project as project
@@ -594,7 +594,12 @@ async def first_controller(monkeypatch, *, eligible=True, **overrides):
     guest = NS(download=AsyncMock(side_effect=lambda paths: [(p, files[p]) for p in paths]))
     digests = {p: hashlib.sha256(data).digest() for p, data in files.items()}
     ctrl = stage.Controller(NS(run_id="root"), guest, first=True)
-    probe = AsyncMock(return_value=(0, {"stage": "probe", "status": "ok", "eligible": eligible}))
+    probe = AsyncMock(
+        return_value=(
+            0,
+            {"stage": "probe", "status": "ok", "eligible": eligible, "review_plan": review_plan},
+        )
+    )
     monkeypatch.setattr(ctrl, "run", probe)
     await ctrl.bind("/pkg", digests)
     return row, ctrl, probe, digests

@@ -368,12 +368,31 @@ async def test_revision_mode_is_bound_only_to_restored_projects(
             assert chain.index(compactors[0]) < chain.index(modes[0])
 
 
+@pytest.mark.parametrize("review", [False, True])
 @pytest.mark.parametrize("mode", ["create", "revise"])
 async def test_controlled_tool_registered_per_creation_mode(
-    monkeypatch: pytest.MonkeyPatch, mode: str
+    monkeypatch: pytest.MonkeyPatch, mode: str, review: bool
 ) -> None:
+    from cubeplex.models import Creation
     from cubeplex.services.conversation_execution import RunExecutionBinding
     from cubeplex.services.creation_skill import CreationSkillMiddleware
+    from cubeplex.services.storyboard_runtime import FirstReview, RevisionReview
+
+    row = Creation(
+        conversation_id=_CONV_ID,
+        org_id="o1",
+        workspace_id="w1",
+        user_id="u1",
+        key="creation",
+        state="running",
+        data={
+            "intent": {"storyboard_review": review},
+            "project": {"base_script": {"archive": "a" * 32}} if mode == "revise" else {},
+        },
+    )
+    monkeypatch.setattr(
+        "cubeplex.services.storyboard_runtime.by_conversation", AsyncMock(return_value=row)
+    )
 
     monkeypatch.setattr(
         "cubeplex.services.creation_delivery.delivery_tool",
@@ -391,3 +410,8 @@ async def test_controlled_tool_registered_per_creation_mode(
     (guard,) = [m for m in chain if isinstance(m, CreationSkillMiddleware)]
     assert guard.controller and guard.controller.first == (mode == "create")
     assert sum(t.name == "run_creation_stage" for t in tools) == 1
+    assert guard.review_required is review
+    reviews = [t.parameters for t in tools if t.name == "review_storyboard"]
+    expected = RevisionReview if mode == "revise" else FirstReview
+    assert reviews == ([expected] if review else [])
+    assert all(t.name != "quick_search" for t in tools)

@@ -5503,7 +5503,7 @@ class RunManager:
                     all_tools.append(controller.tool())
                     from cubeplex.services.storyboard_runtime import production_tools
 
-                    extra_tools = await production_tools(actor)
+                    extra_tools = await production_tools(actor, controller)
                     creation_guard.review_required = bool(extra_tools)
                     all_tools.extend(extra_tools)
 

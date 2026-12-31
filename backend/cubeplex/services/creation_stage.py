@@ -9,6 +9,7 @@ import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from enum import Enum
 from pathlib import PurePosixPath
 from typing import Any, Literal
@@ -38,6 +39,7 @@ class _Boundary(Enum):
         "Use a JSON plan for prepare",
         "Use a JSON plan matching the requested ratio and duration",
         "Unexpected creation plan",
+        "The chart and approved storyboard disagree. Stop production.",
         "Use the requested color",
         "Stage already passed",
         "Request already rejected",
@@ -109,7 +111,7 @@ for path, expected in ((script,digest),('/workspace/.creation-request.txt',reque
     p=pathlib.Path(path)
     if p.resolve()!=p or hashlib.sha256(p.read_bytes()).hexdigest()!=expected:
         raise ValueError()
-if mode=='first' and args[0]=='probe':
+if mode=='first' and args[0] in ('probe', 'preview'):
     cwd=root
 else:
     if mode=='first' and args[0]=='prepare':
@@ -167,6 +169,56 @@ def _check_plan(raw: str, intent: dict[str, Any]) -> None:
             raise ValueError
     except (KeyError, ValueError, TypeError, RecursionError) as exc:
         raise ValueError("Use a JSON plan matching the requested ratio and duration") from exc
+
+
+def _check_reviewed_chart(raw: str, approved: bytes) -> None:
+    """Validate the reviewed subset on a controlled first chart, before calling the renderer."""
+    from cubeplex.services.storyboard_runtime import Script
+
+    script = Script.model_validate_json(approved)
+    numbers = [number for scene in script.scenes for number in scene.core_numbers]
+    if not numbers:
+        return
+
+    error = "The chart and approved storyboard disagree. Stop production."
+    plan = json.loads(raw)
+    values, unit = plan.get("display"), plan.get("unit")
+    if (
+        not isinstance(values, list)
+        or not values
+        or not isinstance(unit, str)
+        or not all(isinstance(v, str) and v for v in values)
+    ):
+        raise ValueError(error)
+    try:
+        numeric = {Decimal(v) for v in values}
+        if not all(value.is_finite() for value in numeric):
+            raise ValueError(error)
+    except InvalidOperation as exc:
+        raise ValueError(error) from exc
+    for number in numbers:
+        if isinstance(number, str):
+            # An explicitly formatted display value must preserve the printed precision.
+            text = number.strip()
+            if text in values or (
+                unit and text.endswith(unit) and text.removesuffix(unit).strip() in values
+            ):
+                continue
+        elif Decimal(str(number)) in numeric:
+            continue
+        raise ValueError(error)
+
+
+def _approved_plan(row: Any, requested: str | None) -> str:
+    snapshot = row.data.get("reviewed_plan") or {}
+    raw = snapshot.get("raw")
+    if (
+        not isinstance(raw, str)
+        or (requested is not None and requested != raw)
+        or snapshot.get("digest") != _digest([row.data["approved_script"], raw])
+    ):
+        raise ValueError("Use the approved plan")
+    return raw
 
 
 def _digest(value: Any) -> str:
@@ -292,9 +344,13 @@ class Controller:
                     ):
                         raise ValueError("Indeterminate first creation eligibility")
                     eligible = result["eligible"]
+                    capabilities = result
                 else:
                     eligible = saved["first"]
+                    capabilities = saved
                 self.binding["first"] = eligible
+                if eligible and capabilities.get("review_plan") is True:
+                    self.binding["review_plan"] = True
                 if eligible:
                     guide = f"{root}/{FIRST_GUIDE}"
                     [(name, raw)] = await self.sandbox.download([guide])
@@ -334,6 +390,16 @@ class Controller:
                 if "controlled_stage" not in current.data:
                     patch(current, controlled_stage=self.binding)
             self.ready = True
+
+    async def preview(self, raw: str, row: Any) -> dict[str, Any]:
+        self.check(row)
+        if not self.first or not self.binding.get("review_plan"):
+            raise ValueError("Plan review unavailable")
+        _check_plan(raw, row.data["intent"])
+        code, result = await self.run("preview", "--plan", raw)
+        if code or result.get("status") != "ok" or not isinstance(result.get("script"), dict):
+            raise ValueError("Invalid review plan")
+        return result["script"]
 
     async def images(self, paths: Any, prepare: bool) -> list[ImageContent]:
         from cubeplex.services.attachments import resize_to_long_edge
@@ -482,18 +548,40 @@ class Controller:
         if signal and signal.is_set():
             raise asyncio.CancelledError
         step = STEPS.index(args.stage) + 1
-        async with async_session_maker() as session:
-            self.check(await delivery._authorized(session, self.actor))
+        from cubeplex.services.storyboard_runtime import read_script, rendering, require_review
+
         empty = self.first and step == 1
+        async with async_session_maker() as session:
+            initial = await delivery._authorized(session, self.actor)
+            self.check(initial)
+        reviewed = None
+        plan = args.plan
+        if empty and initial.data["intent"].get("storyboard_review"):
+            # Do object I/O without a DB connection. Recheck the pin after taking the lock.
+            require_review(initial)
+            reviewed = dict(initial.data["approved_script"])
+            attempt.boundary = _Boundary.PREPARE
+            if self.binding.get("review_plan"):
+                plan = _approved_plan(initial, plan)
+            else:
+                # Older skills do not support a preview. Check their numeric claims.
+                approved = await read_script(initial)
+                if not plan:
+                    raise ValueError("Use a JSON plan for prepare")
+                _check_plan(plan, initial.data["intent"])
+                _check_reviewed_chart(plan, approved)
         attempt.boundary = _Boundary.PROJECT
         before = await self.source(empty=empty)
         attempt.boundary = _Boundary.UNKNOWN
         async with async_session_maker.begin() as session:
             row = await delivery._authorized(session, self.actor, lock=True)
             self.check(row)
-            from cubeplex.services.storyboard_runtime import rendering, require_review
-
             require_review(row)
+            if empty and row.data["intent"].get("storyboard_review"):
+                if reviewed is None or reviewed != row.data.get("approved_script"):
+                    raise ValueError("Stale stage")
+                if self.binding.get("review_plan"):
+                    _approved_plan(row, plan)
             if step == 2:
                 rendering(row)
             prev = limits._checks(row)
@@ -503,10 +591,10 @@ class Controller:
             if prev.get("passed") and step == prev.get("step"):
                 raise ValueError("Stage already passed")
             if self.first and step == 1:
-                if not args.plan or args.color is not None or args.review is not None:
+                if not plan or args.color is not None or args.review is not None:
                     raise ValueError("Use a JSON plan for prepare")
-                _check_plan(args.plan, row.data["intent"])
-                argv = [args.stage, "--plan", args.plan]
+                _check_plan(plan, row.data["intent"])
+                argv = [args.stage, "--plan", plan]
             elif args.plan is not None:
                 raise ValueError("Unexpected creation plan")
             elif step == 1:
@@ -642,7 +730,7 @@ class Controller:
             name="run_creation_stage",
             description=(
                 (
-                    "Call prepare with a JSON plan string. "
+                    "Call prepare with a JSON plan string unless already submitted for review. "
                     if self.first
                     else "Call prepare with requested color. "
                 )

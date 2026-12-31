@@ -7,7 +7,7 @@ import hashlib
 import re
 from collections.abc import Callable
 from datetime import UTC, date, datetime
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 from cubeloop.agent.types import AgentTool, AgentToolResult
@@ -27,6 +27,9 @@ from cubeplex.services.creation_controls import (
 )
 from cubeplex.services.creation_store import by_conversation, patch
 from cubeplex.services.storyboard_progress import record_stage_progress
+
+if TYPE_CHECKING:
+    from cubeplex.services.creation_stage import Controller
 
 MAX_BYTES = 65536
 
@@ -83,6 +86,13 @@ class Script(_Strict):
         if len(data) > MAX_BYTES:
             raise ValueError("Script too large")
         return data
+
+
+class FirstReview(Script):
+    """An opted-in first stage compiles the review directly from the production plan."""
+
+    scenes: list[Scene] = Field(default_factory=list, max_length=40)
+    plan: str | None = Field(default=None, min_length=2, max_length=16384)
 
 
 class RevisionReview(Script):
@@ -282,7 +292,11 @@ def _base_script(row: Creation, script: Script) -> dict[str, Any] | None:
 
 
 async def review(
-    actor: delivery.DeliveryActor, script: Script, signal: asyncio.Event | None
+    actor: delivery.DeliveryActor,
+    script: Script,
+    signal: asyncio.Event | None,
+    *,
+    controller: Controller | None = None,
 ) -> bool:
     from cubeplex.db.engine import async_session_maker
 
@@ -290,9 +304,23 @@ async def review(
         raise asyncio.CancelledError
     async with async_session_maker() as session:
         row = await delivery._authorized(session, actor)
-        base = _base_script(row, script)
         pin = row.data.get("approved_script")
         prefix = project._prefix(row)
+    plan = script.plan if isinstance(script, FirstReview) else None
+    controlled = (row.data.get("controlled_stage") or {}).get("review_plan") is True
+    if controlled:
+        if not controller or not plan or script.scenes or script.supplemental_facts:
+            raise ValueError("Submit only the plan")
+        # The verified package compiles the preview without starting production.
+        # No database lease is held while the package runs.
+        script = Script.model_validate(await controller.preview(plan, row))
+        if signal and signal.is_set():
+            raise asyncio.CancelledError
+    elif plan is not None:
+        raise ValueError("Unexpected plan")
+    elif isinstance(script, FirstReview):
+        script = Script(scenes=script.scenes, supplemental_facts=script.supplemental_facts)
+    base = _base_script(row, script)
     if base is not None:
         data = await project._read(prefix + base["archive"] + "/", base["sha256"])
         if len(data) != base["size"]:
@@ -309,11 +337,23 @@ async def review(
     digest = await project._put(prefix + archive + "/", data)
     async with async_session_maker.begin() as session:
         row = await delivery._authorized(session, actor, lock=True)
+        if (row.data.get("controlled_stage") or {}).get("review_plan") is True:
+            if not controller or not plan:
+                raise ValueError("Review binding changed")
+            controller.check(row)
+        elif plan is not None:
+            raise ValueError("Review binding changed")
         if base != _base_script(row, script):
             raise ValueError("Selected script changed during review")
         answer = open_review(
             row, actor.run_id, selected, {"archive": archive, "sha256": digest, "size": len(data)}
         )
+        if plan is not None:
+            from cubeplex.services.creation_stage import _digest
+
+            patch(
+                row, reviewed_plan={"raw": plan, "digest": _digest([row.data["script_pin"], plan])}
+            )
     return await wait_for_review(actor, answer, signal)
 
 
@@ -343,7 +383,9 @@ async def script_receipt(row: Creation, snapshot_id: str, delivery_id: str) -> d
     }
 
 
-def tool(actor: delivery.DeliveryActor, *, can_reuse: bool = False) -> AgentTool[Script]:
+def tool(
+    actor: delivery.DeliveryActor, *, can_reuse: bool = False, controller: Controller | None = None
+) -> AgentTool[Script]:
     async def execute(
         tool_call_id: str,
         args: Script,
@@ -352,7 +394,7 @@ def tool(actor: delivery.DeliveryActor, *, can_reuse: bool = False) -> AgentTool
         on_update: Callable[[StructuredValue], None] | None = None,
     ) -> AgentToolResult:
         try:
-            approved = await review(actor, args, signal)
+            approved = await review(actor, args, signal, controller=controller)
         except ValueError:
             return AgentToolResult(
                 content=[TextContent(text="Review unavailable. Do not render.")], is_error=True
@@ -362,17 +404,23 @@ def tool(actor: delivery.DeliveryActor, *, can_reuse: bool = False) -> AgentTool
 
     return AgentTool(
         name="review_storyboard",
-        parameters=RevisionReview if can_reuse else Script,
+        parameters=RevisionReview
+        if can_reuse
+        else FirstReview
+        if controller and controller.first
+        else Script,
         execute=execute,
         execution_mode="sequential",
         description=(
-            "Required before production. Submit all scenes and dated supplemental facts. "
+            "Required before production. Submit all scenes and dated supplemental facts, or just plan when required by the skill. "
             "Wait for server approval. The server archives the exact approved script_data.json."
         ),
     )
 
 
-async def production_tools(actor: delivery.DeliveryActor) -> list[AgentTool[Any]]:
+async def production_tools(
+    actor: delivery.DeliveryActor, controller: Controller | None = None
+) -> list[AgentTool[Any]]:
     from cubeplex.db.engine import async_session_maker
 
     async with async_session_maker() as session:
@@ -384,7 +432,11 @@ async def production_tools(actor: delivery.DeliveryActor) -> list[AgentTool[Any]
         ):
             return []
         tools: list[AgentTool[Any]] = [
-            tool(actor, can_reuse="base_script" in (row.data.get("project") or {}))
+            tool(
+                actor,
+                controller=controller,
+                can_reuse="base_script" in (row.data.get("project") or {}),
+            )
         ]
         if row.data["intent"].get("search_scope"):
             from cubeplex.services import creation_search

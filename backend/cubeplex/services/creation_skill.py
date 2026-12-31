@@ -558,7 +558,9 @@ class CreationSkillMiddleware(Middleware):
         if outputs and self.controller and self.review_required:
             guide = outputs[0].content + (
                 "\nFirst resolve creative choices. Use quick_search only for missing facts if available. "
-                "Submit the exact script to review_storyboard before any production tool, including prepare. "
+                "If instructed to review a plan, pass only plan to review_storyboard and omit plan "
+                "from prepare. Otherwise submit the exact script to review_storyboard before any "
+                "production tool, including prepare. "
                 "For visual-only revisions, if the tool supports reuse, send scenes=[] without "
                 "supplemental facts. The server restores the selected version's exact script. "
                 "Wait for approval. On rejection stop. The server archives the script."
